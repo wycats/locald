@@ -38,9 +38,10 @@ not a replacement task database.
   rehearsals passed. The new installed dashboard has not received a fresh
   interactive browser check by this agent because permission is denied.
 - [PR #157](https://github.com/wycats/locald/pull/157) merged the Linux e2e
-  executable-path fix. Its PR startup regression passed. Full post-merge Linux
-  verification is pending during GitHub's Actions/Webhooks outage, and the user
-  has deferred that follow-through until GitHub recovers.
+  executable-path fix. Its PR startup regression and full post-merge Linux
+  stable/all-feature test lanes, including privileged e2e, passed in
+  [CI run 46934630696](https://github.com/wycats/locald/actions/runs/46934630696).
+  Scheduled coverage is separate from that main-branch run.
 - macOS CI retains a tested Apple-silicon archive, checksums and build provenance.
   These expiring CI artifacts are not yet a colleague distribution path. The
   public installer still rejects macOS. A fresh-machine installation, trust,

@@ -335,6 +335,10 @@ impl Draft {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Synchronous fixture setup and assertions on small temporary files"
+)]
 mod tests {
     use super::*;
     fn fixture() -> (tempfile::TempDir, DraftStore, PathBuf) {

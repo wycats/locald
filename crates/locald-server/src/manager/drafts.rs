@@ -236,6 +236,10 @@ impl ProcessManager {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Synchronous fixture setup and assertions on small temporary files"
+)]
 mod tests {
     use super::*;
     use crate::manager::SharedAvailabilityClock;
@@ -282,7 +286,7 @@ mod tests {
         let path = root.join("trial");
         std::fs::create_dir(&path).unwrap();
         // Test child self-expires even if an assertion interrupts cleanup.
-        std::fs::write(path.join("server.py"), r#"import os, signal, http.server, threading, time
+        std::fs::write(path.join("server.py"), r"import os, signal, http.server, threading, time
 signal.alarm(60)
 def fail_when_requested():
     while True:
@@ -293,7 +297,7 @@ def fail_when_requested():
 threading.Thread(target=fail_when_requested, daemon=True).start()
 print('draft-output-marker', flush=True)
 http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.SimpleHTTPRequestHandler).serve_forever()
-"#).unwrap();
+").unwrap();
         path.canonicalize().unwrap()
     }
     async fn start(pm: &ProcessManager, path: &Path) -> EnsureProjectResult {
@@ -455,9 +459,9 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             .snapshot()
             .await
             .unwrap();
-        assert!(state.desired_up_at(
-            std::time::SystemTime::now() + std::time::Duration::from_secs(24 * 3600)
-        ));
+        assert!(
+            state.desired_up_at(std::time::SystemTime::now() + std::time::Duration::from_hours(24))
+        );
         pm.shutdown().await.unwrap();
         let resumed = manager(dir.path(), true).await;
         resumed
@@ -773,7 +777,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         let other = dir.path().join("configured");
         std::fs::create_dir(&other).unwrap();
         let text = "[project]\nname = \"configured\"\n";
-        std::fs::write(other.join("locald.toml"), &text).unwrap();
+        std::fs::write(other.join("locald.toml"), text).unwrap();
         assert!(
             pm.try_project(
                 other.clone(),
