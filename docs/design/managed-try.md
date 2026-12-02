@@ -354,9 +354,30 @@ configuration, certificate and installed binary were unchanged.
 The correction retires a saved attempt record only after the service has reached
 Ready. The new regression covers failed and finite commands, before and after
 Save: explicit retry, passive convergence, daemon-state restoration, repair,
-and ordinary recovery once the service works. This correction and regression
-are not yet compiled or executed; the earlier passing results above describe
-the preceding candidate. Final qualification is required before publication.
+and ordinary recovery once the service works.
+
+Final qualification passed on source `65731ca`:
+
+- 18 draft storage/manager tests, including the new four-case retry regression;
+  53 availability tests and 5 project-start tests.
+- Native CLI/server Clippy with the same pre-existing headless warning allowance,
+  and a stable build with embedded dashboard and refreshed documentation. The
+  documentation build produced 78 pages. The dashboard source is unchanged since
+  the recorded browser pass above.
+- A disposable native-daemon rehearsal of all four saved/unsaved and failed/finite
+  cases. Each executed exactly once per explicit request and stayed stopped
+  through a maintenance cycle, daemon restart and another maintenance cycle.
+  After repair, all four served through normally verified HTTPS and recovered
+  from a subsequent process failure. Explicit Pause survived another restart.
+- The installed executable and CA hashes, everyday service PIDs/ports and project
+  configuration hashes matched before and after the rehearsal. All disposable
+  daemons exited. The retained internal build target was unchanged; compilation
+  used the external APFS build volume.
+
+The earlier passing browser and broader recovery records remain applicable to
+the unchanged UI and surrounding behavior; this final rehearsal specifically
+qualifies the saved-retry correction. Linux CI, the full feature matrix and the
+rollout limits above remain separate checks. No running setup was upgraded.
 
 ## Retained follow-ups
 

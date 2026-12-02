@@ -79,9 +79,12 @@ are recorded separately from this PR.
 PR preparation also reproduced an unwanted automatic retry after saving and
 explicitly retrying a never-ready command. The source correction retains attempt
 tracking until Ready, preserving the same retry rule before and after Save.
-Its new regression still needs to run; earlier qualification covers the preceding
-candidate, not this final correction. Final native validation is pending
-adequate space on the approved external build volume.
+The final correction passed 18 draft tests, 53 availability tests, 5 project-start
+tests, native Clippy and a stable build. A real-daemon rehearsal confirmed that
+saved and unsaved failed/finished commands stay stopped after an explicit retry,
+through maintenance and restart. Repair restores trusted URLs and ordinary
+recovery; explicit Pause persists. Build output now uses the external APFS build
+volume. The retained internal target and everyday setup remain unchanged.
 
 The first implementation supports one host web command in an unconfigured
 checkout, using the existing dashboard and managed-service behavior. The
