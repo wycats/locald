@@ -951,7 +951,7 @@ pub fn run(cli: Cli) -> CliResult<()> {
                     Ok(IpcResponse::Ok) => {
                         if *json {
                             actions.push(JsonServiceAction {
-                                service: service_name.clone(),
+                                service: service_name,
                                 status: "stopped".to_string(),
                             });
                         } else {

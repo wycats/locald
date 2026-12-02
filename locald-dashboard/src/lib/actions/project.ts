@@ -1,4 +1,5 @@
 import { pauseProject, resumeProject, setProjectAlwaysOn, type ProjectListEntry } from '$lib/api';
+import { KEEP_AVAILABLE_LABEL } from '$lib/availability';
 import { projectList } from '$lib/stores/projects';
 import { services } from '$lib/stores/services';
 import { toasts } from '$lib/stores/toasts';
@@ -42,7 +43,9 @@ export async function setProjectAlwaysOnWithFeedback(
 	try {
 		await setProjectAlwaysOn(project.project_path, enabled);
 		await refreshProjectSurfaces();
-		toasts.success(`${enabled ? 'Enabled' : 'Disabled'} Always On for ${projectName(project)}`);
+		toasts.success(
+			`Turned ${enabled ? 'on' : 'off'} “${KEEP_AVAILABLE_LABEL}” for ${projectName(project)}`
+		);
 		return true;
 	} catch (error) {
 		toasts.error(error instanceof Error ? error.message : String(error));

@@ -57,7 +57,11 @@ export async function resetServiceWithFeedback(
 	name: string,
 	instanceId: string | null
 ): Promise<boolean> {
-	if (!confirm(`Reset "${name}"? This will stop the service and wipe all its data.`)) {
+	if (
+		!confirm(
+			`Reset "${name}"? This will restart the service and delete any database data managed by locald.`
+		)
+	) {
 		return false;
 	}
 

@@ -1434,8 +1434,9 @@ impl ProcessManager {
             .lock()
             .await
             .get(key)
-            .map(|runtime| runtime.bindings.listeners().clone())
-            .unwrap_or_default();
+            .map_or_else(BTreeMap::new, |runtime| {
+                runtime.bindings.listeners().clone()
+            });
         let mut listeners = BTreeMap::new();
         let mut guards = Vec::with_capacity(service_config.listeners().len());
 
@@ -2552,7 +2553,7 @@ impl ProcessManager {
         };
 
         // Determine service type from config
-        let service_type = service_config.map(ServiceType::from).unwrap_or_default();
+        let service_type = service_config.map_or_else(ServiceType::default, ServiceType::from);
 
         // Owned routed domains remain meaningful while a service is stopped:
         // the proxy still serves locald's stopped/paused surface there. Raw
@@ -2594,7 +2595,11 @@ impl ProcessManager {
             None
         };
 
+        let open_url = url
+            .as_deref()
+            .and_then(|origin| service_config.and_then(|config| config.open_url(origin)));
         ServiceStatus {
+            open_url,
             name: name.clone(),
             instance_id: Some(instance_id),
             service_name: Some(configured_name),
@@ -2715,6 +2720,7 @@ impl ProcessManager {
             instance_id: Some(record.id),
             service_name: Some(configured_name),
             service_type: ServiceType::Published,
+            open_url: None,
             pid: None,
             port: None,
             status: ServiceState::ExternallyManaged,
@@ -7611,6 +7617,11 @@ impl ProcessManager {
                 for (key, resolved_env) in &reusable_service_envs {
                     if let Some(service) = services.get_mut(key) {
                         service.config = config.clone();
+                        // Browser metadata follows the committed configuration
+                        // without replacing its process or readiness contract.
+                        if let Some(candidate) = config.services.get(key.name().as_str()) {
+                            service.service_config.update_browser_destination(candidate);
+                        }
                         service.path.clone_from(&path);
                         service.resolved_env.clone_from(resolved_env);
                         Self::advance_service_projection(service);
@@ -13893,8 +13904,9 @@ impl ProcessManager {
             .await;
         let mut retry_instances_seen_this_sweep = prior_dispatch
             .as_ref()
-            .map(|dispatch| dispatch.retry_instances_seen.clone())
-            .unwrap_or_default();
+            .map_or_else(HashSet::new, |dispatch| {
+                dispatch.retry_instances_seen.clone()
+            });
         retry_instances_seen_this_sweep.extend(dispatch.retry_instances_seen.iter().copied());
 
         for instance_id in instance_ids {
@@ -36121,7 +36133,7 @@ command = "sleep 30"
     }
 
     #[tokio::test]
-    async fn domain_only_reload_reuses_runtime_and_updates_exact_projections() {
+    async fn metadata_only_reload_reuses_runtime_and_updates_exact_projections() {
         let dir = tempdir().expect("create temporary directory");
         let project_path = dir.path().join("reload-project");
         std::fs::create_dir(&project_path).expect("create project directory");
@@ -36156,6 +36168,7 @@ domain = "{domain}"
 [services.web]
 type = "worker"
 command = "sleep 30"
+open_path = "/{domain}.html"
 
 [services.web.env]
 PATH = "/usr/bin:/bin"
@@ -36186,6 +36199,21 @@ PATH = "/usr/bin:/bin"
             .expect("second controller");
 
         assert!(Arc::ptr_eq(&first_controller, &second_controller));
+        let reloaded_config = manager
+            .services
+            .lock()
+            .await
+            .values()
+            .next()
+            .expect("reloaded service")
+            .service_config
+            .clone();
+        assert_eq!(
+            reloaded_config
+                .open_url("https://second.localhost")
+                .as_deref(),
+            Some("https://second.localhost/second.localhost.html")
+        );
         assert!(
             manager
                 .resolve_service_by_domain("first.localhost")

@@ -311,8 +311,7 @@ impl InstallationProbeContext {
 
     fn standard() -> Result<Self, InstallationError> {
         let trusted_path = std::env::var_os("PATH")
-            .map(|value| std::env::split_paths(&value).collect())
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect());
         let home = std::env::var_os("HOME").map(PathBuf::from);
         Self::standard_from(
             locald_core::storage::standard_data_dir(),

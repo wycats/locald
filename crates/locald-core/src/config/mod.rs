@@ -539,6 +539,10 @@ pub struct WorkerServiceConfig {
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CommonServiceConfig {
+    /// Browser destination within this service's origin. Does not affect routing,
+    /// health probes, or process identity. Omission opens the origin root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_path: Option<OpenPath>,
     /// The port the service listens on. If None, locald will assign a port and pass it via PORT env var.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
@@ -577,6 +581,32 @@ pub struct CommonServiceConfig {
     /// The signal to send to stop the service. Defaults to "SIGTERM".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_signal: Option<String>,
+}
+
+/// An origin-relative browser destination, independent of a health-check URL.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub struct OpenPath(String);
+
+impl TryFrom<String> for OpenPath {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !value.starts_with('/')
+            || value.starts_with("//")
+            || value.contains('\\')
+            || value.chars().any(char::is_control)
+        {
+            return Err("open_path must be an origin-relative path starting with a single '/', without backslashes or control characters".into());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<OpenPath> for String {
+    fn from(path: OpenPath) -> Self {
+        path.0
+    }
 }
 
 /// One JSON or JSONC file generated for a host exec or worker service.
@@ -897,6 +927,7 @@ impl ServiceConfig {
     /// Domain aliases and wildcard claims are proxy ownership. A changed
     /// canonical origin still changes any resolved `${services.*.origin}`
     /// environment and is therefore detected separately by the manager.
+    /// Browser destinations are metadata and never require a runtime restart.
     #[must_use]
     pub fn runtime_eq(&self, other: &Self) -> bool {
         if self.is_published() || other.is_published() {
@@ -906,11 +937,33 @@ impl ServiceConfig {
         let mut right = other.clone();
         if let Some(common) = left.common_mut() {
             common.domains = None;
+            common.open_path = None;
         }
         if let Some(common) = right.common_mut() {
             common.domains = None;
+            common.open_path = None;
         }
         left == right
+    }
+
+    /// Browser-only destination. The semantic origin remains unchanged.
+    #[must_use]
+    pub fn open_url(&self, origin: &str) -> Option<String> {
+        if self.is_published() {
+            return None;
+        }
+        self.common()
+            .open_path
+            .as_ref()
+            .map(|path| format!("{}{}", origin.trim_end_matches('/'), path.0))
+    }
+
+    /// Refresh the browser destination after a metadata-only config publication.
+    /// Keep the active runtime and its health contract unchanged.
+    pub fn update_browser_destination(&mut self, candidate: &Self) {
+        if let Some(common) = self.common_mut() {
+            common.open_path.clone_from(&candidate.common().open_path);
+        }
     }
 
     pub fn depends_on(&self) -> &Vec<String> {
@@ -945,9 +998,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_destination_is_metadata_not_runtime_or_health() {
+        let current: ServiceConfig =
+            toml::from_str("command = 'serve'\nhealth_check = { type = 'http', path = '/health' }")
+                .unwrap();
+        let candidate: ServiceConfig = toml::from_str("command = 'serve'\nopen_path = '/board?mode=work#today'\nhealth_check = { type = 'http', path = '/health' }").unwrap();
+        assert!(current.runtime_eq(&candidate));
+        assert_eq!(candidate.health_check(), current.health_check());
+        assert_eq!(
+            candidate.open_url("https://board.localhost").as_deref(),
+            Some("https://board.localhost/board?mode=work#today")
+        );
+        assert_eq!(current.open_url("https://board.localhost"), None);
+        let encoded = toml::to_string(&candidate).unwrap();
+        let decoded: ServiceConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, candidate);
+    }
+
+    #[test]
+    fn browser_destination_cannot_replace_the_trusted_origin() {
+        for path in [
+            "https://elsewhere.test",
+            "//elsewhere.test",
+            "/\\elsewhere.test",
+            "board",
+            "/\n//elsewhere.test",
+        ] {
+            assert!(
+                OpenPath::try_from(path.to_owned()).is_err(),
+                "accepted {path:?}"
+            );
+        }
+        assert!(
+            OpenPath::try_from(
+                "/references/design-polish/active-composition-agenda-v1.html".to_owned()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn test_serialization_skips_empty_fields() {
         let service_config = ServiceConfig::Legacy(ExecServiceConfig {
             common: CommonServiceConfig {
+                open_path: None,
                 port: None,
                 listeners: Vec::new(),
                 generated: BTreeMap::new(),

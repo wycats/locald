@@ -1858,10 +1858,7 @@ impl ProjectCatalog {
                 changed = true;
             }
         }
-        if changed {
-            return true;
-        }
-        false
+        changed
     }
 
     /// Disable the transitional legacy pin bit for a known path.
@@ -1880,10 +1877,7 @@ impl ProjectCatalog {
                 changed = true;
             }
         }
-        if changed {
-            return true;
-        }
-        false
+        changed
     }
 
     /// Explicitly forget a project catalog record while leaving resources alone.

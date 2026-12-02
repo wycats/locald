@@ -79,6 +79,7 @@ pub fn run() -> Result<()> {
 
         let service_config = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
             common: CommonServiceConfig {
+                open_path: None,
                 port,
                 listeners: Vec::new(),
                 generated: BTreeMap::default(),

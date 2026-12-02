@@ -9,7 +9,42 @@ export function managedServices(services: ServiceStatus[]): ServiceStatus[] {
 }
 
 export function serviceDestination(service: ServiceStatus): string | null {
-	return service.publication?.origin ?? service.url;
+	return service.publication?.origin ?? service.open_url ?? service.url;
+}
+
+/**
+ * What a service's mark conveys, read only from that service's own report.
+ * `idle` covers a stopped service and every state that makes no claim about
+ * health; `problem` needs a failed health check or publisher endpoint.
+ */
+export type ServiceCondition = 'ready' | 'starting' | 'problem' | 'idle';
+
+export function serviceCondition(service: ServiceStatus): ServiceCondition {
+	if (isPublishedService(service)) {
+		switch (service.publication?.state) {
+			case 'ready':
+				return 'ready';
+			case 'checking_endpoint':
+				return 'starting';
+			case 'endpoint_unhealthy':
+				return 'problem';
+			default:
+				return 'idle';
+		}
+	}
+	const health = service.health_status?.toLowerCase();
+	// locald clears health when it stops a service, so an unhealthy report on a
+	// stopped one records its own failed start. Stopping alone is never a problem.
+	if (health === 'unhealthy') return 'problem';
+	if (service.status === 'building') return 'starting';
+	if (service.status !== 'running') return 'idle';
+	if (health === 'starting') return 'starting';
+	return health === 'healthy' ? 'ready' : 'idle';
+}
+
+/** Destination emphasis follows this service, not the health of sibling services. */
+export function serviceIsReady(service: ServiceStatus): boolean {
+	return serviceCondition(service) === 'ready';
 }
 
 export function serviceDisplayName(service: ServiceStatus, projectName: string): string {
@@ -54,9 +89,13 @@ export function publicationStateLabel(state: PublicationState): string {
 	}
 }
 
-export function serviceLifecycleLabel(service: ServiceStatus): string {
+/** A service row's status wording: its lifecycle, unless its health check says more. */
+export function serviceStatusLabel(service: ServiceStatus): string {
 	if (service.publication) return publicationStateLabel(service.publication.state);
 	if (isPublishedService(service)) return 'Status unknown';
+	const condition = serviceCondition(service);
+	if (condition === 'problem') return service.status === 'stopped' ? 'Failed' : 'Unhealthy';
+	if (condition === 'starting' && service.status === 'running') return 'Starting';
 	return service.status[0].toUpperCase() + service.status.slice(1);
 }
 

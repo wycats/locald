@@ -143,6 +143,7 @@ impl std::fmt::Display for LogStream {
 /// use locald_core::state::{ServiceState, HealthStatus, HealthSource};
 ///
 /// let status = ServiceStatus {
+///     open_url: None,
 ///     name: "web".to_string(),
 ///     instance_id: None,
 ///     service_name: None,
@@ -164,6 +165,10 @@ impl std::fmt::Display for LogStream {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ServiceStatus {
+    /// Optional browser destination within the service origin. Older clients
+    /// continue using `url`, which retains its semantic-origin contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_url: Option<String>,
     /// The unique name of the service (e.g., "project:web").
     pub name: String,
     /// The physical project instance that owns this service.
@@ -822,6 +827,7 @@ impl ServiceStatus {
     pub fn new(name: impl Into<String>, status: ServiceState) -> Self {
         Self {
             name: name.into(),
+            open_url: None,
             instance_id: None,
             service_name: None,
             service_type: ServiceType::default(),

@@ -24,6 +24,7 @@ export interface ServiceStatus {
 	port: number | null;
 	status: 'running' | 'stopped' | 'building' | 'externally_managed';
 	url: string | null;
+	open_url?: string | null;
 	connection_url: string | null;
 	domain: string | null;
 	health_status: string;

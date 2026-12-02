@@ -79,9 +79,12 @@
 
 	onMount(() => {
 		let cleanup: (() => void) | undefined;
+		let disposed = false;
+		let enableInteraction: ReturnType<typeof setTimeout> | undefined;
 
 		(async () => {
 			const { Terminal, FitAddon } = await loadGhostty();
+			if (disposed) return;
 
 			terminal = new Terminal({
 				cursorBlink: false,
@@ -95,7 +98,15 @@
 			fitAddon = new FitAddon();
 			terminal.loadAddon(fitAddon);
 
+			// Ghostty 0.4 focuses on open, then again on its next timer. This is an
+			// output viewer: loading it must not take focus from navigation or Add.
+			// Inert blocks both automatic focuses; normal click/keyboard access
+			// resumes once that initialization has finished.
+			terminalContainer.inert = true;
 			terminal.open(terminalContainer);
+			enableInteraction = setTimeout(() => {
+				terminalContainer.inert = false;
+			}, 0);
 			fitAddon.fit();
 
 			// Initial refresh
@@ -142,6 +153,8 @@
 		})();
 
 		return () => {
+			disposed = true;
+			clearTimeout(enableInteraction);
 			if (cleanup) cleanup();
 		};
 	});

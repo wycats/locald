@@ -5,28 +5,36 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const buildRoot = resolve(here, "../../../../locald-dashboard/build");
-const paths = ["/fixture/feature-a/shop", "/fixture/feature-b/shop"];
-export const fixtureIds = [
-  "00000000-0000-0000-0000-000000000001",
-  "00000000-0000-0000-0000-000000000002",
+// Two checkouts share the name "shop". "plan" opens a page below its origin.
+// "reader" is a failed project whose command names a missing executable.
+const checkouts = [
+  { name: "shop", path: "/fixture/feature-a/shop", host: "feature-a" },
+  { name: "shop", path: "/fixture/feature-b/shop", host: "feature-b" },
+  { name: "plan", path: "/fixture/plan", host: "plan" },
+  { name: "reader", path: "/fixture/reader", host: "reader" },
 ];
+export const fixtureIds = checkouts.map((_, index) => `00000000-0000-0000-0000-00000000000${index + 1}`);
+export const missingExecutable = "/opt/homebrew/Cellar/node/25.8.2/bin/node";
+export const failedReadiness =
+  "service `reader:reader` failed readiness: runtime stopped before satisfying TCP probe on the assigned endpoint; last readiness was starting (none)";
 
 function managed(index, serviceName, overrides = {}) {
+  const { name, path, host } = checkouts[index];
   return {
-    name: `shop:${serviceName}`,
+    name: `${name}:${serviceName}`,
     instance_id: fixtureIds[index],
     service_name: serviceName,
     service_type: "exec",
     pid: 1200 + index,
     port: 3000,
     status: "running",
-    url: `https://${serviceName.replaceAll(":", "-")}.feature-${index ? "b" : "a"}.locald-fixture.invalid`,
+    url: `https://${serviceName.replaceAll(":", "-")}.${host}.locald-fixture.invalid`,
     connection_url: null,
     domain: null,
     health_status: "healthy",
     health_source: "tcp",
-    path: paths[index],
-    workspace: "shop",
+    path,
+    workspace: name,
     constellation: null,
     warnings: [],
     ...overrides,
@@ -87,25 +95,72 @@ export function fixtureServices() {
     published("workbench", "ready"),
     published("storybook", "waiting_for_publisher"),
     published("design", "route_paused"),
+    // The app lives below the origin; open_url is the browser destination and
+    // url keeps its meaning as the service origin.
+    managed(2, "whiteboard", {
+      url: "https://plan.locald-fixture.invalid",
+      open_url: "https://plan.locald-fixture.invalid/references/design-polish/active-composition-agenda-v1.html",
+    }),
+    managed(3, "reader", { status: "stopped", pid: null, health_status: "unhealthy" }),
   ];
 }
 
+// The daemon sends one record per output line with the newline removed. A
+// service running under a terminal keeps the carriage return, so it does here.
+function record(service, message, { timestamp = 1788652800, stream = "stdout" } = {}) {
+  return { timestamp, service: service.name, instance_id: service.instance_id,
+    service_name: service.service_name, stream, message };
+}
+
+/** Output a terminal program really produces: controls, color, blank padding and literal escapes. */
+export const rawOutput = [
+  "\x1b[2J\x1b[H\x1b[33mwarning\x1b[0m: fixture build started\r",
+  "\r", "\r", "\r", "\r", "\r",
+  "literal \\n and \\x1b[0m stay literal\r",
+  "  two leading spaces\tand a tab\r",
+];
+
+export function fixtureLogs(services = fixtureServices()) {
+  // An app-managed service keeps its own output; locald captures none for it.
+  return services.filter((service) => service.service_type !== "published").flatMap((service) => {
+    const lines = [`Isolated fixture: ${service.name} in ${service.path}\r`];
+    if (service.instance_id === fixtureIds[0] && service.service_name === "web:preview") lines.push(...rawOutput);
+    if (service.instance_id === fixtureIds[2]) lines.push(...Array(24).fill("\r"), "VITE ready in 142 ms\r");
+    if (service.instance_id === fixtureIds[3]) {
+      lines.push("> reader@0.0.0 dev\r", ...Array(3).fill(`sh: ${missingExecutable}: No such file or directory\r`));
+    }
+    return lines.map((message, index) => record(service, message,
+      service.instance_id === fixtureIds[3] ? { timestamp: 1788652800 + index * 300, stream: "stderr" } : {}));
+  });
+}
+
 function fixtureProjects() {
-  return paths.map((project_path) => ({
-    project_path,
-    project_name: "shop",
-    attachments: [],
-    is_running: true,
-    section: "Active",
-    availability: {
-      desired: true,
-      state: "ready",
-      always_on: false,
-      paused: false,
-      reasons: [],
-      demands: [],
-    },
-  }));
+  return checkouts.map(({ name, path }, index) => {
+    const failed = index === 3;
+    return {
+      project_path: path,
+      project_name: name,
+      attachments: [],
+      is_running: !failed,
+      section: failed ? "AlwaysOn" : "Active",
+      availability: failed
+        ? {
+            desired: true,
+            state: "failed",
+            always_on: true,
+            paused: false,
+            reasons: [
+              { code: "convergence_failed", message: "locald could not bring this project to its desired state." },
+              { code: "always_on", message: "Always On policy is enabled." },
+            ],
+            demands: [],
+            last_error: failedReadiness,
+            // Always in the future, so the page reports a pending retry.
+            next_transition_at: { secs_since_epoch: Math.floor(Date.now() / 1000) + 170, nanos_since_epoch: 0 },
+          }
+        : { desired: true, state: "ready", always_on: false, paused: false, reasons: [], demands: [] },
+    };
+  });
 }
 
 const mime = {
@@ -117,6 +172,8 @@ const mime = {
 export async function startFixtureServer({ port = 0, root = buildRoot } = {}) {
   await stat(resolve(root, "index.html"));
   let services = fixtureServices();
+  let projects = fixtureProjects();
+  let logRecords = fixtureLogs(services);
   let requests = [];
   let unexpected = [];
   const streams = new Set();
@@ -132,7 +189,47 @@ export async function startFixtureServer({ port = 0, root = buildRoot } = {}) {
       if (request.method === "GET" && url.pathname === "/__fixture/health") return send(response, 200, { fixture: "service-cards" });
       if (request.method === "GET" && url.pathname === "/__fixture/requests") return send(response, 200, { requests, unexpected });
       if (request.method === "POST" && url.pathname === "/__fixture/reset") {
-        services = fixtureServices(); requests = []; unexpected = [];
+        services = fixtureServices(); projects = fixtureProjects(); logRecords = fixtureLogs(services); requests = []; unexpected = [];
+        return send(response, 200, { ok: true });
+      }
+      if (request.method === "POST" && url.pathname === "/__fixture/availability") {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const input = JSON.parse(body);
+        const project = projects.find((item) => item.project_path === input.path);
+        if (!project) return send(response, 404, { error: "Unknown fixture checkout" });
+        project.availability = input.availability;
+        return send(response, 200, { ok: true });
+      }
+      // Every record sent so far, exactly as sent, for comparison with what the page retained.
+      if (request.method === "GET" && url.pathname === "/__fixture/logs") return send(response, 200, logRecords);
+      const identified = (item) => item.instance_id === url.searchParams.get("instance") && item.service_name === url.searchParams.get("service");
+      if (request.method === "POST" && url.pathname === "/__fixture/log") {
+        const service = services.find(identified);
+        if (!service) return send(response, 400, { error: "Unknown fixture service" });
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const input = JSON.parse(body);
+        const entry = record(service, input.message, { timestamp: input.timestamp, stream: input.stream });
+        logRecords.push(entry);
+        broadcast({ type: "Log", data: entry });
+        return send(response, 200, entry);
+      }
+      if (request.method === "POST" && url.pathname === "/__fixture/remove-service") {
+        if (!services.some(identified)) return send(response, 400, { error: "Unknown fixture service" });
+        services = services.filter((item) => !identified(item));
+        broadcast({ type: "ServiceListChanged" });
+        return send(response, 200, { ok: true });
+      }
+      if (request.method === "POST" && url.pathname === "/__fixture/condition") {
+        const service = services.find(identified);
+        if (!service || service.service_type === "published") return send(response, 400, { error: "Unknown managed fixture service" });
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const { status, health_status } = JSON.parse(body);
+        if (!["running", "stopped", "building"].includes(status) || !["healthy", "unhealthy", "unknown", "starting"].includes(health_status)) return send(response, 400, { error: "Unknown fixture condition" });
+        Object.assign(service, { status, health_status });
+        broadcast({ type: "ServiceUpdate", data: service });
         return send(response, 200, { ok: true });
       }
       if (request.method === "POST" && url.pathname === "/__fixture/publication") {
@@ -144,17 +241,26 @@ export async function startFixtureServer({ port = 0, root = buildRoot } = {}) {
         return send(response, 200, { ok: true });
       }
       if (request.method === "GET" && url.pathname === "/api/state") return send(response, 200, services);
-      if (request.method === "GET" && url.pathname === "/api/projects") return send(response, 200, fixtureProjects());
+      if (request.method === "GET" && url.pathname === "/api/projects") return send(response, 200, projects);
+      if (request.method === "POST" && url.pathname === "/api/projects/always-on") {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const input = JSON.parse(body);
+        const project = projects.find((item) => item.project_path === input.path);
+        if (!project?.availability || typeof input.enabled !== "boolean") return send(response, 400, { error: "Unknown fixture policy" });
+        requests.push({ method: "POST", path: url.pathname, body: input });
+        // Match the real enable action: enabling crosses the pause barrier.
+        // The UI must require explicit Resume before enabling from a paused view.
+        project.availability.always_on = input.enabled;
+        if (input.enabled) project.availability.paused = false;
+        return send(response, 200, { ok: true });
+      }
       if (request.method === "GET" && url.pathname === "/api/events") {
         response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
         response.flushHeaders();
         streams.add(response);
         event(response, { type: "LogReplayStarted" });
-        for (const service of services) {
-          event(response, { type: "Log", data: { timestamp: 1788652800, service: service.name,
-            instance_id: service.instance_id, service_name: service.service_name, stream: "stdout",
-            message: `Isolated fixture: ${service.name} in ${service.path}\r\n` } });
-        }
+        for (const entry of logRecords) event(response, { type: "Log", data: entry });
         event(response, { type: "LogReplayFinished" });
         const heartbeat = setInterval(() => response.write(": fixture heartbeat\n\n"), 15000);
         response.on("close", () => { clearInterval(heartbeat); streams.delete(response); });

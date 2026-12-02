@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { ProjectListEntry } from './api';
 import type { ServiceStatus } from './types';
-import { buildRackEntries, checkoutLabel, type ServiceProject } from './rack-projects';
+import {
+	buildRackEntries,
+	checkoutIdentity,
+	checkoutLabel,
+	currentSection,
+	everydayRackEntries,
+	type ProjectGroup,
+	type ServiceProject
+} from './rack-projects';
 
 const project = (path: string, name = 'shop'): ServiceProject => ({ name, path, services: [] });
 const attached = (
@@ -13,6 +21,63 @@ const attached = (
 	section,
 	attachments: [],
 	is_running: true
+});
+
+describe('everyday project conditions', () => {
+	function group(
+		state: NonNullable<ProjectListEntry['availability']>['state'],
+		always_on = false,
+		desired = true
+	): ProjectGroup {
+		const entry = attached(`/work/${state}`);
+		entry.availability = {
+			state,
+			always_on,
+			desired,
+			paused: state === 'paused',
+			reasons: [],
+			demands: []
+		};
+		return {
+			kind: 'project',
+			key: entry.project_path,
+			name: state,
+			path: entry.project_path,
+			entry,
+			services: [],
+			section: entry.section,
+			checkoutLabel: null
+		};
+	}
+	it('separates current condition from policy and missing-checkout housekeeping', () => {
+		expect(currentSection(group('ready', true))).toBe('Running');
+		expect(currentSection(group('failed', true))).toBe('Attention');
+		expect(currentSection(group('paused', true))).toBe('Stopped');
+		expect(currentSection(group('missing', true))).toBe('Missing');
+		expect(currentSection(group('cooling_down', false, false))).toBe('Running');
+		expect(currentSection(group('degraded', false, false))).toBe('Running');
+	});
+	it('keeps failures visible and makes collapsed missing checkouts searchable', () => {
+		const entries = [group('ready'), group('missing'), group('failed')];
+		const result = everydayRackEntries(entries, ['Missing']);
+		expect(result.filter((item) => item.kind === 'section').map((item) => item.section)).toEqual([
+			'Attention',
+			'Running',
+			'Missing'
+		]);
+		expect(result.filter((item) => item.kind === 'project').map((item) => item.name)).toEqual([
+			'failed',
+			'ready'
+		]);
+		expect(
+			everydayRackEntries(entries, ['Missing'], 'missing').filter((item) => item.kind === 'project')
+		).toHaveLength(1);
+	});
+	it('recognizes the daemon’s health spelling independently of process state', () => {
+		const project = group('ready');
+		project.services = [{ status: 'running', health_status: 'Unhealthy' } as ServiceStatus];
+		expect(currentSection(project)).toBe('Attention');
+	});
 });
 
 describe('checkout labels', () => {
@@ -99,6 +164,24 @@ describe('rack project identity', () => {
 	it('omits the checkout qualifier when a project name already identifies one path', () => {
 		const entries = buildRackEntries([attached('/work/shop')], [], [], [project('/work/shop')], []);
 		expect(entries.find((entry) => entry.kind === 'project')).toMatchObject({
+			checkoutLabel: null
+		});
+	});
+
+	it('names a checkout outside the sidebar by the sidebar’s rule', () => {
+		const listed = [attached('/work/a/shop'), attached('/work/b/shop')];
+		expect(checkoutIdentity('/work/a/shop', listed, [])).toEqual({
+			path: '/work/a/shop',
+			name: 'shop',
+			checkoutLabel: 'a/shop'
+		});
+		expect(checkoutIdentity('/work/a/shop', [listed[0]], []).checkoutLabel).toBeNull();
+		// A checkout known only from its services, or only from the URL, is still named.
+		expect(
+			checkoutIdentity('/work/c/shop', listed, [project('/work/c/shop', 'shop')])
+		).toMatchObject({ name: 'shop', checkoutLabel: 'c/shop' });
+		expect(checkoutIdentity('/work/unknown/site', listed, [])).toMatchObject({
+			name: 'site',
 			checkoutLabel: null
 		});
 	});
