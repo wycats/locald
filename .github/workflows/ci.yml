@@ -691,6 +691,11 @@ jobs:
           # Test with all features enabled (nightly channel)
           # This ensures experimental features pass their own tests
           cargo test --tests --workspace --all-features --exclude locald-e2e
+
+          # locald-e2e consumes another package's binary. Give assert_cmd the
+          # built executable instead of deriving it from Cargo's test layout.
+          CARGO_BIN_EXE_locald="$PWD/target/debug/locald" \
+            cargo test -p locald-e2e --test daemon_lifecycle --all-features
           echo "::endgroup::"
 
       # =========================================================================
@@ -724,7 +729,8 @@ jobs:
           sudo target/debug/locald admin setup
           cargo test --tests --workspace --all-features --exclude locald-e2e
           sudo target/debug/locald admin setup
-          cargo test -p locald-e2e --tests --all-features
+          CARGO_BIN_EXE_locald="$PWD/target/debug/locald" \
+            cargo test -p locald-e2e --tests --all-features
           echo "::endgroup::"
 
       - name: Run tests and generate coverage (nightly schedule only)
@@ -771,7 +777,8 @@ jobs:
           # Re-install the privileged shim right before the OCI e2e tests.
           sudo "$CARGO_TARGET_DIR/debug/locald" admin setup
 
-          cargo test -p locald-e2e --tests --all-features
+          CARGO_BIN_EXE_locald="$CARGO_TARGET_DIR/debug/locald" \
+            cargo test -p locald-e2e --tests --all-features
 
           # Some tests intentionally kill background daemons, which can leave behind
           # partially-written (corrupt) .profraw files. Filter them out so
