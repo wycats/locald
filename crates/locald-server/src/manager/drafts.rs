@@ -184,9 +184,10 @@ impl ProcessManager {
         let Some(draft) = self.drafts.read(path).await? else {
             return Ok(());
         };
-        // A saved, nonterminal web service now follows ordinary configured
-        // project recovery. Retain only failed/finished attempts until retry.
-        if draft.saved && (explicit || draft.terminal.is_none()) {
+        // Saving changes declaration ownership, not whether an attempt has
+        // reached Ready. Keep tracking failed/finished retries until one does;
+        // only an established saved service can use ordinary recovery alone.
+        if draft.saved && draft.established {
             self.drafts.remove(path).await?;
             return Ok(());
         }
@@ -558,6 +559,78 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         save(&reopened, &path).await;
         assert!(!reopened.project_status(&path).await.unwrap().is_running);
         reopened.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn explicit_retry_stays_bounded_until_ready_before_and_after_saving() {
+        for saved in [false, true] {
+            for exit_code in [0, 1] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = project(dir.path());
+                let pm = manager(dir.path(), false).await;
+                let command = format!(
+                    "echo attempted >> attempts; if [ ! -e repaired ]; then exit {exit_code}; fi; exec /usr/bin/python3 -u server.py"
+                );
+                assert!(
+                    pm.try_project(path.clone(), command, "web".into(), "/usr/bin:/bin".into())
+                        .await
+                        .is_err()
+                );
+                if saved {
+                    save(&pm, &path).await;
+                }
+                // Resume grants one new attempt. Saving must not turn another
+                // failed/finished attempt into a recurring job.
+                assert!(
+                    pm.ensure_project(path.clone(), locald_core::DemandKey::explicit_resume())
+                        .await
+                        .is_err()
+                );
+                let attempts = std::fs::read_to_string(path.join("attempts")).unwrap();
+                assert_eq!(attempts, "attempted\nattempted\n");
+                pm.converge_all_project_availability().await;
+                assert_eq!(
+                    std::fs::read_to_string(path.join("attempts")).unwrap(),
+                    attempts,
+                    "passive retry with saved={saved}, exit={exit_code}"
+                );
+                pm.shutdown().await.unwrap();
+                let reopened = manager(dir.path(), true).await;
+                reopened
+                    .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
+                    .await;
+                assert_eq!(
+                    std::fs::read_to_string(path.join("attempts")).unwrap(),
+                    attempts,
+                    "restart with saved={saved}, exit={exit_code}"
+                );
+                std::fs::write(path.join("repaired"), "").unwrap();
+                reopened
+                    .ensure_project(path.clone(), locald_core::DemandKey::explicit_resume())
+                    .await
+                    .unwrap();
+                let before = reopened.project_status(&path).await.unwrap();
+                assert!(before.is_running);
+                let instance = before.service_details[0].instance_id.unwrap();
+                std::fs::write(path.join("fail-child"), "").unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while reopened.draft_completed_outcome(instance).await.is_none() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                reopened.converge_all_project_availability().await;
+                let after = reopened.project_status(&path).await.unwrap();
+                assert!(after.is_running, "recovery after repair with saved={saved}");
+                assert_ne!(before.service_details[0].pid, after.service_details[0].pid);
+                assert_eq!(before.service_details[0].url, after.service_details[0].url);
+                assert_eq!(
+                    std::fs::read_to_string(path.join("attempts")).unwrap(),
+                    "attempted\nattempted\nattempted\nattempted\n"
+                );
+                reopened.shutdown().await.unwrap();
+            }
+        }
     }
     #[tokio::test]
     async fn draft_domain_collision_retains_diagnostics_without_disturbing_owner() {

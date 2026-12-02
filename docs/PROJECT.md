@@ -69,6 +69,15 @@ Two existing limitations remain visible: process recovery can wait for the
 the current daemon's lifetime. Save preserves the project's current logs, but a
 full daemon restart loses that buffer. These apply before and after Save and
 belong to the retained reliability/observability work.
+Their [follow-up scope and acceptance criteria](design/managed-try.md#retained-follow-ups)
+are recorded separately from this PR.
+
+PR preparation also reproduced an unwanted automatic retry after saving and
+explicitly retrying a never-ready command. The source correction retains attempt
+tracking until Ready, preserving the same retry rule before and after Save.
+Its new regression still needs to run; earlier qualification covers the preceding
+candidate, not this final correction. The approved external build volume is
+currently unavailable, so final native validation is pending.
 
 The first implementation supports one host web command in an unconfigured
 checkout, using the existing dashboard and managed-service behavior. The

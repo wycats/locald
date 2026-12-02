@@ -116,6 +116,9 @@ must suppress automatic relaunch until explicit retry and retain the draft for
 inspection or saving. Once a project has become Ready, it uses ordinary managed
 service recovery if its process later fails. Saving does not switch recovery
 on: that behavior is the same before and after Save.
+An explicit retry permits one new attempt. If that attempt also fails or
+finishes before Ready, automatic relaunch remains suppressed, whether or not
+the setup has been saved.
 
 ## Stopping and saving answer different questions
 
@@ -336,3 +339,40 @@ installation or privileged port acquisition. Standard-port rollout, actual OS
 login/reboot, and a colleague's fresh machine remain unqualified. Package
 selection and fresh-machine macOS qualification belong to preparing the
 colleague invitation.
+
+### PR-preparation correction
+
+The final source review found a gap after saving a never-ready command and
+explicitly retrying it: the attempt record was retired before readiness, so a
+second failed attempt entered ordinary automatic recovery. A disposable native
+daemon reproduced this: the initial attempt and explicit retry were followed by
+two unrequested executions during the next 35 seconds. Everyday processes,
+configuration, certificate and installed binary were unchanged.
+
+The correction retires a saved attempt record only after the service has reached
+Ready. The new regression covers failed and finite commands, before and after
+Save: explicit retry, passive convergence, daemon-state restoration, repair,
+and ordinary recovery once the service works. This correction and regression
+are not yet compiled or executed; the earlier passing results above describe
+the preceding candidate. Final qualification is required before publication.
+
+## Retained follow-ups
+
+These are shared reliability and observability improvements, separate from this
+PR. Neither depends on whether a setup has been saved.
+
+- **Recover working services sooner.** Ordinary child recovery currently waits
+  for the 30-second maintenance cycle; the rehearsal observed about 21–32 seconds.
+  Investigate recovery triggered by process exit, retaining bounded retry/backoff
+  and explicit Pause. Acceptance should measure time from child exit to the
+  trusted URL serving again for both saved and unsaved setups, and prove that
+  Pause and never-ready/finished attempts do not start an automatic retry loop.
+  Choose the recovery-time target from that work; this PR makes no faster-recovery
+  promise.
+- **Retain useful logs through daemon restart.** Dashboard log history is currently
+  in memory. Save preserves exact buffered project entries, but a full daemon
+  restart loses that buffer. Design bounded durable retention, with an explicit
+  size/age policy and deletion behavior before implementation. Acceptance should
+  cover graceful and abrupt daemon loss, preserve raw content and service/stream
+  identity (including repeated and blank lines), and make truncation or gaps
+  visible. Avoid presenting partial history as complete.
