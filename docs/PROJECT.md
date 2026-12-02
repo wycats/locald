@@ -58,8 +58,17 @@ Ready uses normal service recovery before and after Save; commands that never
 become ready retain their failed/finished result until explicit retry.
 
 The source acceptance record is in the [design document](design/managed-try.md#source-verification--december-2-2026).
-Trusted-networking, full-daemon restart/login and a real Node first-use rehearsal
-remain rollout gates; manager tests do not establish those results.
+An isolated full-daemon rehearsal now verifies a real Node/npm first use,
+macOS- and browser-trusted HTTPS, recovery before and after Save, and persistent
+Pause. It uses the existing certificate setup and separate test ports; the
+installed daemon and running projects were unchanged. Standard-port rollout,
+OS login/reboot and fresh-machine installation remain acceptance gates.
+
+Two existing limitations remain visible: process recovery can wait for the
+30-second maintenance cycle, and dashboard log history is held in memory across
+the current daemon's lifetime. Save preserves the project's current logs, but a
+full daemon restart loses that buffer. These apply before and after Save and
+belong to the retained reliability/observability work.
 
 The first implementation supports one host web command in an unconfigured
 checkout, using the existing dashboard and managed-service behavior. The
