@@ -7,10 +7,12 @@ remaining rollout gates are recorded below; this is not an installed-release cla
 
 ## Purpose
 
-A developer should be able to try locald with the command they already use,
-get a trusted local URL and useful dashboard, and decide afterward whether to
-put that command in the repository. Configuration should follow demonstrated
-value. The first experience should demonstrate locald managing the service.
+The everyday locald experience starts with `try`: bring in the command already
+used for a project, get a trusted local URL and useful dashboard, and work on
+the project. Postponing Save is central to that experience. A developer can keep
+using the setup stored by locald and save it when putting it in the repository
+becomes useful for review and sharing. There is no expected deadline or eventual
+requirement to save.
 
 The previously shipped `try` implementation starts an attached shell child, waits for it,
 then offers to save. It has no managed URL or daemon-owned service. This proposal

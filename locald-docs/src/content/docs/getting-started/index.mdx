@@ -1,11 +1,15 @@
 ---
 title: Your First Project
-description: Try a web command, keep it available, and save it when you are ready.
+description: Bring your web command into locald and work on your project. Save the setup when it belongs in the repo.
 ---
 
 This guide describes the managed-try implementation in this source revision.
 Older releases run `try` in the terminal and do not provide this workflow.
 Check `locald try --help`: it should describe a daemon-managed command.
+
+Start with the command you already use. `locald try` brings it into locald so
+you can open the app, use its logs and work on the project. Keep using that
+setup for as long as you like. Save it when putting it in the repo becomes useful.
 
 ## Install and set up once
 
@@ -92,6 +96,10 @@ requests do not currently renew that policy's activity window.
 
 ## Save when it is useful
 
+Saving is optional. Use it when you want to review the setup in version control
+or share it with someone cloning the repo. Continuing to work with the setup
+stored by locald gives you the same availability and recovery.
+
 ```sh
 locald save
 ```
@@ -110,6 +118,8 @@ sharing the file. An existing configuration file is never overwritten.
 
 After saving, `locald up` is the normal explicit start/resume command. A colleague
 cloning the repository gets the service declaration, not your personal policy.
+
+## Discard a setup you no longer need
 
 To stop the project and remove its unsaved setup from locald, use dashboard
 **Discard** or:

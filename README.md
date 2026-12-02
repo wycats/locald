@@ -29,7 +29,12 @@ This repo is a Rust workspace with a small privileged helper (`locald-shim`) and
 
 Contributing guide: see `CONTRIBUTING.md`.
 
-## Trying a project
+## Start with your command
+
+The everyday locald experience starts with `try`: bring in the command you
+already use and keep working on your project. Save the setup when putting it
+in the repo becomes useful. You can keep using the locally stored setup without
+saving it.
 
 This source revision introduces managed try; older releases use an attached
 command. After privileged setup, `locald try 'pnpm dev --port "$PORT"'` keeps

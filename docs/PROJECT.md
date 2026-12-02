@@ -7,9 +7,13 @@ The next milestone is one dependable workflow a Vercel colleague can try on a
 real project. Prioritize a coherent supported experience over completing every
 historical feature or the entire release roadmap.
 
-After one explicit privileged setup, `locald try` should demonstrate trusted
-URLs, managed availability and useful logs without first requiring repository
-configuration. A draft is the setup stored by locald before it is saved to the
+The everyday experience starts with `locald try`: after one explicit privileged
+setup, bring an existing command into locald and work on the project with trusted
+URLs, managed availability and useful logs. Postponing Save is central to this
+workflow. Save when putting the setup in the repo becomes useful for review and
+sharing; there is no requirement to do so to keep using locald.
+
+A draft is the setup stored by locald before it is saved to the
 repo. Locald already manages the project; availability, supervision, recovery
 and restart behavior are the same before and after Save. Saving writes
 `locald.toml` for review and sharing, with `locald up` for subsequent starts.
@@ -76,8 +80,8 @@ PR preparation also reproduced an unwanted automatic retry after saving and
 explicitly retrying a never-ready command. The source correction retains attempt
 tracking until Ready, preserving the same retry rule before and after Save.
 Its new regression still needs to run; earlier qualification covers the preceding
-candidate, not this final correction. The approved external build volume is
-currently unavailable, so final native validation is pending.
+candidate, not this final correction. Final native validation is pending
+adequate space on the approved external build volume.
 
 The first implementation supports one host web command in an unconfigured
 checkout, using the existing dashboard and managed-service behavior. The

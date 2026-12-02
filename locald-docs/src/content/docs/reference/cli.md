@@ -4,7 +4,7 @@ title: CLI Reference
 
 `locald` provides a powerful CLI for managing your development environment.
 
-> **Core focus**: The first-use workflow is setup → `locald try` → inspect/pause → save. Use `locald up` for a configured project. Optional or experimental commands are secondary.
+> **Core focus**: Start everyday development with `locald try` and work on the project. Save when putting the setup in the repo becomes useful; saving is optional. Use `locald up` for a configured project. Optional or experimental commands are secondary.
 
 For the canonical taught vocabulary (verbs/nouns and stability rules), see RFC 0114 “Surface Contract v1”.
 
