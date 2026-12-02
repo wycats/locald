@@ -8,10 +8,12 @@ import {
 	serviceDestination,
 	serviceDisplayName,
 	serviceActionName,
-	serviceLifecycleLabel,
+	serviceCondition,
+	serviceStatusLabel,
+	serviceIsReady,
 	serviceLifecycleSummary
 } from './service-presentation';
-import type { ServiceStatus } from './types';
+import type { PublicationState, ServiceStatus } from './types';
 
 function service(overrides: Partial<ServiceStatus> = {}): ServiceStatus {
 	return {
@@ -36,6 +38,23 @@ function service(overrides: Partial<ServiceStatus> = {}): ServiceStatus {
 }
 
 describe('service identity and destinations', () => {
+	it('only emphasizes a ready destination, retaining links for unavailable services', () => {
+		expect(serviceIsReady(service())).toBe(true);
+		for (const overrides of [
+			{ status: 'stopped' as const },
+			{ health_status: 'Unhealthy' },
+			{ health_status: 'Unknown' }
+		]) {
+			const unavailable = service(overrides);
+			expect(serviceIsReady(unavailable)).toBe(false);
+			expect(serviceDestination(unavailable)).toBe('https://example.localhost');
+		}
+	});
+	it('uses an explicit browser destination while retaining the semantic origin', () => {
+		const board = service({ open_url: 'https://example.localhost/board?view=today#notes' });
+		expect(serviceDestination(board)).toBe(board.open_url);
+		expect(board.url).toBe('https://example.localhost');
+	});
 	it('targets the exact service name within its instance and retains legacy selectors', () => {
 		expect(serviceActionName(service({ service_name: 'web:admin' }))).toBe('web:admin');
 		expect(serviceActionName(service({ instance_id: null, service_name: 'web:admin' }))).toBe(
@@ -81,6 +100,62 @@ describe('service identity and destinations', () => {
 	});
 });
 
+describe('service condition', () => {
+	const read = (overrides: Partial<ServiceStatus>) => {
+		const reported = service(overrides);
+		return [serviceCondition(reported), serviceStatusLabel(reported)];
+	};
+
+	it('reads a managed service from its own lifecycle and health report', () => {
+		expect(read({})).toEqual(['ready', 'Running']);
+		expect(read({ health_status: 'Starting' })).toEqual(['starting', 'Starting']);
+		expect(read({ status: 'building', health_status: 'Starting' })).toEqual([
+			'starting',
+			'Building'
+		]);
+		expect(read({ health_status: 'Unhealthy' })).toEqual(['problem', 'Unhealthy']);
+		// Servers and fixtures differ in the case of the health they report.
+		expect(read({ health_status: 'healthy' })).toEqual(['ready', 'Running']);
+		expect(read({ health_status: 'unhealthy' })).toEqual(['problem', 'Unhealthy']);
+	});
+
+	it('treats a stopped service as a problem only when its own start failed', () => {
+		for (const health_status of ['Unknown', 'Starting', 'Healthy']) {
+			expect(read({ status: 'stopped', pid: null, health_status })).toEqual(['idle', 'Stopped']);
+		}
+		expect(read({ status: 'stopped', pid: null, health_status: 'Unhealthy' })).toEqual([
+			'problem',
+			'Failed'
+		]);
+	});
+
+	it('does not call a running service healthy before its health is reported', () => {
+		const unreported = service({ health_status: 'Unknown' });
+		expect(serviceCondition(unreported)).toBe('idle');
+		expect(serviceStatusLabel(unreported)).toBe('Running');
+		expect(serviceIsReady(unreported)).toBe(false);
+	});
+
+	it('reads an app-managed service from its publication, not its derived health', () => {
+		const published = (state?: PublicationState, health_status = 'Unknown') =>
+			service({
+				service_type: 'published',
+				status: 'externally_managed',
+				health_status,
+				publication: state && { state, origin: 'https://example.localhost', explanation: '' }
+			});
+		expect(serviceCondition(published('ready', 'Healthy'))).toBe('ready');
+		expect(serviceCondition(published('checking_endpoint', 'Starting'))).toBe('starting');
+		expect(serviceCondition(published('endpoint_unhealthy', 'Unhealthy'))).toBe('problem');
+		// The server reports a paused route's health as starting; nothing is starting.
+		expect(serviceCondition(published('route_paused', 'Starting'))).toBe('idle');
+		expect(serviceCondition(published('waiting_for_publisher'))).toBe('idle');
+		expect(serviceCondition(published('instance_missing'))).toBe('idle');
+		expect(serviceCondition(published())).toBe('idle');
+		expect(serviceStatusLabel(published('endpoint_unhealthy', 'Unhealthy'))).toBe('Unavailable');
+	});
+});
+
 describe('published service presentation', () => {
 	const published = service({
 		name: 'example:workbench',
@@ -104,9 +179,18 @@ describe('published service presentation', () => {
 		expect(isPublishedService(published)).toBe(true);
 		expect(managedServices([service(), published])).toEqual([service()]);
 	});
+	it('keeps the published origin authoritative over browser metadata', () => {
+		expect(serviceDestination({ ...published, open_url: 'https://wrong.invalid' })).toBe(
+			published.publication?.origin
+		);
+	});
 
 	it('uses the publication state instead of pretending the process is stopped', () => {
-		expect(serviceLifecycleLabel(published)).toBe('Waiting for app');
+		expect(serviceIsReady(published)).toBe(false);
+		expect(
+			serviceIsReady({ ...published, publication: { ...published.publication!, state: 'ready' } })
+		).toBe(true);
+		expect(serviceStatusLabel(published)).toBe('Waiting for app');
 		expect(publicationStateLabel('route_paused')).toBe('Paused');
 		expect(publicationStateLabel('instance_missing')).toBe('Worktree missing');
 	});
@@ -273,11 +357,11 @@ describe('plain service readiness and guidance', () => {
 			})
 		);
 		const unknown = service({ service_type: 'published', status: 'externally_managed' });
-		expect(serviceLifecycleLabel(unknown)).toBe('Status unknown');
+		expect(serviceStatusLabel(unknown)).toBe('Status unknown');
 		expect(serviceLifecycleSummary([])).toBe('No services');
 		expect(serviceLifecycleSummary([unknown])).toBe('1 status unknown');
 		const managed = [service(), service({ status: 'building' }), service({ status: 'stopped' })];
-		expect(managed.map(serviceLifecycleLabel)).toEqual(['Running', 'Building', 'Stopped']);
+		expect(managed.map(serviceStatusLabel)).toEqual(['Running', 'Building', 'Stopped']);
 		expect(serviceLifecycleSummary(managed)).toBe('1 running · 1 building · 1 stopped');
 		const summary =
 			'1 ready · 1 waiting for app · 1 checking connection · 1 unavailable · 1 paused · 1 worktree missing';

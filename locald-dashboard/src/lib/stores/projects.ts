@@ -12,9 +12,8 @@ function createProjectsStore() {
 				const projects = await getProjects();
 				set(projects);
 			} catch {
-				// If the daemon isn't running or the endpoint isn't available yet,
-				// fall back to an empty list. The SSE reconnect will refresh later.
-				set([]);
+				// Retain checkout identity through reconnects. A failed read is not
+				// evidence that the projects disappeared; the connection UI marks it stale.
 			}
 		}
 	};

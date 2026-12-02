@@ -14,17 +14,15 @@
 	$: html = converter.toHtml(message);
 </script>
 
-<span class="log-msg">
-	<!-- eslint-disable-next-line svelte/no-at-html-tags -->
-	{@html html}
-</span>
+<!-- eslint-disable-next-line svelte/no-at-html-tags -->
+<span class="log-msg">{@html html}</span>
 
 <style>
 	.log-msg {
 		color: #d4d4d8;
 		white-space: pre-wrap;
-		word-break: break-all;
-		font-family: 'JetBrains Mono', monospace;
+		overflow-wrap: anywhere;
+		font-family: var(--font-mono, monospace);
 	}
 
 	/* Ensure ANSI colors render with sufficient contrast */

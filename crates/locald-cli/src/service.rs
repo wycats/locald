@@ -59,6 +59,7 @@ pub fn add_exec(command: String, name: Option<String>, port: Option<u16>) -> Res
 
     let service_config = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
         common: CommonServiceConfig {
+            open_path: None,
             port,
             listeners: Vec::new(),
             generated: BTreeMap::default(),
@@ -94,6 +95,7 @@ pub fn add_container(
     let service_config =
         ServiceConfig::Typed(TypedServiceConfig::Container(ContainerServiceConfig {
             common: CommonServiceConfig {
+                open_path: None,
                 port: None,
                 listeners: Vec::new(),
                 generated: BTreeMap::default(),
@@ -124,6 +126,7 @@ pub fn add_postgres(name: &str, version: Option<String>) -> Result<()> {
     let service_config =
         ServiceConfig::Typed(TypedServiceConfig::Postgres(PostgresServiceConfig {
             common: CommonServiceConfig {
+                open_path: None,
                 port: None,
                 listeners: Vec::new(),
                 generated: BTreeMap::default(),
@@ -156,6 +159,7 @@ pub fn add_site(
 
     let service_config = ServiceConfig::Typed(TypedServiceConfig::Site(SiteServiceConfig {
         common: CommonServiceConfig {
+            open_path: None,
             port,
             listeners: Vec::new(),
             generated: BTreeMap::default(),

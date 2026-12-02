@@ -56,9 +56,7 @@
 					{/if}
 				</span>
 			</div>
-			<div class="muted">
-				This view adds the daemon to the Deck as a virtual service (“System Normal”).
-			</div>
+			<div class="muted">This connection carries service status and logs from locald.</div>
 		</div>
 
 		<div class="card">

@@ -1,14 +1,23 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
 
-const ids = [
-  "00000000-0000-0000-0000-000000000001",
-  "00000000-0000-0000-0000-000000000002",
-];
+// Sidebar service rows in the isolated fixture: where they lead, what their
+// menus offer, and how the list is organized. The everyday project workflow
+// (log scope, monitoring, failure guidance) lives in project-workflow.spec.ts.
+// Checkouts 0 and 1 are both named "shop"; see scripts/service-card-fixture.mjs.
+const ids = [1, 2, 3, 4].map((n) => `00000000-0000-0000-0000-00000000000${n}`);
+const checkouts = ["/fixture/feature-a/shop", "/fixture/feature-b/shop"];
+const serviceRows = 11;
 const longDestination = "https://a-deliberately-long-web-service-hostname.feature-a.locald-fixture.invalid";
 const row = (page: Page, index: number, name: string) => page.locator(
   `[data-testid="service-row"][data-service-key="${ids[index]}/${name}"]`,
 );
-const inspect = (item: Locator, name: string) => item.getByRole("button", { name: `Inspect shop:${name}`, exact: true });
+// A sidebar service row navigates to its checkout; it is not a monitoring toggle.
+const select = (item: Locator) => item.locator(".service-select");
+const header = (page: Page, index: number) => page.locator(`.rack-group-header[data-project-path="${checkouts[index]}"]`);
+const heading = (page: Page, index: number) => header(page, index).locator(".group-title");
+const section = (page: Page, name: string) => page.locator(".rack-section-header").filter({ hasText: name });
+// The project pane's own row for a service, with its own options menu.
+const paneRow = (page: Page, name: string) => page.locator(".project-view .service-row").filter({ has: page.getByText(name, { exact: true }) });
 const addressButton = (item: Locator, name: string) => item.getByRole("button", { name: `Service options for shop:${name}`, exact: true });
 const addressDialog = (item: Locator, name: string) => item.getByRole("dialog", { name: `Service options for shop:${name}`, exact: true });
 
@@ -29,13 +38,36 @@ test.beforeEach(async ({ page, context, request, baseURL }) => {
   });
   await page.goto("/");
   await expect(page.locator("body")).toHaveAttribute("data-sse-connected", "true");
-  await expect(page.getByTestId("service-row")).toHaveCount(9);
+  await expect(page.getByTestId("service-row")).toHaveCount(serviceRows);
 });
 
 test.afterEach(async ({ request }) => {
   const recorded = await (await request.get("/__fixture/requests")).json();
   expect(recorded.unexpected).toEqual([]);
 });
+
+for (const action of ["start", "stop", "restart"] as const) {
+  test(`the command palette sends the exact configured service for ${action}`, async ({ page }) => {
+    // A colon is part of this service's configured name, not a project separator.
+    if (action === "start") {
+      await page.request.post(`/__fixture/condition?instance=${ids[0]}&service=web%3Apreview`, {
+        data: { status: "stopped", health_status: "unknown" },
+      });
+      await expect(row(page, 0, "web:preview").locator(".service-state")).toHaveText("Stopped");
+    }
+    const submitted: string[] = [];
+    await page.route(`**/api/instances/*/services/*/${action}`, async route => {
+      submitted.push(new URL(route.request().url()).pathname);
+      await route.fulfill({ status: 200, json: {} });
+    });
+    await page.keyboard.press("ControlOrMeta+k");
+    const verb = action[0].toUpperCase() + action.slice(1);
+    await page.getByPlaceholder("Type a command...").fill(`${verb} shop:web:preview`);
+    await page.locator(".palette").getByRole("button", { name: `${verb} shop:web:preview`, exact: true }).first().click();
+    await expect.poll(() => submitted).toEqual([`/api/instances/${ids[0]}/services/web%3Apreview/${action}`]);
+    await expect(page.locator(".palette")).toHaveCount(0);
+  });
+}
 
 async function geometry(item: Locator) {
   return item.evaluate((element) => {
@@ -45,7 +77,7 @@ async function geometry(item: Locator) {
     };
     return {
       row: bounds(element),
-      inspect: bounds(element.querySelector(".service-inspect")!),
+      select: bounds(element.querySelector(".service-select")!),
       destination: bounds(element.querySelector(".service-url")!),
       address: bounds(element.querySelector('button[aria-label^="Service options for "]')!),
     };
@@ -64,10 +96,10 @@ for (const viewport of [{ width: 945, height: 963 }, { width: 1440, height: 1000
     const item = row(page, 0, "web:preview");
     await item.scrollIntoViewIfNeeded();
     const initial = await geometry(item);
-    assertSeparate(initial.inspect, initial.destination);
+    assertSeparate(initial.select, initial.destination);
     assertSeparate(initial.destination, initial.address);
-    assertSeparate(initial.inspect, initial.address);
-    for (const bounds of [initial.inspect, initial.destination, initial.address ]) {
+    assertSeparate(initial.select, initial.address);
+    for (const bounds of [initial.select, initial.destination, initial.address ]) {
       expect(bounds.width).toBeGreaterThan(0);
       expect(bounds.x).toBeGreaterThanOrEqual(initial.row.x);
       expect(bounds.x + bounds.width).toBeLessThanOrEqual(initial.row.x + initial.row.width + 0.5);
@@ -90,32 +122,31 @@ for (const viewport of [{ width: 945, height: 963 }, { width: 1440, height: 1000
 }
 
 for (const width of [1027, 390]) {
-  test(`project hierarchy keeps services closer to their parent than the next project at ${width}px`, async ({ page }) => {
+  test(`project hierarchy keeps services closer to their parent than to the next project at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1203 });
-    const headers = page.locator(".rack-group-header");
-    const firstHeader = await headers.nth(0).boundingBox();
-    const nextHeader = await headers.nth(1).boundingBox();
-    const firstService = await row(page, 0, "web:preview").boundingBox();
-    const lastService = await row(page, 0, "database").boundingBox();
-    const title = await headers.nth(0).locator(".group-title").boundingBox();
-    const serviceName = await row(page, 0, "web:preview").locator(".service-name").boundingBox();
+    // "plan" and feature-a's "shop" are neighbours in the Running group.
+    const parent = await page.locator('.rack-group-header[data-project-path="/fixture/plan"]').boundingBox();
+    const service = await row(page, 2, "whiteboard").boundingBox();
+    const next = await header(page, 0).boundingBox();
+    const title = await page.locator('.rack-group-header[data-project-path="/fixture/plan"] .group-title').boundingBox();
+    const serviceName = await row(page, 2, "whiteboard").locator(".service-name").boundingBox();
     expect(serviceName!.x).toBeGreaterThan(title!.x);
-    const withinProjectGap = firstService!.y - (firstHeader!.y + firstHeader!.height);
-    const betweenProjectsGap = nextHeader!.y - (lastService!.y + lastService!.height);
+    const withinProjectGap = service!.y - (parent!.y + parent!.height);
+    const betweenProjectsGap = next!.y - (service!.y + service!.height);
     expect(withinProjectGap).toBeGreaterThanOrEqual(0);
     expect(betweenProjectsGap).toBeGreaterThan(withinProjectGap);
-    await expect(headers.nth(0).locator(".group-title")).toHaveCSS("text-transform", "none");
-    await expect(headers.nth(0).getByTestId("checkout-label")).toHaveText("feature-a/shop");
+    await expect(heading(page, 0)).toHaveCSS("text-transform", "none");
+    await expect(header(page, 0).getByTestId("checkout-label")).toHaveText("feature-a/shop");
   });
 }
 
 test("same-name checkouts are distinguishable and all lifecycle states retain truthful destinations", async ({ page }) => {
-  const labels = page.getByTestId("checkout-label");
-  await expect(labels).toHaveCount(2);
-  await expect(labels.nth(0)).toHaveText("feature-a/shop");
-  await expect(labels.nth(1)).toHaveText("feature-b/shop");
-  await expect(labels.nth(0)).toHaveAttribute("title", "/fixture/feature-a/shop");
-  await expect(labels.nth(1)).toHaveAttribute("title", "/fixture/feature-b/shop");
+  // Only the two checkouts that share a name need a qualifier.
+  await expect(page.getByTestId("checkout-label")).toHaveCount(2);
+  for (const [index, label] of ["feature-a/shop", "feature-b/shop"].entries()) {
+    await expect(header(page, index).getByTestId("checkout-label")).toHaveText(label);
+    await expect(header(page, index).getByTestId("checkout-label")).toHaveAttribute("title", checkouts[index]);
+  }
   await expect(page.getByTestId("service-row").getByTestId("checkout-label")).toHaveCount(0);
   for (const name of ["api", "docs"]) {
     await expect(row(page, 0, name).getByRole("link")).toHaveAttribute("href", `https://${name}.feature-a.locald-fixture.invalid`);
@@ -167,23 +198,6 @@ test("compact rows prioritize names and keep publication explanations behind dis
   await expect(publication.locator(".publication-guidance")).toBeHidden();
 });
 
-test("inspect Enter and Space each toggle only their exact colon-containing service", async ({ page, request }) => {
-  const item = row(page, 0, "web:preview");
-  const button = inspect(item, "web:preview");
-  await button.focus();
-  await button.press("Enter");
-  await expect(button).toHaveAttribute("aria-pressed", "true");
-  const selectionColor = await item.evaluate(el => getComputedStyle(el).backgroundColor);
-  await item.hover();
-  await expect(item).toHaveCSS("background-color", selectionColor);
-  await expect.poll(() => new URL(page.url()).searchParams.get("monitor")).toBe(`${ids[0]}/web:preview`);
-  await expect(inspect(row(page, 1, "web:preview"), "web:preview")).toHaveAttribute("aria-pressed", "false");
-  await button.press("Space");
-  await expect(button).toHaveAttribute("aria-pressed", "false");
-  await expect.poll(() => new URL(page.url()).searchParams.get("monitor")).toBeNull();
-  expect((await (await request.get("/__fixture/requests")).json()).requests).toEqual([]);
-});
-
 for (const [state, label, explanation, nextStep] of [
   ["ready", "Ready", "Another application runs this service. It is ready to open at this address.", null],
   ["waiting_for_publisher", "Waiting for app", "Another application starts this service. locald is waiting for it to connect.", "Start the service in that application."],
@@ -195,7 +209,7 @@ for (const [state, label, explanation, nextStep] of [
   test(`app-managed ${state} explains readiness without managed controls`, async ({ page, request }) => {
     expect((await request.post(`/__fixture/publication?state=${state}`)).ok()).toBe(true);
     const item = row(page, 1, "storybook");
-    await expect(page.getByTestId("service-row")).toHaveCount(9);
+    await expect(page.getByTestId("service-row")).toHaveCount(serviceRows);
     await expect(item.locator(".publication-state")).toHaveText(label);
     await addressButton(item, "storybook").click();
     await expect(item.locator(".publication-guidance p").first()).toHaveText(explanation);
@@ -208,58 +222,45 @@ for (const [state, label, explanation, nextStep] of [
 }
 
 for (const width of [945, 390]) {
-  test(`healthy project headers show identity without repeated operational metadata at ${width}px`, async ({ page }) => {
+  test(`project headings show identity and a short state, never operational detail, at ${width}px`, async ({ page, request }) => {
     await page.setViewportSize({ width, height: 963 });
-    const headers = page.locator(".rack-group-header");
-    await expect(headers).toHaveCount(2);
-    await expect(headers.nth(1)).toContainText("feature-b/shop");
-    await expect(headers.nth(1)).not.toContainText("running");
-    await expect(headers.nth(1).getByRole("button")).toHaveCount(1);
-    for (const item of [row(page, 0, "web:preview"), row(page, 0, "database")]) {
-      const branch = await item.evaluate(el => ({
-        stem: getComputedStyle(el, "::before").borderLeftWidth,
-        twig: getComputedStyle(el, "::after").borderTopWidth
-      }));
-      expect(branch).toEqual({stem:"1px",twig:"1px"});
-    }
+    const projects = await (await request.get("/api/projects")).json();
+    const failed = projects.find((project: { availability: { last_error?: string } }) => project.availability.last_error);
+    // A healthy project is named and qualified, with nothing else to read.
+    await expect(header(page, 0)).toHaveText(/^\s*shop\s+feature-a\/shop\s*$/);
+    await expect(header(page, 0).getByRole("button")).toHaveCount(1);
+    // A failed project says so in one word. Its diagnostic stays out of navigation.
+    const failing = page.locator(`.rack-group-header[data-project-path="${failed.project_path}"]`);
+    await expect(failing.locator(".group-state")).toHaveText("Failed");
+    await expect(page.getByRole("navigation", { name: "Projects" })).not.toContainText("failed readiness");
+    await expect(page.getByRole("navigation", { name: "Projects" })).not.toContainText("No such file or directory");
+    // Keep-running policy is a mark of its own, independent of the group a project is in.
+    await expect(failing.getByLabel("Keep available: On")).toBeVisible();
+    await expect(header(page, 0).getByLabel("Keep available: On")).toHaveCount(0);
   });
 }
 
-test("project failures stay visible and the heading opens exact availability details", async ({ page, request }, testInfo) => {
+test("projects are grouped by current condition, and quiet groups start collapsed without hiding their checkouts from search", async ({ page, request }) => {
   const projects = await (await request.get("/api/projects")).json();
-  projects[1].availability.state = "failed";
-  projects[1].availability.last_error = "Fixture startup failed; locald will retry automatically.";
+  projects[1].availability = { ...projects[1].availability, state: "stopped", desired: false };
   await page.route("**/api/projects", route => route.fulfill({ json: projects }));
   await page.reload();
-  const headers = page.locator(".rack-group-header");
-  await expect(headers.nth(1).locator(".group-issue")).toHaveText("Failed");
-  await expect(headers.nth(0).locator(".group-issue")).toHaveCount(0);
-  await page.screenshot({ path: testInfo.outputPath("project-failure-tree.png") });
-  await headers.nth(1).getByRole("button").click();
-  await expect(headers.nth(1).getByRole("button")).toHaveAttribute("aria-pressed", "true");
-  await expect(headers.nth(0).getByRole("button")).toHaveAttribute("aria-pressed", "false");
-  await expect.poll(() => new URL(page.url()).searchParams.get("project")).toBe("/fixture/feature-b/shop");
-  await expect(page.locator(".availability-copy")).toContainText(projects[1].availability.last_error);
-  await expect(page.locator(".availability-actions").getByRole("button", { name: "Resume", exact: true })).toBeVisible();
-  await page.setViewportSize({ width: 390, height: 844 });
-  const copy = await page.locator(".availability-copy").boundingBox();
-  const actions = await page.locator(".availability-actions").boundingBox();
-  expect(copy!.width).toBeGreaterThan(200);
-  expect(actions!.y).toBeGreaterThanOrEqual(copy!.y + copy!.height);
-  await page.screenshot({ path: testInfo.outputPath("project-details-390.png") });
-  expect((await (await request.get("/__fixture/requests")).json()).requests).toEqual([]);
-});
-
-test("Recent begins collapsed and expands without losing exact service identities", async ({ page, request }) => {
-  const projects = await (await request.get("/api/projects")).json();
-  projects[1].section = "Recent";
-  await page.route("**/api/projects", route => route.fulfill({ json: projects }));
-  await page.reload();
-  const recent = page.getByRole("button", { name: /^Recent · 1 project$/i });
-  await expect(recent).toHaveAttribute("aria-expanded", "false");
+  await expect(section(page, "Needs attention")).toHaveAttribute("aria-expanded", "true");
+  await expect(section(page, "Running")).toHaveAttribute("aria-expanded", "true");
+  const stopped = section(page, "Stopped");
+  await expect(stopped).toHaveAttribute("aria-expanded", "false");
+  await expect(stopped).toContainText("1");
   await expect(row(page, 1, "web:preview")).toHaveCount(0);
-  await recent.click();
-  await expect(recent).toHaveAttribute("aria-expanded", "true");
+  await expect(row(page, 0, "web:preview")).toBeVisible();
+  // Search reaches a collapsed checkout by its path.
+  const search = page.getByRole("textbox", { name: "Find a project" });
+  await search.fill("feature-b");
+  await expect(row(page, 1, "web:preview")).toBeVisible();
+  await expect(row(page, 0, "web:preview")).toHaveCount(0);
+  await search.fill("");
+  await expect(row(page, 1, "web:preview")).toHaveCount(0);
+  await stopped.click();
+  await expect(stopped).toHaveAttribute("aria-expanded", "true");
   await expect(row(page, 1, "web:preview")).toBeVisible();
   await expect(row(page, 0, "web:preview")).toBeVisible();
 });
@@ -267,38 +268,39 @@ test("Recent begins collapsed and expands without losing exact service identitie
 test("unlisted worktree headings collapse their exact group until project attachment arrives", async ({ page, request }) => {
   const projects = await (await request.get("/api/projects")).json();
   let attached = false;
-  await page.route("**/api/projects", route => route.fulfill({ json: attached ? projects : [projects[0]] }));
+  await page.route("**/api/projects", route => route.fulfill({ json: attached ? projects : projects.filter((_: unknown, index: number) => index !== 1) }));
   await page.reload();
-  const heading = page.locator('[data-project-path="/fixture/feature-b/shop"] .group-title');
-  await expect(heading).toHaveAttribute("aria-expanded", "true");
-  await expect(heading).not.toHaveAttribute("aria-pressed");
-  await heading.click();
-  await expect(heading).toHaveAttribute("aria-expanded", "false");
+  const title = heading(page, 1);
+  await expect(title).toHaveAttribute("aria-expanded", "true");
+  await title.click();
+  await expect(title).toHaveAttribute("aria-expanded", "false");
   await expect(row(page, 1, "web:preview")).toHaveCount(0);
   await expect(row(page, 0, "web:preview")).toBeVisible();
   expect(new URL(page.url()).searchParams.get("project")).toBeNull();
-  await heading.press("Enter");
+  await title.press("Enter");
   await expect(row(page, 1, "web:preview")).toBeVisible();
-  await heading.press("Space");
+  await title.press("Space");
   await expect(row(page, 1, "web:preview")).toHaveCount(0);
   attached = true;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(heading).toHaveAttribute("aria-pressed", "false");
-  await expect(heading).not.toHaveAttribute("aria-expanded");
+  // Once the project is known, its heading selects it and no longer folds it.
+  await expect(title).not.toHaveAttribute("aria-expanded");
+  await expect(title).not.toHaveAttribute("aria-current");
   await expect(row(page, 1, "web:preview")).toBeVisible();
-  await heading.click();
-  await expect(heading).toHaveAttribute("aria-pressed", "true");
-  await expect.poll(() => new URL(page.url()).searchParams.get("project")).toBe(projects[1].project_path);
+  await title.click();
+  await expect(title).toHaveAttribute("aria-current", "page");
+  await expect.poll(() => new URL(page.url()).searchParams.get("project")).toBe(checkouts[1]);
 });
 
 for (const source of ["sidebar", "project"] as const) {
   for (const status of [200, 500]) {
-    test(`pending ${source} restart locks matching controls across surfaces until HTTP ${status}`, async ({ page }) => {
-      await page.locator('[data-project-path="/fixture/feature-a/shop"] .group-title').click();
-      const projectRow = page.locator(".project-view .service-row").filter({ has: page.locator(`a[href="${longDestination}"]`) });
+    test(`pending ${source} restart locks that service's controls in both menus until HTTP ${status}`, async ({ page }) => {
+      await heading(page, 0).click();
       const item = row(page, 0, "web:preview");
-      const sidebarRestart = item.getByRole("button", { name: "Restart shop:web:preview", exact: true });
-      const projectRestart = projectRow.getByTitle("Restart", { exact: true });
+      const pane = paneRow(page, "web:preview");
+      const restart = (surface: Locator) => surface.getByRole("button", { name: "Restart shop:web:preview", exact: true });
+      const stop = (surface: Locator) => surface.getByRole("button", { name: "Stop shop:web:preview", exact: true });
+      const [origin, mirror] = source === "sidebar" ? [item, pane] : [pane, item];
       const submitted: string[] = [];
       let release!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
@@ -308,72 +310,82 @@ for (const source of ["sidebar", "project"] as const) {
         await route.fulfill({ status, json: status === 200 ? {} : { error: "Fixture restart failed" } });
       });
       try {
-        if (source === "sidebar") {
-          await addressButton(item, "web:preview").click();
-          await sidebarRestart.click();
-        } else {
-          await projectRow.hover();
-          await projectRestart.click();
-          await addressButton(item, "web:preview").click();
-        }
+        await addressButton(origin, "web:preview").click();
+        await restart(origin).click();
         await expect.poll(() => submitted).toEqual([`/api/instances/${ids[0]}/services/web%3Apreview/restart`]);
-        await expect(sidebarRestart).toBeDisabled();
-        await expect(item.getByRole("button", { name: "Stop shop:web:preview", exact: true })).toBeDisabled();
-        await expect(projectRestart).toBeDisabled();
-        await expect(projectRow.getByTitle("Stop", { exact: true })).toBeDisabled();
-        await addressDialog(item, "web:preview").getByRole("button", { name: "Close service options", exact: true }).click();
+        await expect(restart(origin)).toBeDisabled();
+        await expect(stop(origin)).toBeDisabled();
+        // The other surface's menu for the same service is locked too.
+        await addressButton(mirror, "web:preview").click();
+        await expect(restart(mirror)).toBeVisible();
+        await expect(restart(mirror)).toBeDisabled();
+        await expect(stop(mirror)).toBeDisabled();
+        await page.keyboard.press("Escape");
+        // The same-named service in the other checkout is unaffected.
         const other = row(page, 1, "web:preview");
         await addressButton(other, "web:preview").click();
-        await expect(other.getByRole("button", { name: "Restart shop:web:preview", exact: true })).toBeEnabled();
+        await expect(restart(other)).toBeEnabled();
+        await page.keyboard.press("Escape");
         expect(submitted).toHaveLength(1);
       } finally {
         release();
       }
-      await expect(projectRestart).toBeEnabled();
-      await addressDialog(row(page, 1, "web:preview"), "web:preview").getByRole("button", { name: "Close service options", exact: true }).click();
-      await addressButton(item, "web:preview").click();
-      await expect(sidebarRestart).toBeEnabled();
-      expect(new URL(page.url()).searchParams.get("project")).toBe("/fixture/feature-a/shop");
+      await addressButton(mirror, "web:preview").click();
+      await expect(restart(mirror)).toBeEnabled();
+      await page.keyboard.press("Escape");
+      await addressButton(origin, "web:preview").click();
+      await expect(restart(origin)).toBeEnabled();
+      expect(new URL(page.url()).searchParams.get("project")).toBe(checkouts[0]);
     });
   }
 }
 
-test("a bookmarked Recent project reveals its selected checkout", async ({ page, request }) => {
+test("a bookmarked project in a collapsed group reveals its selected checkout", async ({ page, request }) => {
   const projects = await (await request.get("/api/projects")).json();
-  projects[1].section = "Recent";
+  projects[1].availability = { ...projects[1].availability, state: "stopped", desired: false };
   await page.route("**/api/projects", route => route.fulfill({ json: projects }));
-  await page.goto(`/?project=${encodeURIComponent(projects[1].project_path)}`);
-  await expect(page.getByRole("button", { name: /^Recent · 1 project$/i })).toHaveAttribute("aria-expanded", "true");
-  const header = page.locator('[data-project-path="/fixture/feature-b/shop"]');
-  await expect(header.locator(".group-title")).toHaveAttribute("aria-pressed", "true");
-  await expect(header.getByTestId("checkout-label")).toHaveText("feature-b/shop");
+  await page.goto(`/?project=${encodeURIComponent(checkouts[1])}`);
+  await expect(section(page, "Stopped")).toHaveAttribute("aria-expanded", "true");
+  await expect(heading(page, 1)).toHaveAttribute("aria-current", "page");
+  await expect(header(page, 1).getByTestId("checkout-label")).toHaveText("feature-b/shop");
   await expect(row(page, 1, "web:preview")).toBeVisible();
 });
 
-test("a selected Active project stays visible when a refresh moves it into Recent", async ({ page, request }) => {
+test("a selected running project stays visible when a refresh moves it into a collapsed group", async ({ page, request }) => {
   const projects = await (await request.get("/api/projects")).json();
   await page.route("**/api/projects", route => route.fulfill({ json: projects }));
-  const header = page.locator('[data-project-path="/fixture/feature-b/shop"]');
-  await header.locator(".group-title").click();
-  await expect(header.locator(".group-title")).toHaveAttribute("aria-pressed", "true");
-  projects[1].section = "Recent";
+  await heading(page, 0).click();
+  await expect(heading(page, 0)).toHaveAttribute("aria-current", "page");
+  await expect(section(page, "Stopped")).toHaveCount(0);
+  projects[0].availability = { ...projects[0].availability, state: "paused", desired: false, paused: true };
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  const recent = page.getByRole("button", { name: /^Recent · 1 project$/i });
-  await expect(recent).toHaveAttribute("aria-expanded", "true");
-  await expect(header.locator(".group-title")).toHaveAttribute("aria-pressed", "true");
-  await expect(header.getByTestId("checkout-label")).toHaveText("feature-b/shop");
-  await expect(row(page, 1, "web:preview")).toBeVisible();
-  // Revealing the selection keeps explicit section controls usable afterward.
-  await recent.click();
-  await expect(recent).toHaveAttribute("aria-expanded", "false");
-  await recent.click();
-  await expect(header.locator(".group-title")).toHaveAttribute("aria-pressed", "true");
+  const stopped = section(page, "Stopped");
+  await expect(stopped).toHaveAttribute("aria-expanded", "true");
+  await expect(heading(page, 0)).toHaveAttribute("aria-current", "page");
+  await expect(header(page, 0).getByTestId("checkout-label")).toHaveText("feature-a/shop");
+  await expect(row(page, 0, "web:preview")).toBeVisible();
+});
+
+test("a group that holds the selection can still be collapsed by hand", async ({ page }) => {
+  await heading(page, 0).click();
+  await expect(heading(page, 0)).toHaveAttribute("aria-current", "page");
+  const running = section(page, "Running");
+  await expect(running).toHaveAttribute("aria-expanded", "true");
+  await running.click();
+  await expect(running).toHaveAttribute("aria-expanded", "false");
+  await expect(row(page, 0, "web:preview")).toHaveCount(0);
+  // The project pane is unaffected, and the group opens again on request.
+  await expect(page.locator(".project-view").getByText(checkouts[0], { exact: true })).toBeVisible();
+  await running.click();
+  await expect(running).toHaveAttribute("aria-expanded", "true");
+  await expect(heading(page, 0)).toHaveAttribute("aria-current", "page");
 });
 
 test("Tab reaches the persistent link and native link activation leaves selection unchanged", async ({ page, request }) => {
   const item = row(page, 0, "web:preview");
-  const button = inspect(item, "web:preview");
+  const button = select(item);
   await button.click();
+  await expect(button).toHaveAttribute("aria-current", "true");
   const selection = page.url();
   await button.focus();
   await page.keyboard.press("Tab");
@@ -392,7 +404,7 @@ test("Tab reaches the persistent link and native link activation leaves selectio
     expect(popup.url()).toBe(`${longDestination}/`);
     await popup.close();
     expect(page.url()).toBe(selection);
-    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await expect(button).toHaveAttribute("aria-current", "true");
   }
   expect((await (await request.get("/__fixture/requests")).json()).requests).toEqual([]);
 });
@@ -424,9 +436,10 @@ test("address popover is keyboard accessible and Escape and close restore trigge
 });
 
 test("address popover light dismiss preserves independent pointer actions and non-navigation focus", async ({ page, request }) => {
-  const item = row(page, 0, "web:preview");
-  const dialog = addressDialog(item, "web:preview");
-  const trigger = addressButton(item, "web:preview");
+  // The menu opens below its row, so the outside targets are rows above it.
+  const item = row(page, 0, "database");
+  const dialog = addressDialog(item, "database");
+  const trigger = addressButton(item, "database");
   const otherRow = row(page, 1, "web:preview");
   const selection = page.url();
   // More opens local UI without goto(), so this directly proves that light
@@ -440,17 +453,17 @@ test("address popover light dismiss preserves independent pointer actions and no
   await expect(more).toHaveAttribute("aria-expanded", "true");
   expect(page.url()).toBe(selection);
 
-  await addressButton(item, "web:preview").click();
+  await trigger.click();
   await expect(dialog).toBeVisible();
-  const otherInspect = inspect(otherRow, "web:preview");
-  await otherInspect.click();
+  const otherSelect = select(otherRow);
+  await otherSelect.click();
   await expect(dialog).toBeHidden();
-  await expect(otherInspect).toHaveAttribute("aria-pressed", "true");
-  await expect(inspect(item, "web:preview")).toHaveAttribute("aria-pressed", "false");
-  await expect.poll(() => new URL(page.url()).searchParams.get("monitor")).toBe(`${ids[1]}/web:preview`);
-  // +page.svelte updateUrl calls goto without keepFocus: SvelteKit deliberately
-  // resets focus after this URL navigation. The popover must leave that route
-  // policy intact and must not restore its own address trigger over it.
+  await expect(otherSelect).toHaveAttribute("aria-current", "true");
+  await expect(select(item)).not.toHaveAttribute("aria-current");
+  await expect.poll(() => new URL(page.url()).searchParams.get("service")).toBe(`${ids[1]}/web:preview`);
+  // +page.svelte navigates with keepFocus, so focus stays on the sidebar row
+  // that was used. The popover must not restore its own address trigger over it.
+  await expect(otherSelect).toBeFocused();
   await expect(trigger).not.toBeFocused();
   expect((await (await request.get("/__fixture/requests")).json()).requests).toEqual([]);
 });
@@ -521,7 +534,7 @@ for (const key of ["Enter", "Space"] as const) {
     const records = (await (await request.get("/__fixture/requests")).json()).requests;
     expect(records).toEqual([{ method: "POST", path: `/api/instances/${ids[1]}/services/web%3Apreview/restart`, instance_id: ids[1], service_name: "web:preview", action: "restart" }]);
     expect(page.url()).toBe(selection);
-    await expect(inspect(item, "web:preview")).toHaveAttribute("aria-pressed", "false");
+    await expect(select(item)).not.toHaveAttribute("aria-current");
   });
 }
 

@@ -121,6 +121,17 @@ $ locald ai schema
           "description": "The Docker image to run.",
           "type": "string"
         },
+        "open_path": {
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "port": {
           "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",
           "type": [
@@ -221,6 +232,17 @@ $ locald ai schema
             "type": "string"
           }
         },
+        "open_path": {
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "port": {
           "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",
           "type": [
@@ -284,6 +306,10 @@ $ locald ai schema
           "$ref": "#/$defs/ProbeConfig"
         }
       ]
+    },
+    "OpenPath": {
+      "description": "An origin-relative browser destination, independent of a health-check URL.",
+      "type": "string"
     },
     "PluginSource": {
       "description": "A plugin source reference in locald.toml./n/n# Example/n```toml/n[plugins]/n# Simple URL reference/nredis = /"https://plugins.locald.dev/redis-plugin-1.0.0.locald-package/"/n/n# URL with checksum verification/npostgres = { url = /"https://plugins.locald.dev/postgres-plugin.locald-package/", sha256 = /"abc123.../" }/n/n# Local path reference (useful for development)/ncustom = { path = /"../my-custom-plugin/target/plugin.wasm/" }/n```",
@@ -373,6 +399,17 @@ $ locald ai schema
           "anyOf": [
             {
               "$ref": "#/$defs/HealthCheckConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open_path": {
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenPath"
             },
             {
               "type": "null"
@@ -615,6 +652,17 @@ $ locald ai schema
             }
           ]
         },
+        "open_path": {
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "path": {
           "description": "The path to the directory to serve.",
           "type": "string"
@@ -807,6 +855,17 @@ $ locald ai schema
           "items": {
             "type": "string"
           }
+        },
+        "open_path": {
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "port": {
           "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",

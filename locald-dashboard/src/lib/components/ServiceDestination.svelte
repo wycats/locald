@@ -22,6 +22,8 @@
 	export let serviceName: string;
 	export let destination: string | null;
 	export let service: ServiceStatus;
+	export let compact = false;
+	export let showLink = true;
 	$: published = isPublishedService(service);
 	$: pending = $pendingActions.some(
 		(action) =>
@@ -87,7 +89,7 @@
 			if (!panel.matches(':popover-open')) return;
 			positionPopover();
 			(destination ? copyButton : closeButton).focus({ preventScroll: true });
-		} else if (panel.contains(document.activeElement)) {
+		} else if (panel.contains(document.activeElement) || document.activeElement === document.body) {
 			trigger.focus({ preventScroll: true });
 		}
 	}
@@ -138,7 +140,7 @@
 </script>
 
 <div class="service-destination">
-	{#if destination}
+	{#if destination && showLink}
 		<a
 			class="service-url"
 			href={destination}
@@ -147,7 +149,7 @@
 			aria-label="Open {destination}"
 			title="Open {destination}"
 		>
-			<span>Open</span><ExternalLink size={11} aria-hidden="true" />
+			<span class:visually-hidden={compact}>Open</span><ExternalLink size={11} aria-hidden="true" />
 		</a>
 	{/if}
 	<button
@@ -222,10 +224,11 @@
 					>Stop</button
 				>
 				<button
+					class="reset-data"
 					disabled={pending}
 					aria-label="Reset {serviceName}"
 					on:click={() => resetServiceWithFeedback(serviceActionName(service), service.instance_id)}
-					>Reset</button
+					>Reset data…</button
 				>
 			{:else}
 				<button
@@ -236,11 +239,32 @@
 				>
 			{/if}
 		</div>
+		{#if service.status === 'running'}<p class="reset-explanation">
+				Reset restarts this service and deletes any database data managed by locald. Confirmation is
+				required.
+			</p>{/if}
 		<div class="process-info">PID: {service.pid || '—'} · Port: {service.port || '—'}</div>
 	{/if}
 </div>
 
 <style>
+	.reset-explanation {
+		color: #a1a1aa;
+		font-size: 11px;
+		line-height: 1.5;
+	}
+	.service-actions .reset-data {
+		color: #f0b1aa;
+		margin-left: auto;
+		border-color: #68413f;
+	}
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+	}
 	.service-actions {
 		display: flex;
 		gap: 8px;
@@ -281,16 +305,20 @@
 	.service-url {
 		display: inline-flex;
 		align-items: center;
+		justify-content: center;
+		min-width: 24px;
+		min-height: 24px;
+		box-sizing: border-box;
 		gap: 4px;
-		padding: 2px 0;
+		padding: 3px;
 		color: #d4d4d8;
 		font-size: 12px;
 		text-decoration: none;
-		border-radius: 2px;
+		border-radius: 4px;
 	}
 	.service-url:hover {
 		color: #f8fafc;
-		text-decoration: underline;
+		background: #27272a;
 	}
 	button {
 		font: inherit;
@@ -316,7 +344,7 @@
 	}
 	a:focus-visible,
 	button:focus-visible {
-		outline: 2px solid #60a5fa;
+		outline: 2px solid #a5adff;
 		outline-offset: 2px;
 	}
 	.destination-popover {

@@ -12,8 +12,79 @@ export type ProjectGroup = ServiceProject & {
 };
 export type RackEntry = { kind: 'section'; section: ProjectSection; count: number } | ProjectGroup;
 
+export type EverydaySection = 'Running' | 'Attention' | 'Stopped' | 'Missing';
+export type EverydayRackEntry =
+	| { kind: 'section'; section: EverydaySection; count: number }
+	| ProjectGroup;
+
+/** Current condition determines placement; Always On remains a separate policy. */
+export function currentSection(project: ProjectGroup): EverydaySection {
+	const state = project.entry?.availability?.state;
+	if (state === 'missing') return 'Missing';
+	if (state === 'failed' || (state === 'degraded' && project.entry?.availability?.desired))
+		return 'Attention';
+	if (state === 'paused' || state === 'stopped') return 'Stopped';
+	if (
+		project.services.some(
+			(service) =>
+				service.health_status?.toLowerCase() === 'unhealthy' ||
+				(service.publication &&
+					['endpoint_unhealthy', 'instance_missing', 'waiting_for_publisher'].includes(
+						service.publication.state
+					))
+		)
+	)
+		return 'Attention';
+	if (state && ['ready', 'starting', 'cooling_down', 'degraded'].includes(state)) return 'Running';
+	if (
+		project.services.some(
+			(service) =>
+				service.status === 'running' ||
+				service.status === 'building' ||
+				service.publication?.state === 'ready'
+		)
+	)
+		return 'Running';
+	if (!state && project.entry?.is_running) return 'Running';
+	return 'Stopped';
+}
+
+export function everydayRackEntries(
+	entries: RackEntry[],
+	collapsed: EverydaySection[],
+	query = ''
+): EverydayRackEntry[] {
+	const search = query.trim().toLowerCase();
+	const projects = entries
+		.filter((entry): entry is ProjectGroup => entry.kind === 'project')
+		.filter(
+			(project) =>
+				!search ||
+				`${project.name} ${project.path ?? ''} ${project.services.map((s) => s.name).join(' ')}`
+					.toLowerCase()
+					.includes(search)
+		);
+	return (['Attention', 'Running', 'Stopped', 'Missing'] as const).flatMap(
+		(section): EverydayRackEntry[] => {
+			const matches = projects
+				.filter((project) => currentSection(project) === section)
+				.sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+			return matches.length
+				? [
+						{ kind: 'section', section, count: matches.length },
+						...(!search && collapsed.includes(section) ? [] : matches)
+					]
+				: [];
+		}
+	);
+}
+
 function projectName(entry: ProjectListEntry): string {
-	return entry.project_name || entry.project_path.split('/').filter(Boolean).pop() || '/';
+	return entry.project_name || pathBasename(entry.project_path);
+}
+
+function pathBasename(path: string): string {
+	return path.split('/').filter(Boolean).pop() || '/';
 }
 
 function serviceProjectKey(project: ServiceProject): string {
@@ -35,6 +106,50 @@ export function checkoutLabel(path: string, peerPaths: string[]): string {
 	return path;
 }
 
+type CheckoutPeer = { name: string; path: string | null };
+
+function checkoutPeers(
+	entries: ProjectListEntry[],
+	serviceProjects: ServiceProject[]
+): CheckoutPeer[] {
+	return [
+		...entries.map((entry) => ({ name: projectName(entry), path: entry.project_path })),
+		...serviceProjects
+	];
+}
+
+/** The qualifier a project name needs; null while the name identifies one checkout. */
+function checkoutQualifier(
+	name: string,
+	path: string | null,
+	peers: CheckoutPeer[]
+): string | null {
+	if (!path) return null;
+	const paths = [
+		...new Set(peers.filter((peer) => peer.name === name && peer.path).map((peer) => peer.path!))
+	];
+	return paths.length > 1 ? checkoutLabel(path, paths) : null;
+}
+
+export type CheckoutIdentity = { path: string; name: string; checkoutLabel: string | null };
+
+/**
+ * How a checkout is named wherever it appears outside the sidebar list, using
+ * the sidebar's rule: project name, qualified only when another checkout shares it.
+ */
+export function checkoutIdentity(
+	path: string,
+	entries: ProjectListEntry[],
+	serviceProjects: ServiceProject[]
+): CheckoutIdentity {
+	const entry = entries.find((candidate) => candidate.project_path === path);
+	const name = entry
+		? projectName(entry)
+		: (serviceProjects.find((project) => project.path === path)?.name ?? pathBasename(path));
+	const peers = [...checkoutPeers(entries, serviceProjects), { name, path }];
+	return { path, name, checkoutLabel: checkoutQualifier(name, path, peers) };
+}
+
 export function buildRackEntries(
 	active: ProjectListEntry[],
 	alwaysOn: ProjectListEntry[],
@@ -45,17 +160,8 @@ export function buildRackEntries(
 	const entries: RackEntry[] = [];
 	const claimed = new Set<ServiceProject>();
 	const attachments = [...active, ...alwaysOn, ...recent];
-	const peers = [
-		...attachments.map((entry) => ({ name: projectName(entry), path: entry.project_path })),
-		...serviceProjects
-	];
-	const labelFor = (name: string, path: string | null) => {
-		if (!path) return null;
-		const paths = [
-			...new Set(peers.filter((peer) => peer.name === name && peer.path).map((peer) => peer.path!))
-		];
-		return paths.length > 1 ? checkoutLabel(path, paths) : null;
-	};
+	const peers = checkoutPeers(attachments, serviceProjects);
+	const labelFor = (name: string, path: string | null) => checkoutQualifier(name, path, peers);
 
 	function addSection(section: ProjectSection, list: ProjectListEntry[]) {
 		if (list.length === 0) return;

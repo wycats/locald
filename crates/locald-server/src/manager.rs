@@ -2594,7 +2594,11 @@ impl ProcessManager {
             None
         };
 
+        let open_url = url
+            .as_deref()
+            .and_then(|origin| service_config.and_then(|config| config.open_url(origin)));
         ServiceStatus {
+            open_url,
             name: name.clone(),
             instance_id: Some(instance_id),
             service_name: Some(configured_name),
@@ -2715,6 +2719,7 @@ impl ProcessManager {
             instance_id: Some(record.id),
             service_name: Some(configured_name),
             service_type: ServiceType::Published,
+            open_url: None,
             pid: None,
             port: None,
             status: ServiceState::ExternallyManaged,
@@ -7611,6 +7616,11 @@ impl ProcessManager {
                 for (key, resolved_env) in &reusable_service_envs {
                     if let Some(service) = services.get_mut(key) {
                         service.config = config.clone();
+                        // Browser metadata follows the committed configuration
+                        // without replacing its process or readiness contract.
+                        if let Some(candidate) = config.services.get(key.name().as_str()) {
+                            service.service_config.update_browser_destination(candidate);
+                        }
                         service.path.clone_from(&path);
                         service.resolved_env.clone_from(resolved_env);
                         Self::advance_service_projection(service);
@@ -36121,7 +36131,7 @@ command = "sleep 30"
     }
 
     #[tokio::test]
-    async fn domain_only_reload_reuses_runtime_and_updates_exact_projections() {
+    async fn metadata_only_reload_reuses_runtime_and_updates_exact_projections() {
         let dir = tempdir().expect("create temporary directory");
         let project_path = dir.path().join("reload-project");
         std::fs::create_dir(&project_path).expect("create project directory");
@@ -36156,6 +36166,7 @@ domain = "{domain}"
 [services.web]
 type = "worker"
 command = "sleep 30"
+open_path = "/{domain}.html"
 
 [services.web.env]
 PATH = "/usr/bin:/bin"
@@ -36186,6 +36197,21 @@ PATH = "/usr/bin:/bin"
             .expect("second controller");
 
         assert!(Arc::ptr_eq(&first_controller, &second_controller));
+        let reloaded_config = manager
+            .services
+            .lock()
+            .await
+            .values()
+            .next()
+            .expect("reloaded service")
+            .service_config
+            .clone();
+        assert_eq!(
+            reloaded_config
+                .open_url("https://second.localhost")
+                .as_deref(),
+            Some("https://second.localhost/second.localhost.html")
+        );
         assert!(
             manager
                 .resolve_service_by_domain("first.localhost")

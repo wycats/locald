@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { afterUpdate, beforeUpdate } from 'svelte';
 	import { projects, services, servicesError, servicesLoading } from '$lib/stores/services';
 	import {
 		projectList,
@@ -8,31 +9,47 @@
 	} from '$lib/stores/projects';
 	import { removeProject, type ProjectListEntry } from '$lib/api';
 	import { toasts } from '$lib/stores/toasts';
-	import { availabilityLabel } from '$lib/availability';
+	import { availabilityLabel, KEEP_AVAILABLE_SUMMARY } from '$lib/availability';
+	import { connection } from '$lib/stores/connection';
 	import {
 		Activity,
+		Pin,
+		Search,
 		Layers,
 		ChevronRight,
 		ChevronDown,
 		RefreshCw,
-		AlertCircle
+		AppWindow,
+		CircleAlert,
+		Terminal
 	} from 'lucide-svelte';
-	import { serviceIdentity } from '$lib/types';
+	import { serviceIdentity, type ServiceStatus } from '$lib/types';
+	import { DAEMON_MONITOR, rackRows } from '$lib/dashboard-navigation';
 	import {
 		isPublishedService,
-		managedServices,
+		serviceCondition,
 		serviceDestination,
 		serviceDisplayName,
-		serviceLifecycleLabel
+		serviceStatusLabel
 	} from '$lib/service-presentation';
-	import { buildRackEntries, type ProjectSection, type RackEntry } from '$lib/rack-projects';
+	import {
+		buildRackEntries,
+		everydayRackEntries,
+		currentSection,
+		type EverydaySection,
+		type EverydayRackEntry,
+		type ProjectGroup
+	} from '$lib/rack-projects';
 	import ServiceDestination from './ServiceDestination.svelte';
 	import Spinner from './Spinner.svelte';
 
 	export let monitored: string[] = [];
 	export let selectedProject: string | null = null;
+	/** The service selected inside the checkout: the one whose logs it shows. */
+	export let selectedService: string | null = null;
 	export let onSelectProject: (path: string | null) => void = () => {};
-	export let onToggleMonitor: (name: string | string[]) => void = () => {};
+	export let onSelectService: (path: string, identity: string) => void = () => {};
+	export let onToggleMonitor: (identity: string) => void = () => {};
 
 	let collapsedGroups: string[] = [];
 	$: clearAttachedGroupCollapse($projectList);
@@ -44,36 +61,55 @@
 		if (retained.length !== collapsedGroups.length) collapsedGroups = retained;
 	}
 
-	let keyboardFocus: string | null = null;
+	let rack: HTMLElement;
+	let focusedBeforeUpdate: HTMLElement | null = null;
+	beforeUpdate(() => {
+		const active = document.activeElement;
+		focusedBeforeUpdate = active instanceof HTMLElement && rack?.contains(active) ? active : null;
+	});
+	afterUpdate(() => {
+		// Moving a keyed row between condition groups can blur its focused control.
+		// Restore only that surviving control, never a removed row or another region.
+		if (focusedBeforeUpdate?.isConnected && document.activeElement === document.body) {
+			focusedBeforeUpdate.focus({ preventScroll: true });
+		}
+		focusedBeforeUpdate = null;
+	});
 	let contextMenu: { x: number; y: number; project: ProjectListEntry } | null = null;
 
-	let collapsedSections: ProjectSection[] = ['Recent'];
-	$: selectedRecentPath =
-		$recentProjects.find((project) => project.project_path === selectedProject)?.project_path ??
-		null;
-	// Reveal the selection when it enters Recent; keep manual collapse available.
-	$: if (selectedRecentPath) revealRecent();
+	let query = '';
+	let collapsedSections: EverydaySection[] = ['Stopped', 'Missing'];
+	$: allEntries = buildRackEntries(
+		$activeProjects,
+		$alwaysOnProjects,
+		$recentProjects,
+		$projects,
+		[]
+	);
+	$: selectedGroup = allEntries.find(
+		(entry) => entry.kind === 'project' && entry.path === selectedProject
+	);
+	$: selectedSection = selectedGroup?.kind === 'project' ? currentSection(selectedGroup) : null;
+	$: revealSelectedSection(selectedProject, selectedSection);
 
-	function revealRecent() {
-		collapsedSections = collapsedSections.filter((section) => section !== 'Recent');
+	function revealSelectedSection(path: string | null, section: EverydaySection | null) {
+		// Reveal a new selection or its changed condition. Reading collapse state
+		// inside this helper keeps an explicit collapse from triggering a reveal.
+		if (path && section && collapsedSections.includes(section)) {
+			collapsedSections = collapsedSections.filter((candidate) => candidate !== section);
+		}
 	}
-
-	const SECTION_COPY: Record<ProjectSection, { label: string; subtitle: string }> = {
-		Active: {
-			label: 'Active',
-			subtitle: 'Demanded or currently available'
-		},
-		AlwaysOn: {
-			label: 'Always On',
-			subtitle: 'Kept available'
-		},
-		Recent: {
-			label: 'Recent',
-			subtitle: 'Known projects'
+	const SECTION_COPY: Record<EverydaySection, { label: string; subtitle: string }> = {
+		Running: { label: 'Running', subtitle: 'Available or starting now' },
+		Attention: { label: 'Needs attention', subtitle: 'Projects that need help' },
+		Stopped: { label: 'Stopped', subtitle: 'Paused and inactive projects' },
+		Missing: {
+			label: 'Checkout missing',
+			subtitle: 'Registrations kept for checkouts no longer on disk'
 		}
 	};
 
-	function toggleSectionCollapse(section: ProjectSection) {
+	function toggleSectionCollapse(section: EverydaySection) {
 		if (collapsedSections.includes(section)) {
 			collapsedSections = collapsedSections.filter((s) => s !== section);
 		} else {
@@ -81,22 +117,10 @@
 		}
 	}
 
-	$: allServices = managedServices(
-		rackEntries.flatMap((entry) =>
-			entry.kind === 'project' && !collapsedGroups.includes(entry.key) ? entry.services : []
-		)
-	);
-
 	// Build an ordered list: section headers interleaved with project groups
-	$: rackEntries = buildRackEntries(
-		$activeProjects,
-		$alwaysOnProjects,
-		$recentProjects,
-		$projects,
-		collapsedSections
-	);
+	$: rackEntries = everydayRackEntries(allEntries, collapsedSections, query);
 
-	function rackEntryKey(entry: RackEntry): string {
+	function rackEntryKey(entry: EverydayRackEntry): string {
 		if (entry.kind === 'section') return `section:${entry.section}`;
 		return `project:${entry.key}`;
 	}
@@ -133,61 +157,51 @@
 		}
 	}
 
+	const KEY_STEPS: Record<string, 1 | -1> = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 };
+
+	// j/k and the arrow keys walk the sidebar's rows. They act on a focused row;
+	// j/k also enter the list while nothing else holds focus, and ArrowDown
+	// leaves the search field for its first result. Typing, links, menus,
+	// dialogs and log scrolling keep these keys.
 	function handleKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
 			closeContextMenu();
 			return;
 		}
 		if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-		const target = event.target instanceof Element ? event.target : null;
-		const control = target?.closest(
-			'a, button, summary, input, textarea, select, [contenteditable], [role="textbox"]'
-		);
-		if (control && !control.classList.contains('service-inspect')) return;
-
-		if (event.key === 'j' || event.key === 'ArrowDown') {
-			event.preventDefault();
-			moveFocus(1);
-		} else if (event.key === 'k' || event.key === 'ArrowUp') {
-			event.preventDefault();
-			moveFocus(-1);
+		const step = KEY_STEPS[event.key];
+		if (!step) return;
+		const target = event.target instanceof HTMLElement ? event.target : null;
+		const rows = rackRows(rack);
+		const row = target?.closest<HTMLElement>('[data-rack-nav]') ?? null;
+		let next: HTMLElement | undefined;
+		if (row) {
+			const index = rows.indexOf(row);
+			next = rows[Math.max(0, Math.min(rows.length - 1, index + step))];
+		} else if (target?.matches('.project-search input') && event.key === 'ArrowDown') {
+			next = rows.find((candidate) => candidate.dataset.rackNav === 'project');
+		} else if (target === document.body && (event.key === 'j' || event.key === 'k')) {
+			// Start from where the user is: the scoped service, else its project.
+			next =
+				rows.findLast((candidate) => candidate.matches('[aria-current]')) ??
+				rows.find(
+					(candidate) =>
+						candidate.dataset.rackNav === 'project' && candidate.dataset.rackKey === selectedProject
+				) ??
+				rows[0];
 		}
+		if (!next) return;
+		event.preventDefault();
+		next.focus({ preventScroll: true });
+		next.scrollIntoView({ block: 'nearest' });
 	}
 
-	function moveFocus(direction: number) {
-		if (allServices.length === 0) return;
-
-		let currentIndex = -1;
-		if (keyboardFocus) {
-			currentIndex = allServices.findIndex((service) => serviceIdentity(service) === keyboardFocus);
-		}
-
-		let nextIndex = currentIndex + direction;
-
-		// Wrap around or clamp? Let's clamp.
-		if (nextIndex < 0) nextIndex = 0;
-		if (nextIndex >= allServices.length) nextIndex = allServices.length - 1;
-
-		keyboardFocus = serviceIdentity(allServices[nextIndex]);
-
-		// Ensure visible
-		ensureVisible(keyboardFocus);
-	}
-
-	function ensureVisible(name: string | null) {
-		if (!name) return;
-		setTimeout(() => {
-			const el = document.getElementById(`inspect-${name}`);
-			if (el) {
-				el.focus({ preventScroll: true });
-				el.scrollIntoView({ block: 'nearest' });
-			}
-		}, 0);
-	}
-
-	function toggleMonitor(name: string, event?: Event) {
-		if (event) event.stopPropagation();
-		onToggleMonitor(name);
+	function selectService(project: ProjectGroup, service: ServiceStatus) {
+		const identity = serviceIdentity(service);
+		// A service reported without a checkout path has no project page, so
+		// monitoring is the only place its output can be shown.
+		if (!project.path) onToggleMonitor(identity);
+		else onSelectService(project.path, identity);
 	}
 
 	function toggleGroupCollapse(group: string) {
@@ -199,7 +213,7 @@
 	}
 
 	function toggleSystemMonitor() {
-		onToggleMonitor('locald');
+		onToggleMonitor(DAEMON_MONITOR);
 	}
 
 	function projectCountLabel(count: number): string {
@@ -214,15 +228,31 @@
 <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
 <div
 	class="rack"
+	bind:this={rack}
 	on:click={() => {
 		closeContextMenu();
 	}}
-	role="application"
+	role="navigation"
+	aria-label="Projects"
 >
 	<div class="rack-header">
 		<div class="logo">locald</div>
 	</div>
 
+	<label class="project-search"
+		><Search size={14} /><input
+			aria-label="Find a project"
+			placeholder="Find a project…"
+			bind:value={query}
+		/></label
+	>
+	<button
+		class="all-projects"
+		class:current={!selectedProject && monitored.length === 0}
+		aria-current={!selectedProject && monitored.length === 0 ? 'page' : undefined}
+		data-rack-nav="all-logs"
+		on:click={() => onSelectProject(null)}>All project logs</button
+	>
 	<div class="rack-list">
 		{#if $servicesLoading && $projects.length === 0}
 			<div class="rack-state">
@@ -231,7 +261,7 @@
 			</div>
 		{:else if $servicesError}
 			<div class="rack-state error">
-				<AlertCircle size={24} />
+				<CircleAlert size={24} />
 				<span class="state-title">Failed to load services</span>
 				<span class="state-message">{$servicesError}</span>
 				<button class="retry-btn" on:click={() => services.refresh()}>
@@ -248,26 +278,31 @@
 				</span>
 			</div>
 		{:else}
+			{#if query.trim() && rackEntries.length === 0}<p class="rack-state">
+					No projects match “{query}”.
+				</p>{/if}
 			{#each rackEntries as rackEntry (rackEntryKey(rackEntry))}
 				{#if rackEntry.kind === 'section'}
-					{@const sectionCollapsed = collapsedSections.includes(rackEntry.section)}
+					{@const sectionCollapsed = !query.trim() && collapsedSections.includes(rackEntry.section)}
 					{@const sectionCopy = SECTION_COPY[rackEntry.section]}
 					<button
 						class="rack-section-header"
+						data-rack-nav="section"
 						title={sectionCopy.subtitle}
 						aria-expanded={!sectionCollapsed}
 						on:click={() => toggleSectionCollapse(rackEntry.section)}
 					>
 						<div class="section-title-row">
-							{#if sectionCollapsed}<ChevronRight size={10} />{:else}<ChevronDown size={10} />{/if}
 							<span>{sectionCopy.label}</span>
-							{#if rackEntry.section === 'Recent'}<span class="section-count"
-									>· {projectCountLabel(rackEntry.count)}</span
-								>{/if}
+							<span class="section-count" title={projectCountLabel(rackEntry.count)}
+								>{rackEntry.count}</span
+							>
+							{#if sectionCollapsed}<ChevronRight size={12} />{:else}<ChevronDown size={12} />{/if}
 						</div>
 					</button>
 				{:else}
 					{@const project = rackEntry}
+					{@const inSelectedProject = project.path != null && selectedProject === project.path}
 					{@const isCollapsed = collapsedGroups.includes(project.key)}
 					{@const availability = project.entry?.availability}
 					{@const projectIssue =
@@ -277,22 +312,32 @@
 						class="rack-group-header"
 						data-project-path={project.path}
 						class:disabled={availability != null && !availability.desired}
-						class:selected={project.path != null && selectedProject === project.path}
+						class:context={inSelectedProject}
 						on:contextmenu={(e) => project.entry && handleProjectContextMenu(e, project.entry)}
 					>
 						<div class="group-main">
 							<button
 								class="group-title"
 								type="button"
-								aria-pressed={project.entry ? selectedProject === project.path : undefined}
+								data-rack-nav="project"
+								data-rack-key={project.path ?? project.key}
+								aria-current={inSelectedProject && selectedService === null ? 'page' : undefined}
 								aria-expanded={project.entry ? undefined : !isCollapsed}
 								title={project.path ?? project.name}
 								on:click={() =>
-									project.entry
-										? onSelectProject(selectedProject === project.path ? null : project.path)
-										: toggleGroupCollapse(project.key)}
+									project.entry ? onSelectProject(project.path) : toggleGroupCollapse(project.key)}
 							>
 								<span>{project.name}</span>
+								{#if availability?.state !== 'missing' && (projectIssue || project.services.length === 0)}
+									<span class="group-state" class:failed={projectIssue}
+										>{availabilityLabel(availability)}</span
+									>
+								{/if}
+								{#if availability?.always_on}<span
+										class="policy-pin"
+										aria-label="{KEEP_AVAILABLE_SUMMARY}: On"
+										title="{KEEP_AVAILABLE_SUMMARY}: On"><Pin size={12} /></span
+									>{/if}
 							</button>
 							{#if project.checkoutLabel}
 								<span
@@ -302,17 +347,6 @@
 								>
 									{project.checkoutLabel}
 								</span>
-							{/if}
-							{#if projectIssue || project.services.length === 0}
-								<div
-									class="group-issue"
-									class:failed={availability?.state === 'failed' ||
-										availability?.state === 'degraded'}
-								>
-									{availabilityLabel(availability)}{project.services.length === 0
-										? ' · no services'
-										: ''}
-								</div>
 							{/if}
 						</div>
 					</div>
@@ -330,46 +364,60 @@
 								{@const displayName = serviceDisplayName(service, project.name)}
 								{@const destination = serviceDestination(service)}
 								{@const published = isPublishedService(service)}
-								{@const inDeck = !published && monitored.includes(identity)}
+								{@const condition = serviceCondition(service)}
+								{@const mark = condition === 'problem' ? 'problem' : published ? 'app' : 'logs'}
+								{@const current =
+									project.path != null &&
+									selectedProject === project.path &&
+									selectedService === identity}
 
 								<div
 									id="service-{identity}"
 									class="rack-item"
 									data-testid="service-row"
 									data-service-key={identity}
-									class:monitored={inDeck}
+									class:current
 									class:published
-									class:keyboard-focused={keyboardFocus === identity}
-									class:disabled={!published && service.status === 'stopped'}
 								>
-									{#if published}
-										<div class="item-content">
-											<span class="service-name" title={service.name}>{displayName}</span>
-											<span class="service-state publication-state"
-												>{serviceLifecycleLabel(service)}</span
-											>
-										</div>
-									{:else}
-										<button
-											type="button"
-											id="inspect-{identity}"
-											class="item-content service-inspect"
-											aria-label="Inspect {service.name}"
-											aria-pressed={inDeck}
-											title={inDeck
-												? `Remove ${service.name} from Deck`
-												: `Inspect ${service.name} in Deck`}
-											on:focus={() => (keyboardFocus = identity)}
-											on:click={(event) => toggleMonitor(identity, event)}
+									<button
+										type="button"
+										class="item-content service-select"
+										data-rack-nav="service"
+										data-rack-key={identity}
+										aria-current={current ? 'true' : undefined}
+										title={published
+											? 'App-managed service'
+											: project.path
+												? `Show logs for ${displayName}`
+												: `Monitor ${service.name}`}
+										disabled={!project.path && published}
+										on:click={() => selectService(project, service)}
+									>
+										<span class="service-name"
+											><span
+												class="service-mark"
+												data-mark={mark}
+												data-condition={condition}
+												aria-hidden="true"
+												>{#if mark === 'problem'}<CircleAlert
+														size={14}
+													/>{:else if mark === 'app'}<AppWindow size={14} />{:else}<Terminal
+														size={14}
+													/>{/if}</span
+											><span class="service-label" title={service.name}>{displayName}</span></span
 										>
-											<span class="service-name" title={service.name}>{displayName}</span>
-											<span class="service-state">{serviceLifecycleLabel(service)}</span>
-										</button>
-									{/if}
+										<span
+											class="service-state"
+											class:publication-state={published}
+											class:visually-hidden={!published && condition === 'ready'}
+											>{serviceStatusLabel(service)}</span
+										>
+									</button>
 									<ServiceDestination
 										{identity}
 										serviceName={service.name}
 										{destination}
+										compact={true}
 										{service}
 									/>
 								</div>
@@ -383,13 +431,21 @@
 
 	<button
 		class="rack-footer"
-		class:active={monitored.includes('locald')}
+		class:active={monitored.includes(DAEMON_MONITOR)}
+		data-daemon-toggle
+		title="Monitor the locald daemon"
 		on:click={toggleSystemMonitor}
-		aria-pressed={monitored.includes('locald')}
+		aria-pressed={monitored.includes(DAEMON_MONITOR)}
 	>
 		<div class="status-summary">
 			<Activity size={16} />
-			<span>System Normal</span>
+			<span
+				>{$connection.state === 'connected'
+					? 'Connected to locald'
+					: $connection.state === 'connecting'
+						? 'Connecting to locald…'
+						: 'Connection lost'}</span
+			>
 		</div>
 	</button>
 
@@ -408,151 +464,240 @@
 
 <style>
 	.rack {
-		background: #09090b;
-		border-right: 1px solid #27272a;
+		--rail: 20px;
+		background: #111113;
+		border-right: 1px solid #29292d;
 		display: flex;
 		flex-direction: column;
 		height: 100%;
 		min-height: 0;
 	}
 	.rack-header {
-		padding: 16px 20px;
-		border-bottom: 1px solid #27272a;
-		font-weight: 600;
+		padding: 24px var(--rail) 20px;
+	}
+	.logo {
+		color: #ededf0;
+		font-size: 20px;
+		font-weight: 650;
+		letter-spacing: -0.6px;
+		line-height: 24px;
+	}
+	.project-search {
+		margin: 0 12px 8px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		height: 36px;
+		padding: 0 8px;
+		color: #8e8e99;
+		border: 1px solid #303035;
+		border-radius: 6px;
+		background: #18181b;
+	}
+	.project-search input {
+		min-width: 0;
+		width: 100%;
+		border: 0;
+		outline: none;
 		color: #e4e4e7;
+		background: none;
+		font: inherit;
+		font-size: 12px;
+	}
+	.project-search:focus-within {
+		outline: 2px solid #a5adff;
+		outline-offset: 2px;
+	}
+	.all-projects {
+		margin: 0 12px 4px;
+		padding: 0 8px;
+		min-height: 32px;
+		text-align: left;
+		border: 0;
+		border-radius: 5px;
+		color: #a1a1aa;
+		background: none;
+		font: inherit;
+		font-size: 12px;
+		cursor: pointer;
+	}
+	.all-projects:hover,
+	.all-projects.current {
+		color: #ededf0;
+	}
+	.all-projects.current {
+		font-weight: 550;
+	}
+	/* One square-ended rule moves along the same gutter. The project remains
+	   context when a service owns the selection; focus uses its own outline. */
+	:is(.all-projects, .group-title, .service-select) {
+		position: relative;
+	}
+	:is(.all-projects, .group-title, .service-select)[aria-current]::before {
+		content: '';
+		position: absolute;
+		left: var(--selection-offset);
+		top: 50%;
+		transform: translateY(-50%);
+		width: 2px;
+		height: 16px;
+		background: #c8c8d3;
+		pointer-events: none;
+	}
+	.all-projects {
+		--selection-offset: 0px;
+	}
+	.group-title {
+		--selection-offset: -8px;
+	}
+	.service-select {
+		--selection-offset: -16px;
 	}
 	.rack-list {
 		flex: 1;
 		overflow-y: auto;
 		overflow-x: hidden;
 		min-height: 0;
-		padding-bottom: 20px;
+		padding: 0 12px 24px;
 	}
 	.rack-section-header {
 		display: block;
 		width: 100%;
-		padding: 20px 20px 8px;
+		height: 28px;
+		margin-top: 12px;
+		padding: 0 8px;
 		border: 0;
 		background: none;
-		color: #92929d;
+		color: #8f8f99;
 		text-align: left;
 		cursor: pointer;
 	}
+	.rack-section-header:first-child {
+		margin-top: 0;
+	}
+	/* Closed sections are neighbouring rows, not empty blocks. */
+	.rack-section-header + .rack-section-header {
+		margin-top: 0;
+	}
 	.section-title-row {
 		display: flex;
+		width: 100%;
 		align-items: center;
-		gap: 5px;
+		gap: 8px;
 		font-size: 11px;
 		font-weight: 500;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
+		line-height: 16px;
 	}
 	.section-count {
-		text-transform: none;
-		letter-spacing: 0;
+		margin-left: auto;
+		font-variant-numeric: tabular-nums;
+		font-size: 11px;
+		color: #777782;
 	}
 	.rack-group-header {
-		padding: 4px 8px 1px;
-		margin-top: 20px;
-		margin-inline: 12px;
-		border-radius: 4px;
+		margin-top: 4px;
+		padding: 0 8px;
+		border-radius: 5px;
 	}
-	.rack-section-header + .rack-group-header {
-		margin-top: 0;
+	/* Focus is temporary and separate from the gutter's persistent selection. */
+	.rack-group-header:has(.group-title:focus-visible) {
+		outline: 2px solid #a5adff;
+		outline-offset: -2px;
+	}
+	.group-title:focus-visible {
+		outline: none;
 	}
 	.group-main {
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
 		min-width: 0;
 	}
 	.group-title {
-		background: none;
-		border: 0;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		min-width: 0;
+		min-height: 28px;
 		padding: 0;
-		color: #e4e4e7;
-		line-height: 1.4;
-		font-family: inherit;
-		font-size: 14px;
-		font-weight: 600;
+		border: 0;
+		background: none;
+		color: #d4d4da;
+		font: inherit;
+		font-size: 13px;
+		font-weight: 550;
+		line-height: 20px;
 		text-align: left;
 		cursor: pointer;
-		min-width: 0;
 	}
-	.group-title span {
-		overflow-wrap: anywhere;
+	.group-title > span:first-child {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.rack-group-header.disabled .group-title {
 		color: #a1a1aa;
 	}
+	.rack-group-header.context .group-title {
+		color: #e4e4e7;
+	}
+	.rack-group-header .group-title:hover,
+	.rack-group-header .group-title[aria-current] {
+		color: #fafafa;
+	}
+	.group-title[aria-current] {
+		font-weight: 650;
+	}
+	.group-state {
+		flex-shrink: 0;
+		font-size: 11px;
+		font-weight: 400;
+		color: #90909c;
+	}
+	.group-state.failed {
+		color: #e9a79e;
+	}
+	.policy-pin {
+		display: flex;
+		flex-shrink: 0;
+		align-items: center;
+		justify-content: center;
+		width: 16px;
+		color: #858590;
+	}
 	.checkout-label {
-		color: #a1a1aa;
-		font-family: var(--font-mono, monospace);
-		font-size: 11px;
-		overflow-wrap: anywhere;
-	}
-	.group-issue {
-		color: #a1a1aa;
-		font-size: 11px;
-	}
-	.failed {
-		color: #ef9999;
+		display: block;
+		margin: -2px 0 6px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: #9898a3;
+		font: 11px/16px var(--font-mono, monospace);
 	}
 	.project-services {
-		margin: 0 12px 0 20px;
+		margin: 0 0 0 8px;
 	}
 	.rack-item {
-		position: relative;
 		display: grid;
 		grid-template-columns: minmax(0, 1fr) auto;
-		gap: 12px;
+		gap: 8px;
 		align-items: center;
-		min-height: 32px;
-		padding: 1px 4px 1px 12px;
-		border-radius: 4px;
-	}
-	.rack-item::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		bottom: 0;
-		border-left: 1px solid #34343b;
-		pointer-events: none;
-	}
-	.rack-item::after {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 50%;
-		width: 5px;
-		border-top: 1px solid #34343b;
-		pointer-events: none;
-	}
-	.rack-item:last-child::before {
-		bottom: 50%;
-	}
-	.rack-item.monitored,
-	.rack-item.keyboard-focused {
-		background: #1b283b;
-	}
-	.rack-item:hover {
-		background: #18181b;
-	}
-	.rack-item.monitored:hover,
-	.rack-item.keyboard-focused:hover {
-		background: #1b283b;
+		min-height: 28px;
+		padding: 0 4px 0 8px;
+		border-radius: 5px;
 	}
 	.item-content {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
-		gap: 10px;
+		gap: 8px;
 		min-width: 0;
 		width: 100%;
-		min-height: 30px;
+		min-height: 28px;
 	}
-	.service-inspect {
+	.service-select {
 		border: 0;
 		padding: 0;
 		border-radius: 3px;
@@ -562,32 +707,74 @@
 		text-align: left;
 		cursor: pointer;
 	}
+	/* One mark, then the name. Every row keeps the mark's column, so names
+	   align whatever the mark shows. */
 	.service-name {
-		font-size: 13px;
-		font-weight: 500;
-		color: #d4d4d8;
+		display: grid;
+		grid-template-columns: 14px minmax(0, 1fr);
+		align-items: center;
+		column-gap: 8px;
+		color: #aaaab5;
+		font-size: 12px;
+		font-weight: 400;
+		line-height: 18px;
 		overflow-wrap: anywhere;
+	}
+	/* The mark's shape says what the row is: locald's logs for the service, an
+	   app-managed service that keeps its own, or a problem the service reports.
+	   Its color is the service's condition, which selection and hover leave alone. */
+	.service-mark {
+		display: flex;
+		color: #85858f;
+	}
+	.service-mark[data-condition='ready'] {
+		color: #7dcba3;
+	}
+	.service-mark[data-condition='starting'] {
+		color: #d9bb76;
+	}
+	.service-mark[data-condition='problem'] {
+		color: #e9a79e;
+	}
+	.service-select:not(:disabled):hover .service-name {
+		color: #e4e4e7;
+	}
+	.rack-item.current .service-name {
+		color: #f4f4f5;
+		font-weight: 550;
+	}
+	.service-select:disabled {
+		cursor: default;
 	}
 	.service-state {
 		font-size: 11px;
-		line-height: 1.4;
+		line-height: 16px;
 		font-weight: 400;
-		color: #a1a1aa;
+		color: #93939e;
 		text-align: right;
 		max-width: 100px;
+	}
+	.service-state.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
 	}
 	.rack-footer {
 		background: none;
 		border: 0;
-		border-top: 1px solid #27272a;
-		padding: 16px;
-		color: #e4e4e7;
+		border-top: 1px solid #29292d;
+		padding: 0 var(--rail);
+		min-height: 48px;
+		color: #9696a2;
+		font: inherit;
+		font-size: 11px;
 		cursor: pointer;
 		text-align: left;
 	}
-	.rack-footer.active,
-	.rack-group-header.selected {
-		background: #1b283b;
+	.rack-footer.active {
+		background: #232329;
 	}
 	.status-summary {
 		display: flex;
@@ -599,7 +786,7 @@
 		flex-direction: column;
 		align-items: center;
 		gap: 8px;
-		padding: 24px;
+		padding: 24px 8px;
 		color: #a1a1aa;
 		text-align: center;
 	}
@@ -616,7 +803,7 @@
 		color: #e4e4e7;
 		border: 1px solid #3f3f46;
 		padding: 6px 10px;
-		border-radius: 4px;
+		border-radius: 6px;
 		cursor: pointer;
 	}
 	.rack-context-menu {
@@ -635,14 +822,14 @@
 		cursor: pointer;
 	}
 	button:focus-visible {
-		outline: 2px solid #60a5fa;
+		outline: 2px solid #a5adff;
 		outline-offset: 2px;
 	}
 	@media (max-width: 640px) {
 		.rack {
 			max-height: 50vh;
 			border-right: 0;
-			border-bottom: 1px solid #27272a;
+			border-bottom: 1px solid #29292d;
 		}
 	}
 </style>

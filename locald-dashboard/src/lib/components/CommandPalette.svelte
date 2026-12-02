@@ -4,7 +4,7 @@
 	import { fade, fly } from 'svelte/transition';
 	import { services } from '$lib/stores/services';
 	import { serviceIdentity } from '$lib/types';
-	import { managedServices } from '$lib/service-presentation';
+	import { managedServices, serviceActionName } from '$lib/service-presentation';
 	import {
 		startService,
 		stopService,
@@ -49,25 +49,26 @@
 		for (const service of managed) {
 			const name = service.name;
 			const identity = serviceIdentity(service);
+			const actionName = serviceActionName(service);
 
 			if (service.status === 'running') {
 				list.push({
 					id: `restart-${identity}`,
 					title: `Restart ${name}`,
-					action: () => restartService(name, service.instance_id),
+					action: () => restartService(actionName, service.instance_id),
 					icon: RotateCw
 				});
 				list.push({
 					id: `stop-${identity}`,
 					title: `Stop ${name}`,
-					action: () => stopService(name, service.instance_id),
+					action: () => stopService(actionName, service.instance_id),
 					icon: Square
 				});
 			} else {
 				list.push({
 					id: `start-${identity}`,
 					title: `Start ${name}`,
-					action: () => startService(name, service.instance_id),
+					action: () => startService(actionName, service.instance_id),
 					icon: Play
 				});
 			}

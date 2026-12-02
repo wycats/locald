@@ -1,7 +1,8 @@
 import { derived, writable } from 'svelte/store';
 import { logIdentity, type LogEntry } from '$lib/types';
 
-const MAX_LOGS = 1000;
+/** Records kept per service. Older output is evicted first. */
+export const MAX_LOGS = 1000;
 const MAX_STREAM_LOGS = 5000;
 
 export interface LogHistory {

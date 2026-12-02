@@ -1,13 +1,10 @@
 <script lang="ts">
 	/* eslint-disable svelte/no-navigation-without-resolve */
+	import { connection } from '$lib/stores/connection';
 	import { services } from '$lib/stores/services';
 	import { projectList } from '$lib/stores/projects';
-	import { pendingActions } from '$lib/stores/actions';
-	import {
-		startServiceWithFeedback,
-		stopServiceWithFeedback,
-		restartServiceWithFeedback
-	} from '$lib/actions/service';
+	import { logs } from '$lib/stores/logs';
+	import { missingExecutables } from '$lib/startup-failure';
 	import {
 		pauseProjectWithFeedback,
 		resumeProjectWithFeedback,
@@ -16,8 +13,9 @@
 	import {
 		availabilityLabel,
 		availabilityMessage,
-		demandSummary,
 		formatTransition,
+		KEEP_AVAILABLE_SUMMARY,
+		keepAvailable,
 		projectCanPause,
 		projectCanResume,
 		transitionLabel
@@ -25,41 +23,39 @@
 	import type { ProjectListEntry } from '$lib/api';
 	import { serviceIdentity, type ServiceStatus } from '$lib/types';
 	import {
+		isPublishedService,
 		publicationGuidance,
 		managedServices,
+		serviceCondition,
 		serviceDisplayAuthority,
-		serviceLifecycleLabel,
-		serviceLifecycleSummary,
-		serviceActionName
+		serviceDestination,
+		serviceDisplayName,
+		serviceIsReady,
+		serviceStatusLabel
 	} from '$lib/service-presentation';
-	import {
-		RotateCw,
-		Square,
-		Play,
-		ExternalLink,
-		Folder,
-		Layers,
-		X,
-		Pause,
-		Pin,
-		PinOff
-	} from 'lucide-svelte';
-	import Spinner from './Spinner.svelte';
-	import Terminal from './Terminal.svelte';
+	import { ExternalLink, Pause, Play, ChevronDown, ChevronRight } from 'lucide-svelte';
+	import { projectLogSource } from '$lib/project-logs';
+	import KeepAvailableSetting from './KeepAvailableSetting.svelte';
+	import ProjectLogs from './ProjectLogs.svelte';
+	import StartupFailureNotice from './StartupFailureNotice.svelte';
+	import ServiceDestination from './ServiceDestination.svelte';
+
+	type ProjectAction = 'resume' | 'pause' | 'keep-available';
 
 	interface Props {
 		projectPath: string;
-		monitored: string[];
-		onToggleMonitor: (name: string | string[]) => void;
-		onDeselectProject: () => void;
+		/** The service the sidebar selected inside this checkout, if any. */
+		selectedService?: string | null;
+		onShowAllServices?: () => void;
+		/** Opens monitoring on the services whose logs are shown. */
+		onExpandLogs?: (identities: string[]) => void;
 	}
 
 	let {
 		projectPath,
-		monitored = [],
-		// eslint-disable-next-line @typescript-eslint/no-unused-vars
-		onToggleMonitor = (_name: string | string[]) => {},
-		onDeselectProject = () => {}
+		selectedService = null,
+		onShowAllServices = () => {},
+		onExpandLogs = () => {}
 	}: Props = $props();
 
 	let project = $derived(
@@ -68,103 +64,65 @@
 
 	let projectServices = $derived($services.filter((s: ServiceStatus) => s.path === projectPath));
 	let managedProjectServices = $derived(managedServices(projectServices));
-	let projectAction = $state<'resume' | 'pause' | 'always-on' | null>(null);
+	let logSource = $derived(projectLogSource(projectServices, selectedService));
+	let projectAction = $state<ProjectAction | null>(null);
+	let detailsOpen = $state(false);
+	let detailsProject: string | undefined;
+	$effect(() => {
+		// A refreshed project list also updates the parent prop. Only navigation
+		// to another checkout should close the setting and discard its focus.
+		if (detailsProject !== projectPath) {
+			detailsProject = projectPath;
+			detailsOpen = false;
+		}
+	});
 
 	let displayName = $derived(project?.project_name || projectPath.split('/').pop() || 'Unknown');
 	let availabilityState = $derived(availabilityLabel(project?.availability));
 	let availabilityExplanation = $derived(availabilityMessage(project?.availability));
-	let liveDemands = $derived(demandSummary(project?.availability));
+	let keepAvailableSetting = $derived(
+		keepAvailable(project?.availability, {
+			now: Date.now(),
+			current: $connection.state === 'connected'
+		})
+	);
 	let nextTransition = $derived(formatTransition(project?.availability?.next_transition_at));
 
-	let sectionLabel = $derived.by(() => {
-		if (!project) return '';
-		switch (project.section) {
-			case 'Active':
-				return 'Active';
-			case 'AlwaysOn':
-				return 'Always On';
-			case 'Recent':
-				return 'Recent';
-		}
-	});
-
-	let sectionSubtitle = $derived.by(() => {
-		if (!project) return '';
-		switch (project.section) {
-			case 'Active':
-				return 'Demanded or currently available';
-			case 'AlwaysOn':
-				return 'Kept available';
-			case 'Recent':
-				return 'Known project';
-		}
-	});
-
-	let deckCount = $derived(
-		managedProjectServices.filter((service: ServiceStatus) =>
-			monitored.includes(serviceIdentity(service))
-		).length
+	let destinations = $derived(projectServices.filter((service) => serviceDestination(service)));
+	let mainDestination = $derived(destinations.length === 1 ? destinations[0] : null);
+	let mainDestinationReady = $derived(mainDestination && serviceIsReady(mainDestination));
+	let failed = $derived(['failed', 'degraded'].includes(project?.availability?.state ?? ''));
+	let startupRepairs = $derived(failed ? missingExecutables(managedProjectServices, $logs) : []);
+	let primaryResume = $derived(
+		projectCanResume(project?.availability) && !mainDestinationReady && startupRepairs.length === 0
+	);
+	let unavailableServices = $derived(projectServices.filter((s) => !serviceIsReady(s)));
+	let failureSummary = $derived(
+		unavailableServices.length === 1
+			? `${getDisplayName(unavailableServices[0])} is not ready.`
+			: unavailableServices.length > 1
+				? `${unavailableServices.length} services are not ready.`
+				: 'The project could not become ready.'
+	);
+	let retry = $derived(
+		nextTransition && transitionLabel(project?.availability) === 'Next retry'
+			? nextTransition
+			: null
 	);
 
-	function isPending(service: ServiceStatus): boolean {
-		return $pendingActions.some(
-			(action) =>
-				action.serviceName === serviceActionName(service) &&
-				action.instanceId === service.instance_id
-		);
-	}
-
 	function getDisplayName(service: ServiceStatus): string {
-		const parts = service.name.split(':');
-		return parts.length > 1 ? parts[parts.length - 1] : service.name;
+		return serviceDisplayName(service, displayName);
 	}
 
-	function getServiceType(service: ServiceStatus): string {
-		if (service.service_type) {
-			switch (service.service_type) {
-				case 'published':
-					return 'published';
-				case 'postgres':
-					return 'db';
-				case 'container':
-					if (service.name.includes('redis') || service.name.includes('cache')) return 'cache';
-					return 'container';
-				case 'worker':
-					return 'worker';
-				case 'site':
-					return 'site';
-				case 'exec':
-				default:
-					return service.port ? 'web' : 'worker';
-			}
-		}
-		if (service.name.includes('db') || service.name.includes('postgres')) return 'db';
-		if (service.name.includes('redis') || service.name.includes('cache')) return 'cache';
-		if (service.port) return 'web';
-		return 'worker';
-	}
-
-	async function handleServiceAction(
-		e: Event,
-		action: 'start' | 'stop' | 'restart',
-		service: ServiceStatus
+	/** Runs one project action at a time; every action control is locked until it settles. */
+	async function runProjectAction(
+		action: ProjectAction,
+		perform: (project: ProjectListEntry) => Promise<unknown>
 	) {
-		e.stopPropagation();
-		const name = serviceActionName(service);
-		if (action === 'start') await startServiceWithFeedback(name, service.instance_id);
-		if (action === 'stop') await stopServiceWithFeedback(name, service.instance_id);
-		if (action === 'restart') await restartServiceWithFeedback(name, service.instance_id);
-	}
-
-	async function handleProjectAction(action: 'resume' | 'pause' | 'always-on') {
 		if (!project || projectAction) return;
 		projectAction = action;
 		try {
-			if (action === 'resume') await resumeProjectWithFeedback(project);
-			if (action === 'pause') await pauseProjectWithFeedback(project);
-			if (action === 'always-on') {
-				await setProjectAlwaysOnWithFeedback(project, !project.availability?.always_on);
-			}
+			await perform(project);
 		} finally {
 			projectAction = null;
 		}
@@ -176,782 +134,506 @@
 </script>
 
 <div class="project-view">
-	<div class="project-header">
-		<div class="project-title">
-			<h2 class="project-name-header">{displayName}</h2>
-			<button class="project-close" title="Back to stream" onclick={onDeselectProject}>
-				<X size={14} />
-			</button>
-			<div class="project-meta">
-				<span
-					class="section-badge"
-					class:active={project?.section === 'Active'}
-					class:always-on={project?.section === 'AlwaysOn'}
-				>
-					{sectionLabel}
-				</span>
-				{#if sectionSubtitle}
-					<span class="meta-item section-subtitle">{sectionSubtitle}</span>
-				{/if}
-				{#if deckCount > 0}
-					<span class="meta-item deck">
-						<Layers size={12} />
-						{deckCount} in Deck
-					</span>
-				{/if}
+	<header class="project-header">
+		<div class="heading-row">
+			<div class="identity">
+				<h1>{displayName}</h1>
+				<div class="project-path" title={projectPath}>{projectPath}</div>
 			</div>
-		</div>
-		<div class="project-path">
-			<Folder size={12} />
-			<span>{projectPath}</span>
+			{#if mainDestination && mainDestinationReady}
+				<a
+					class="open-app"
+					href={serviceDestination(mainDestination) ?? undefined}
+					target="_blank"
+					rel="noreferrer">Open {getDisplayName(mainDestination)} <ExternalLink size={14} /></a
+				>
+			{:else if primaryResume}
+				<button
+					class="primary-action"
+					disabled={projectAction !== null}
+					onclick={() => runProjectAction('resume', resumeProjectWithFeedback)}
+					><Play size={14} />{projectAction === 'resume' ? 'Resuming…' : 'Resume project'}</button
+				>
+			{/if}
 		</div>
 		{#if project}
-			<div class="availability-panel" data-state={project.availability?.state ?? 'unknown'}>
-				<div class="availability-copy">
-					<div class="availability-heading">
-						<span class="availability-state">{availabilityState}</span>
-						{#if project.availability?.always_on}
-							<span class="always-on-chip">Always On</span>
-						{/if}
-					</div>
-					<p>{availabilityExplanation}</p>
-					<div class="availability-details">
-						{#if liveDemands}
-							<span>Demand: {liveDemands}</span>
-						{/if}
-						{#if nextTransition}
-							<span>{transitionLabel(project.availability)} {nextTransition}</span>
-						{/if}
-					</div>
+			<div class="project-summary">
+				<div class="status-fact">
+					<span class="fact-label">Status</span>
+					<span class="status" data-state={project.availability?.state}
+						><i></i>{availabilityState}</span
+					>
 				</div>
-				<div class="availability-actions">
+				{#if keepAvailableSetting.enabled !== null}
+					<div class="setting-fact">
+						<span class="fact-label">{KEEP_AVAILABLE_SUMMARY}</span>
+						<strong>{keepAvailableSetting.enabled ? 'On' : 'Off'}</strong>
+					</div>
+				{/if}
+				<div class="project-actions">
 					{#if projectCanPause(project.availability)}
 						<button
-							class="project-action secondary"
+							class="lifecycle-action"
 							disabled={projectAction !== null}
-							onclick={() => handleProjectAction('pause')}
+							onclick={() => runProjectAction('pause', pauseProjectWithFeedback)}
+							><Pause size={13} />{projectAction === 'pause' ? 'Pausing…' : 'Pause'}</button
 						>
-							{#if projectAction === 'pause'}
-								<Spinner size={14} />
-							{:else}
-								<Pause size={14} />
-							{/if}
-							Pause
-						</button>
-					{:else if projectCanResume(project.availability)}
+					{:else if projectCanResume(project.availability) && !primaryResume}
 						<button
-							class="project-action primary"
+							class="lifecycle-action"
+							title={failed && !project.availability?.paused
+								? 'Retry starting with the current command'
+								: undefined}
 							disabled={projectAction !== null}
-							onclick={() => handleProjectAction('resume')}
+							onclick={() => runProjectAction('resume', resumeProjectWithFeedback)}
+							><Play size={13} />{projectAction === 'resume' ? 'Resuming…' : 'Resume'}</button
 						>
-							{#if projectAction === 'resume'}
-								<Spinner size={14} />
-							{:else}
-								<Play size={14} />
-							{/if}
-							Resume
-						</button>
-					{:else if project.availability?.state === 'missing'}
-						<span class="missing-guidance">Restore the worktree to resume this project.</span>
-					{:else}
-						<span class="missing-guidance">
-							{project.availability
-								? 'No lifecycle action is currently available.'
-								: 'Project availability has not been reported.'}
-						</span>
 					{/if}
-					{#if project.availability && project.availability.state !== 'missing'}
-						<button
-							class="project-action secondary"
-							disabled={projectAction !== null}
-							onclick={() => handleProjectAction('always-on')}
-						>
-							{#if projectAction === 'always-on'}
-								<Spinner size={14} />
-							{:else if project.availability?.always_on}
-								<PinOff size={14} />
-							{:else}
-								<Pin size={14} />
-							{/if}
-							{project.availability?.always_on ? 'Use automatic lifecycle' : 'Keep Always On'}
-						</button>
-					{/if}
+					<button
+						class="details-toggle"
+						aria-expanded={detailsOpen}
+						aria-controls="project-details"
+						onclick={() => (detailsOpen = !detailsOpen)}
+					>
+						{#if detailsOpen}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}Details
+					</button>
 				</div>
 			</div>
+			{#if failed}
+				{#key projectPath}
+					<StartupFailureNotice
+						repairs={startupRepairs}
+						summary={failureSummary}
+						{retry}
+						diagnostic={availabilityExplanation}
+						projectName={displayName}
+					/>
+				{/key}
+			{/if}
+			{#if detailsOpen}
+				<div class="detail-copy" id="project-details">
+					<KeepAvailableSetting
+						setting={keepAvailableSetting}
+						busy={projectAction !== null}
+						hasAppManagedServices={projectServices.some(isPublishedService)}
+						onChange={(enabled) =>
+							runProjectAction('keep-available', (project) =>
+								setProjectAlwaysOnWithFeedback(project, enabled)
+							)}
+					/>
+					{#if project.availability?.state === 'missing'}
+						<pre>{availabilityExplanation}</pre>
+						{#if retry}<p>Retrying {retry}</p>{/if}
+					{/if}
+				</div>
+			{/if}
+			{#if $connection.state !== 'connected'}<p class="stale-status">
+					Reconnecting · last known status
+				</p>{/if}
+		{:else}
+			<p class="stale-status">Waiting for project status…</p>
 		{/if}
-	</div>
-
-	{#if projectServices.length === 0}
-		<div class="empty-state">
-			<p>No services found for this project.</p>
-			<p class="hint">
-				Services appear here when the project is started with <code>locald up</code>.
-			</p>
-		</div>
-	{:else}
-		<div class="service-summary" aria-label="Service lifecycle summary">
-			<span>{projectServices.length} service{projectServices.length === 1 ? '' : 's'}</span>
-			<span>{serviceLifecycleSummary(projectServices)}</span>
-		</div>
-		<div class="service-list">
-			{#each projectServices as service (serviceIdentity(service))}
-				{@const identity = serviceIdentity(service)}
-				{@const pending = isPending(service)}
-				{@const type = getServiceType(service)}
-				{@const urlLabel = displayUrl(service)}
-				{@const published = service.service_type === 'published'}
-				{@const inDeck = !published && monitored.includes(identity)}
-				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-				<div
-					class="service-row"
-					class:disabled={!published && service.status === 'stopped'}
-					class:published
-					class:monitored={inDeck}
-					onclick={() => {
-						if (!published) onToggleMonitor(identity);
-					}}
-					onkeydown={(e) => {
-						if (!published && (e.key === 'Enter' || e.key === ' ')) {
-							e.preventDefault();
-							onToggleMonitor(identity);
-						}
-					}}
-					role={published ? undefined : 'button'}
-					tabindex={published ? undefined : 0}
-				>
-					<div class="row-content">
-						<div class="status-dot {service.status}"></div>
-						<span class="service-name">{getDisplayName(service)}</span>
-						<span class="status-chip {service.status}">{serviceLifecycleLabel(service)}</span>
-
-						<span class="type-chip {type}">{type === 'published' ? 'App-managed' : type}</span>
-
-						{#if inDeck}
-							<span class="deck-chip">In Deck</span>
-						{/if}
-
-						{#if service.url && (service.status === 'running' || published)}
-							<a
-								href={service.url}
-								target="_blank"
-								class="primary-url"
-								title="Open {service.url}"
-								onclick={(e) => e.stopPropagation()}
-							>
-								<span>{urlLabel}</span>
-								<ExternalLink size={11} />
-							</a>
-						{/if}
-
-						{#if service.publication}
-							<span
-								class="publication-guidance"
-								title={publicationGuidance(service.publication).next_step ??
-									publicationGuidance(service.publication).explanation}
-							>
-								{publicationGuidance(service.publication).explanation}
-							</span>
-						{/if}
-					</div>
-
-					{#if !published}
-						<div class="row-toolbar">
-							<div class="toolbar-bg"></div>
-							<div class="toolbar-actions">
-								{#if service.status === 'running'}
-									<button
-										class="control-btn"
-										title="Restart"
-										disabled={pending}
-										onclick={(e) => handleServiceAction(e, 'restart', service)}
-									>
-										{#if pending}
-											<Spinner size={14} />
-										{:else}
-											<RotateCw size={14} />
-										{/if}
-									</button>
-									<button
-										class="control-btn"
-										title="Stop"
-										disabled={pending}
-										onclick={(e) => handleServiceAction(e, 'stop', service)}
-									>
-										<Square size={14} />
-									</button>
-								{:else}
-									<button
-										class="control-btn"
-										title="Start"
-										disabled={pending}
-										onclick={(e) => handleServiceAction(e, 'start', service)}
-									>
-										{#if pending}
-											<Spinner size={14} />
-										{:else}
-											<Play size={14} />
-										{/if}
-									</button>
-								{/if}
+	</header>
+	<div class="project-content">
+		{#if project?.availability?.state === 'missing'}
+			<div class="project-notice">
+				<strong>Checkout missing</strong>
+				<p>
+					Restore this checkout to resume it. Its registration and settings have been preserved.
+				</p>
+			</div>
+		{:else if projectServices.length === 0}
+			<div class="project-notice">
+				<strong>No services running</strong>
+				<p>
+					{project?.availability?.paused
+						? 'Resume the project when you are ready to work.'
+						: 'Services appear when this checkout is started with locald up.'}
+				</p>
+			</div>
+		{/if}
+		{#if projectServices.length > 0}
+			<section class="service-list" aria-label="Project services">
+				{#each projectServices as service (serviceIdentity(service))}
+					{@const published = isPublishedService(service)}
+					{@const destination = serviceDestination(service)}
+					<div class="service-entry">
+						<div
+							class="service-row"
+							class:service-selected={selectedService === serviceIdentity(service)}
+						>
+							<div class="service-identity">
+								<span class="service-indicator" data-condition={serviceCondition(service)}></span>
+								<strong>{getDisplayName(service)}</strong>
+								<span
+									class="service-status"
+									class:visually-hidden={serviceIsReady(service) && !published}
+									>{serviceStatusLabel(service)}</span
+								>
+								{#if published}<span class="app-managed">App-managed</span>{/if}
+								{#if destination}<span class="service-address" title={destination}
+										>{service.open_url && !published
+											? service.open_url.replace(/^https?:\/\//, '')
+											: displayUrl(service)}</span
+									>{/if}
+							</div>
+							<div class="service-controls">
+								{#if destination}<a
+										class="row-open"
+										class:available={serviceIsReady(service)}
+										href={destination}
+										target="_blank"
+										rel="noreferrer"
+										aria-label="Open {getDisplayName(service)}">Open <ExternalLink size={12} /></a
+									>{/if}
+								<ServiceDestination
+									identity={'project-' + serviceIdentity(service)}
+									serviceName={service.name}
+									{destination}
+									{service}
+									showLink={false}
+								/>
 							</div>
 						</div>
-					{/if}
-				</div>
-			{/each}
-		</div>
-
-		{#if managedProjectServices.length > 0}
-			<div class="log-area">
-				<Terminal filter={null} />
-			</div>
+						{#if service.publication}<div class="publication-guidance">
+								<p>{publicationGuidance(service.publication).explanation}</p>
+								{#if publicationGuidance(service.publication).next_step}<p>
+										{publicationGuidance(service.publication).next_step}
+									</p>{/if}
+							</div>{/if}
+					</div>
+				{/each}
+			</section>
 		{/if}
-	{/if}
+		{#if logSource.kind === 'app-managed'}
+			<div class="project-notice">
+				<p>Logs are managed by the application running this service.</p>
+				{#if logSource.narrowed}
+					<button onclick={onShowAllServices}>View all managed logs</button>
+				{/if}
+			</div>
+		{:else if managedProjectServices.length > 0 || logSource.kind === 'unavailable'}
+			{#key projectPath}<ProjectLogs
+					source={logSource}
+					projectName={displayName}
+					onShowAll={onShowAllServices}
+					onExpand={onExpandLogs}
+				/>{/key}
+		{/if}
+	</div>
 </div>
 
 <style>
 	.project-view {
+		--gutter: 32px;
 		display: flex;
 		flex-direction: column;
 		flex: 1;
 		min-height: 0;
-		overflow: hidden;
+		overflow: auto;
+		background: #0d0d10;
 	}
-
 	.project-header {
-		padding: 24px;
-		border-bottom: 1px solid #27272a;
-		background: #09090b;
+		padding: 32px var(--gutter) 24px;
 	}
-
-	.project-title {
+	.heading-row {
 		display: flex;
-		align-items: center;
-		gap: 12px;
-		margin-bottom: 8px;
-	}
-
-	.project-title h2 {
-		margin: 0;
-		font-size: 1.25rem;
-		font-weight: 600;
-		color: #e4e4e7;
-	}
-
-	.project-name-header {
-		color: #71717a;
-	}
-
-	.project-close {
-		background: none;
-		border: none;
-		color: #52525b;
-		cursor: pointer;
-		padding: 4px;
-		border-radius: 4px;
-		display: flex;
-		align-items: center;
-		transition: color 0.15s;
-	}
-	.project-close:hover {
-		color: #e4e4e7;
-		background: rgba(255, 255, 255, 0.05);
-	}
-
-	.project-meta {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-
-	.section-badge {
-		font-size: 0.7rem;
-		text-transform: uppercase;
-		letter-spacing: 0.05em;
-		padding: 2px 8px;
-		border-radius: 4px;
-		font-weight: 600;
-		background: #27272a;
-		color: #a1a1aa;
-	}
-
-	.section-badge.active {
-		background: rgba(34, 197, 94, 0.15);
-		color: #22c55e;
-	}
-
-	.section-badge.always-on {
-		background: rgba(59, 130, 246, 0.15);
-		color: #3b82f6;
-	}
-
-	.meta-item {
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		font-size: 0.75rem;
-		color: #71717a;
-	}
-
-	.meta-item.deck {
-		color: #3b82f6;
-	}
-	.meta-item.section-subtitle {
-		color: #52525b;
-	}
-
-	.project-path {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		font-size: 0.8rem;
-		color: #52525b;
-		font-family: var(--font-mono, monospace);
-	}
-
-	.empty-state {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		justify-content: center;
-		padding: 48px 24px;
-		color: #71717a;
-		text-align: center;
-	}
-
-	.empty-state p {
-		margin: 4px 0;
-	}
-
-	.empty-state .hint {
-		font-size: 0.85rem;
-		color: #52525b;
-	}
-
-	.availability-panel {
-		display: flex;
-		flex-wrap: wrap;
 		align-items: flex-start;
 		justify-content: space-between;
-		gap: 12px 20px;
-		margin-top: 16px;
-		padding: 14px 16px;
-		border: 1px solid #27272a;
-		border-radius: 10px;
-		background: #111113;
+		gap: 24px;
 	}
-	.availability-panel[data-state='failed'],
-	.availability-panel[data-state='degraded'] {
-		border-color: rgba(239, 68, 68, 0.45);
-	}
-	.availability-panel[data-state='paused'],
-	.availability-panel[data-state='stopped'],
-	.availability-panel[data-state='cooling_down'] {
-		border-color: rgba(245, 158, 11, 0.35);
-	}
-	.availability-copy {
-		flex: 1 1 240px;
+	.identity {
 		min-width: 0;
 	}
-	.availability-heading,
-	.availability-details,
-	.availability-actions {
-		display: flex;
+	h1 {
+		margin: 0;
+		color: #f0f0f3;
+		font-size: 24px;
+		line-height: 32px;
+		font-weight: 600;
+		letter-spacing: -0.6px;
+		overflow-wrap: anywhere;
+	}
+	.project-path {
+		margin-top: 8px;
+		color: #9999a5;
+		font: 12px/20px var(--font-mono, monospace);
+		overflow-wrap: anywhere;
+	}
+	.open-app,
+	button.primary-action {
+		display: inline-flex;
 		align-items: center;
 		gap: 8px;
+		flex-shrink: 0;
+		min-height: 36px;
+		box-sizing: border-box;
+		padding: 0 12px;
+		color: #1b1b24;
+		background: #e4e4e9;
+		border: 1px solid #e4e4e9;
+		border-radius: 6px;
+		font-size: 12px;
+		font-weight: 600;
+		text-decoration: none;
+	}
+	.open-app:hover,
+	button.primary-action:hover {
+		background: #fafafa;
+	}
+	.project-summary {
+		display: flex;
+		align-items: center;
 		flex-wrap: wrap;
+		gap: 16px 32px;
+		margin-top: 28px;
+		min-height: 32px;
+		font-size: 12px;
 	}
-	.availability-state {
-		font-size: 0.85rem;
-		font-weight: 700;
-		color: #e4e4e7;
+	.status-fact,
+	.setting-fact {
+		display: flex;
+		align-items: center;
+		gap: 10px;
 	}
-	.always-on-chip {
-		padding: 2px 6px;
-		border-radius: 999px;
-		background: rgba(59, 130, 246, 0.15);
-		color: #93c5fd;
-		font-size: 0.65rem;
-		font-weight: 700;
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
+	.fact-label {
+		color: #858592;
 	}
-	.availability-copy p {
-		margin: 5px 0 0;
-		color: #a1a1aa;
-		font-size: 0.8rem;
-		line-height: 1.4;
+	.setting-fact strong {
+		color: #c8c8d1;
+		font-weight: 500;
 	}
-	.availability-details {
-		margin-top: 7px;
-		color: #71717a;
-		font-size: 0.7rem;
+	.project-actions {
+		display: flex;
+		align-items: center;
+		gap: 16px;
+		margin-left: auto;
 	}
-	.availability-actions {
-		justify-content: flex-start;
+	.status {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		color: #c4c4d0;
+		font-weight: 500;
+	}
+	.status i,
+	.service-indicator {
+		width: 6px;
+		height: 6px;
+		background: #777785;
+		border-radius: 50%;
 		flex-shrink: 0;
 	}
-	.project-action {
+	.status[data-state='ready'] {
+		color: #8bd1ac;
+	}
+	.status[data-state='ready'] i,
+	.service-indicator[data-condition='ready'] {
+		background: #7dcba3;
+	}
+	.status[data-state='starting'] i,
+	.service-indicator[data-condition='starting'] {
+		background: #d9bb76;
+	}
+	.status[data-state='starting'] {
+		color: #d9bb76;
+	}
+	.status[data-state='failed'],
+	.status[data-state='degraded'],
+	.status[data-state='missing'] {
+		color: #e9a79e;
+	}
+	.status[data-state='failed'] i,
+	.status[data-state='degraded'] i,
+	.status[data-state='missing'] i,
+	.service-indicator[data-condition='problem'] {
+		background: #e9a79e;
+	}
+	.stale-status {
+		margin: 12px 0 0;
+		color: #d9bb76;
+		font-size: 12px;
+	}
+	.details-toggle {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		border: 0;
+		background: transparent;
+		color: #aaaab7;
+	}
+	.detail-copy {
+		margin-top: 20px;
+		padding: 20px 0 0;
+		border-top: 1px solid #29292f;
+		color: #aaaab7;
+		font-size: 12px;
+		line-height: 1.6;
+	}
+	.detail-copy p {
+		margin: 8px 0 0;
+	}
+	.detail-copy pre {
+		margin: 16px 0 0;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		color: #d4b0ab;
+		font: 11px/1.7 var(--font-mono, monospace);
+	}
+	button {
+		border: 1px solid #35353f;
+		border-radius: 5px;
+		background: #1a1a21;
+		color: #c8c8d2;
+		font: inherit;
+		font-size: 12px;
+		padding: 6px 10px;
+		cursor: pointer;
+	}
+	button:hover {
+		background: #25252e;
+	}
+	button:disabled {
+		opacity: 0.5;
+		cursor: wait;
+	}
+	.lifecycle-action {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		border: 1px solid #3f3f46;
-		border-radius: 7px;
-		padding: 7px 10px;
-		font: inherit;
-		font-size: 0.75rem;
-		font-weight: 600;
-		cursor: pointer;
+		min-height: 30px;
 	}
-	.project-action.primary {
-		background: #2563eb;
-		border-color: #2563eb;
-		color: white;
-	}
-	.project-action.secondary {
-		background: #18181b;
-		color: #d4d4d8;
-	}
-	.project-action:hover:not(:disabled) {
-		filter: brightness(1.12);
-	}
-	.project-action:disabled {
-		opacity: 0.55;
-		cursor: wait;
-	}
-	.missing-guidance {
-		max-width: 15rem;
-		color: #a1a1aa;
-		font-size: 11px;
-		line-height: 1.4;
-	}
-
-	.empty-state code {
-		background: #27272a;
-		padding: 2px 6px;
-		border-radius: 4px;
-		font-family: var(--font-mono, monospace);
-		font-size: 0.85rem;
-		color: #a1a1aa;
-	}
-
-	.service-list {
-		flex-shrink: 0;
-		overflow-y: auto;
-		overflow-x: hidden;
-	}
-
-	.service-summary {
+	.project-content {
 		display: flex;
-		align-items: center;
-		gap: 8px;
-		padding: 8px 12px;
-		border-bottom: 1px solid #27272a;
-		font-size: 11px;
-		color: #71717a;
-		background: #09090b;
-	}
-	.service-summary span:first-child {
-		color: #a1a1aa;
-		font-weight: 600;
-	}
-
-	.log-area {
+		flex-direction: column;
 		flex: 1;
-		min-height: 0;
-		border-top: 1px solid #27272a;
+		min-height: 260px;
+		padding: 0 var(--gutter) 24px;
+		gap: 24px;
 	}
-
-	/* --- Rack-style service rows --- */
+	.service-list {
+		border-block: 1px solid #29292f;
+	}
 	.service-row {
-		--row-bg: #09090b;
-		display: grid;
-		grid-template-areas: 'stack';
-		grid-template-columns: 100%;
-		grid-template-rows: 100%;
-		align-items: center;
-		padding: 0 12px;
-		border-bottom: 1px solid #27272a;
-		cursor: pointer;
-		transition: background 0.2s;
-		height: 40px;
-		position: relative;
-		background: var(--row-bg);
-	}
-	.service-row.disabled {
-		opacity: 0.5;
-		--row-bg: #121214;
-	}
-	.service-row.published {
-		cursor: default;
-	}
-	.service-row.published .row-content {
-		padding-right: 0;
-	}
-	.service-row:hover {
-		--row-bg: #18181b;
-	}
-	.service-row.monitored {
-		--row-bg: #27272a;
-		border-left: 2px solid #3b82f6; /* Blue-500 */
-	}
-	.service-row.monitored .service-name {
-		color: #fff;
-	}
-	.service-row:focus-visible {
-		outline: 2px solid #3b82f6;
-		outline-offset: -2px;
-		--row-bg: #18181b;
-	}
-
-	.row-content {
-		grid-area: stack;
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		width: 100%;
+		gap: 16px;
+		min-height: 72px;
+		box-sizing: border-box;
+		padding: 16px 0;
+		font-size: 12px;
+	}
+	.service-entry + .service-entry {
+		border-top: 1px solid #232329;
+	}
+	.service-identity {
+		display: grid;
+		grid-template-columns: 6px auto 1fr;
+		align-items: center;
+		gap: 6px 12px;
 		min-width: 0;
-		z-index: 1;
-		padding-right: 80px;
+		flex: 1;
 	}
-
-	.status-dot {
-		width: 6px;
-		height: 6px;
-		border-radius: 50%;
-		flex-shrink: 0;
-		background: #a1a1aa;
-		box-shadow: 0 0 0 1px rgba(113, 113, 122, 0.2);
-	}
-	.status-dot.running {
-		background: #4ade80;
-		box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.2);
-	}
-	.status-dot.building {
-		background: #c084fc;
-		box-shadow: 0 0 0 1px rgba(192, 132, 252, 0.2);
-		animation: pulse 1.5s infinite;
-	}
-	.status-dot.stopped {
-		background: #52525b;
-		box-shadow: none;
-	}
-	.status-dot.externally_managed {
-		background: #60a5fa;
-		box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.25);
-	}
-
-	@keyframes pulse {
-		0% {
-			opacity: 1;
-		}
-		50% {
-			opacity: 0.5;
-		}
-		100% {
-			opacity: 1;
-		}
-	}
-
-	.service-name {
-		font-size: 13px;
+	.service-identity strong {
+		color: #d4d4dc;
 		font-weight: 500;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		color: #71717a;
-		transition: color 0.2s;
 	}
-	.service-row:hover .service-name {
+	.service-selected .service-identity strong {
+		color: #f0f0f3;
+	}
+	.service-address {
+		grid-column: 2 / -1;
+		color: #a1a1ae;
+		font: 11px/1.6 var(--font-mono);
+		min-width: 0;
+		overflow-wrap: anywhere;
+		user-select: all;
+	}
+	.service-controls {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 12px;
+		flex-shrink: 0;
+	}
+	.service-status,
+	.app-managed {
+		color: #a1a1ad;
+		font-size: 11px;
+	}
+	.app-managed {
+		grid-column: 2 / -1;
+	}
+	.row-open {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-height: 28px;
+		color: #a1a1ad;
+		text-decoration: none;
+	}
+	.row-open.available {
+		color: #dedee7;
+	}
+	.row-open:hover {
 		color: #fff;
+		text-decoration: underline;
 	}
-
-	.type-chip {
-		font-size: 10px;
-		font-weight: 600;
-		text-transform: uppercase;
-		color: #71717a;
-		letter-spacing: 0.02em;
-		line-height: 1;
-		flex-shrink: 0;
-		padding: 3px 6px;
-		border-radius: 6px;
-		border: 1px solid rgba(113, 113, 122, 0.2);
-		background: rgba(113, 113, 122, 0.05);
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
 	}
-	.status-chip,
-	.deck-chip {
-		font-size: 10px;
-		font-weight: 600;
-		line-height: 1;
-		flex-shrink: 0;
-		padding: 3px 6px;
-		border-radius: 999px;
-		border: 1px solid rgba(113, 113, 122, 0.2);
-		background: rgba(113, 113, 122, 0.05);
-		color: #71717a;
+	.project-notice {
+		padding: 16px 0;
+		border-top: 1px solid #29292f;
+		font-size: 13px;
+		color: #c6c6d4;
 	}
-	.status-chip.running {
-		color: #86efac;
-		border-color: rgba(74, 222, 128, 0.22);
-		background: rgba(74, 222, 128, 0.07);
+	.project-notice p {
+		color: #9898ab;
+		line-height: 1.6;
+		margin-bottom: 0;
 	}
-	.status-chip.building {
-		color: #d8b4fe;
-		border-color: rgba(192, 132, 252, 0.22);
-		background: rgba(192, 132, 252, 0.07);
-	}
-	.status-chip.stopped {
-		color: #71717a;
-	}
-	.status-chip.externally_managed,
-	.type-chip.published {
-		color: #93c5fd;
-		border-color: rgba(96, 165, 250, 0.22);
-		background: rgba(96, 165, 250, 0.07);
+	.project-notice button {
+		margin-top: 12px;
 	}
 	.publication-guidance {
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		font-size: 11px;
-		color: #a1a1aa;
-	}
-	.deck-chip {
-		color: #93c5fd;
-		border-color: rgba(96, 165, 250, 0.22);
-		background: rgba(96, 165, 250, 0.07);
-	}
-	.type-chip.db {
-		color: #a78bfa;
-		border-color: rgba(167, 139, 250, 0.2);
-		background: rgba(167, 139, 250, 0.05);
-	}
-	.type-chip.web {
-		color: #60a5fa;
-		border-color: rgba(96, 165, 250, 0.2);
-		background: rgba(96, 165, 250, 0.05);
-	}
-	.type-chip.site {
-		color: #2dd4bf;
-		border-color: rgba(45, 212, 191, 0.2);
-		background: rgba(45, 212, 191, 0.05);
-	}
-	.type-chip.worker {
-		color: #f472b6;
-		border-color: rgba(244, 114, 182, 0.2);
-		background: rgba(244, 114, 182, 0.05);
-	}
-	.type-chip.cache {
-		color: #fbbf24;
-		border-color: rgba(251, 191, 36, 0.2);
-		background: rgba(251, 191, 36, 0.05);
-	}
-	.type-chip.interactive {
-		cursor: pointer;
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		text-decoration: none;
-		transition: all 0.2s;
-	}
-	.type-chip.interactive:hover {
-		color: #fff;
-		border-color: #52525b;
-		background: #27272a;
-	}
-
-	.primary-url {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
 		font-size: 12px;
-		font-weight: 500;
-		color: #cbd5e1;
-		text-decoration: none;
-		font-family: var(--font-mono, monospace);
-		letter-spacing: -0.01em;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		padding: 3px 7px;
-		border-radius: 6px;
-		background: rgba(34, 211, 238, 0.07);
-		border: 1px solid rgba(34, 211, 238, 0.18);
-		transition:
-			color 0.2s,
-			background 0.2s,
-			border-color 0.2s;
+		line-height: 1.6;
+		color: #a0a0b1;
+		margin: 0 0 16px 18px;
 	}
-	.primary-url:hover {
-		color: #f8fafc;
-		background: rgba(34, 211, 238, 0.12);
-		border-color: rgba(34, 211, 238, 0.35);
+	:is(a, button):focus-visible {
+		outline: 2px solid #a5adff;
+		outline-offset: 3px;
 	}
-	.primary-url span {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	/* --- Toolbar overlay (Rack-style) --- */
-	.row-toolbar {
-		grid-area: stack;
-		justify-self: end;
-		z-index: 2;
-		display: flex;
-		align-items: center;
-		height: 100%;
-		position: relative;
-		padding-left: 48px;
-		opacity: 0;
-		pointer-events: none;
-		transition: opacity 0.1s;
-	}
-	.service-row:hover .row-toolbar {
-		opacity: 1;
-		pointer-events: auto;
-	}
-
-	.toolbar-bg {
-		position: absolute;
-		inset: 0;
-		z-index: -1;
-		background: linear-gradient(to left, var(--row-bg) 60%, transparent);
-		pointer-events: none;
-	}
-
-	.toolbar-actions {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		height: 100%;
-		padding-right: 4px;
-	}
-
-	.control-btn {
-		background: none;
-		border: none;
-		color: #71717a;
-		cursor: pointer;
-		padding: 6px;
-		border-radius: 6px;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		transition: all 0.2s;
-	}
-	.control-btn:hover {
-		color: #e4e4e7;
-		background: rgba(255, 255, 255, 0.05);
-	}
-	.control-btn:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-	.control-btn:focus-visible {
-		outline: 2px solid #3b82f6;
-		outline-offset: 2px;
+	@media (max-width: 850px) {
+		.project-view {
+			--gutter: 24px;
+		}
+		.heading-row {
+			flex-wrap: wrap;
+			gap: 16px;
+		}
+		h1 {
+			font-size: 22px;
+		}
+		.project-summary {
+			gap: 12px 24px;
+		}
+		.service-row {
+			align-items: flex-start;
+			flex-wrap: wrap;
+			gap: 8px;
+		}
+		.service-identity {
+			flex-basis: 100%;
+		}
+		.service-controls {
+			margin-left: 18px;
+		}
 	}
 </style>

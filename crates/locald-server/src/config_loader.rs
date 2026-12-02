@@ -757,6 +757,7 @@ impl ConfigLoader {
                 let service_config = if name == "web" {
                     ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
                         common: CommonServiceConfig {
+                            open_path: None,
                             port: None, // Will be assigned
                             listeners: Vec::new(),
                             generated: BTreeMap::new(),
@@ -773,6 +774,7 @@ impl ConfigLoader {
                 } else {
                     ServiceConfig::Typed(TypedServiceConfig::Worker(WorkerServiceConfig {
                         common: CommonServiceConfig {
+                            open_path: None,
                             port: None,
                             listeners: Vec::new(),
                             generated: BTreeMap::new(),

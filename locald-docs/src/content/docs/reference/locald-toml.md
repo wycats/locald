@@ -32,6 +32,29 @@ These options apply to all service types.
 | `health_check` | Table/String | Auto      | Configuration for checking if the service is ready. See [Health Checks](#health-checks).                                                                                   |
 | `stop_signal`  | String       | `SIGTERM` | The signal to send to stop the service.                                                                                                                                    |
 
+### Browser Destination
+
+For a web-facing managed service, set `open_path` when the useful app is below
+the origin root:
+
+```toml
+[services.web]
+command = "npm start"
+open_path = "/board?view=today"
+health_check = { type = "http", path = "/healthz" }
+```
+
+The dashboard's Open and Copy URL actions use this path within the service's
+existing origin. Omitting it opens the origin root. The path must begin with a
+single `/`; external URLs, backslashes, and control characters are rejected.
+Query strings and fragments are allowed.
+
+This is browser metadata: it does not change routing, the semantic service
+origin, health probes, or process identity. A successful configuration reload
+updates the destination without restarting the service. Published services keep
+their publisher-owned destination. The daemon exposes the optional destination
+as `open_url`, retaining `url` as the origin for existing clients.
+
 ### Service Types
 
 `locald` supports different service types via the `type` field.
