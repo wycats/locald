@@ -109,11 +109,7 @@ fn generate_directory_listing(path: &PathBuf, request_path: &str) -> Response {
     items.sort();
 
     for (name, is_dir) in items {
-        let display_name = if is_dir {
-            format!("{}/", name)
-        } else {
-            name.clone()
-        };
+        let display_name = if is_dir { format!("{}/", name) } else { name };
         let _ = write!(
             html,
             "<li><a href=\"{}\">{}</a></li>",
