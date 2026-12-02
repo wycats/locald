@@ -27,9 +27,9 @@
 </script>
 
 {#if project.draft}
-	<section class="draft" aria-label="Local draft">
+	<section class="draft" aria-label="Draft setup">
 		<div class="draft-line">
-			<span><strong>Draft</strong> · Stored by locald; not in locald.toml.</span>
+			<span><strong>Draft setup</strong> · Not saved to locald.toml.</span>
 			<div class="actions">
 				<button
 					onclick={() => {
@@ -47,21 +47,25 @@
 				>
 			</div>
 		</div>
+		<p class="explanation">
+			Locald manages this project with the same availability and recovery before and after you save
+			its setup.
+		</p>
 		{#if project.draft.terminal}<p class="outcome">{project.draft.terminal}</p>{/if}
 		{#if review}
 			<div class="review">
 				{#if review === 'save'}
 					<h2>Save locald.toml</h2>
 					<p>
-						Save this command in the checkout to review and share. Running processes and your
-						keep-available setting stay unchanged.
+						Save this setup to locald.toml to review and share it with the repo. Saving keeps the
+						project’s availability, recovery, and current state unchanged.
 					</p>
 					<pre aria-label="Configuration to save">{project.draft.configuration}</pre>
 				{:else}
-					<h2>Discard this draft?</h2>
+					<h2>Discard this setup?</h2>
 					<p>
-						Stop its services and remove the local declaration. Project files are kept. Export any
-						logs you want to keep before discarding.
+						Stop this project and remove its unsaved setup from locald. Project files are kept.
+						Export any logs you want to keep before discarding.
 					</p>
 				{/if}
 				{#if error}<p role="alert">{error}</p>{/if}
@@ -147,6 +151,10 @@
 		color: var(--color-error, #f87171);
 	}
 	.outcome {
+		margin-bottom: 0;
+	}
+	.explanation {
+		max-width: 680px;
 		margin-bottom: 0;
 	}
 </style>

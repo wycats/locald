@@ -8,7 +8,7 @@ test.beforeEach(async ({ page, request, context, baseURL }) => {
   await request.post('/__fixture/availability', { data: { path, availability: { desired: true, state: 'ready', always_on: true, paused: false, reasons: [], demands: [] } } });
   await context.route('**/*', route => new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort());
   await page.goto('/?project=' + encodeURIComponent(path));
-  await expect(page.getByRole('region', { name: 'Local draft' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Draft setup' })).toBeVisible();
 });
 
 test('save reviews the exact file without a lifecycle action', async ({ page, request }) => {
@@ -17,7 +17,7 @@ test('save reviews the exact file without a lifecycle action', async ({ page, re
   await page.getByRole('button', { name: 'Save to project', exact: true }).click();
   await expect(page.getByLabel('Configuration to save')).toHaveText(configuration);
   await page.getByRole('button', { name: 'Save locald.toml', exact: true }).click();
-  await expect(page.getByRole('region', { name: 'Local draft' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Draft setup' })).toHaveCount(0);
   expect(await (await request.get('/api/state')).json()).toEqual(before);
   const after = await (await request.get('/api/projects')).json();
   expect(after.find((item: any) => item.project_path === path).availability).toEqual(projectsBefore.find((item: any) => item.project_path === path).availability);
@@ -28,12 +28,12 @@ test('save reviews the exact file without a lifecycle action', async ({ page, re
 
 test('cancel preserves the draft and discard requires confirmation', async ({ page, request }) => {
   await page.getByRole('button', { name: 'Discard…', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Discard this draft?' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Discard this setup?' })).toBeVisible();
   await page.getByRole('button', { name: 'Cancel', exact: true }).click();
   expect((await (await request.get('/__fixture/requests')).json()).requests).toEqual([]);
   await page.getByRole('button', { name: 'Discard…', exact: true }).click();
   await page.getByRole('button', { name: 'Stop and discard', exact: true }).click();
-  await expect(page.getByRole('region', { name: 'Local draft' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Draft setup' })).toHaveCount(0);
   const after = await (await request.get('/api/projects')).json();
   expect(after).toHaveLength(3);
   expect(after.some((item: any) => item.project_path === path)).toBe(false);
@@ -53,7 +53,7 @@ test('saving a paused draft does not request Resume', async ({ page, request }) 
   await page.reload();
   await page.getByRole('button', { name: 'Save to project', exact: true }).click();
   await page.getByRole('button', { name: 'Save locald.toml', exact: true }).click();
-  await expect(page.getByRole('region', { name: 'Local draft' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Draft setup' })).toHaveCount(0);
   const projects = await (await request.get('/api/projects')).json();
   expect(projects.find((item: any) => item.project_path === path).availability).toEqual(paused);
 });

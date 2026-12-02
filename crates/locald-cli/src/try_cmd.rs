@@ -30,8 +30,8 @@ pub fn run_managed(args: &[String], name: &str) -> Result<()> {
             for url in result.urls {
                 println!("Ready: {url}");
             }
-            println!("Draft: {}", project_path.display());
-            let status = current_draft()?.context("draft status unavailable after readiness")?;
+            println!("Project: {}", project_path.display());
+            let status = current_draft()?.context("project status unavailable after readiness")?;
             let on = status
                 .availability
                 .as_ref()
@@ -48,12 +48,12 @@ pub fn run_managed(args: &[String], name: &str) -> Result<()> {
                 .query_pairs_mut()
                 .append_pair("project", &project_path.to_string_lossy());
             println!(
-                "Not yet saved to locald.toml.\n\nDashboard: {dashboard}\nPause: locald stop\nSave: locald save\nLogs: locald logs --follow"
+                "Draft setup: stored by locald, not saved to locald.toml.\nAvailability and recovery stay the same before and after saving.\n\nDashboard: {dashboard}\nPause: locald stop\nSave: locald save\nLogs: locald logs --follow"
             );
             Ok(())
         }
         IpcResponse::Error(error) => bail!(
-            "{error}\nInspect this checkout in the dashboard or with locald logs. An accepted draft is retained; retrying the same command reuses it."
+            "{error}\nInspect this checkout in the dashboard or with locald logs. Any accepted setup is retained by locald; retrying the same command reuses it."
         ),
         response => bail!("unexpected managed try response: {response:?}"),
     }
@@ -84,8 +84,8 @@ fn confirm(yes: bool, prompt: &str) -> Result<bool> {
 }
 
 pub fn save(yes: bool) -> Result<()> {
-    let project = current_draft()?.context("no local draft in this checkout")?;
-    let draft = project.draft.context("no local draft in this checkout")?;
+    let project = current_draft()?.context("no unsaved setup in this checkout")?;
+    let draft = project.draft.context("no unsaved setup in this checkout")?;
     println!(
         "{}\n\n{}",
         project.project_path.join("locald.toml").display(),
@@ -93,7 +93,7 @@ pub fn save(yes: bool) -> Result<()> {
     );
     if !confirm(
         yes,
-        "Save this configuration? Running and availability settings will stay unchanged",
+        "Save this setup to locald.toml? Availability, recovery, and current state will stay unchanged",
     )? {
         return Ok(());
     }
@@ -102,7 +102,7 @@ pub fn save(yes: bool) -> Result<()> {
         configuration: draft.configuration,
     })? {
         IpcResponse::Ok => {
-            println!("Saved locald.toml. Availability and running processes are unchanged.");
+            println!("Saved locald.toml. Availability, recovery, and current state are unchanged.");
             Ok(())
         }
         IpcResponse::Error(error) => bail!("{error}"),
@@ -111,10 +111,10 @@ pub fn save(yes: bool) -> Result<()> {
 }
 
 pub fn discard(yes: bool) -> Result<()> {
-    let project = current_draft()?.context("no local draft in this checkout")?;
+    let project = current_draft()?.context("no unsaved setup in this checkout")?;
     if !confirm(
         yes,
-        "Stop and discard this local draft? Project files will be kept; export any logs you need first",
+        "Stop this project and discard its unsaved setup? Project files will be kept; export any logs you need first",
     )? {
         return Ok(());
     }
@@ -122,7 +122,7 @@ pub fn discard(yes: bool) -> Result<()> {
         project_path: project.project_path,
     })? {
         IpcResponse::Ok => {
-            println!("Discarded draft. Project files were kept.");
+            println!("Stopped project and discarded its unsaved setup. Project files were kept.");
             Ok(())
         }
         IpcResponse::Error(error) => bail!("{error}"),

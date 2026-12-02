@@ -105,7 +105,7 @@ Options:
 
 ```console
 $ locald save --help
-Save this checkout's local draft to locald.toml without restarting it
+Save this checkout's setup to locald.toml without restarting it
 
 Usage: locald save [OPTIONS]
 
@@ -121,13 +121,13 @@ Options:
 
 ```console
 $ locald discard --help
-Stop and remove this checkout's unsaved draft; project files are preserved
+Stop this project and discard its unsaved setup; project files are preserved
 
 Usage: locald discard [OPTIONS]
 
 Options:
       --sandbox <SANDBOX>        Run in a sandbox environment
-  -y, --yes                      Confirm discarding the draft without an interactive confirmation
+  -y, --yes                      Confirm discarding the setup without an interactive confirmation
       --sandbox-no-host-suspend  Assert that this sandbox's host cannot suspend while locald is running
   -h, --help                     Print help
 

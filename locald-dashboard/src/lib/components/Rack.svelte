@@ -330,7 +330,7 @@
 								<span>{project.name}</span>
 								{#if project.entry?.draft}<span
 										class="group-state"
-										title="Stored by locald; not in locald.toml">Draft</span
+										title="Setup stored by locald, not yet saved to locald.toml">Draft setup</span
 									>{/if}
 								{#if availability?.state !== 'missing' && (projectIssue || project.services.length === 0)}
 									<span class="group-state" class:failed={projectIssue}

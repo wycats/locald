@@ -16,6 +16,17 @@ The previously shipped `try` implementation starts an attached shell child, wait
 then offers to save. It has no managed URL or daemon-owned service. This proposal
 replaces that path for the supported first-use workflow.
 
+## What Draft means
+
+**Draft describes the setup’s save state.** Locald already manages the project;
+the setup is stored in locald rather than in the repository’s `locald.toml`.
+Availability, supervision, recovery and restart behavior are the same before
+and after saving. Save puts the setup in the repo for review and sharing.
+
+Use **Draft setup** in the interface and explain where the setup is stored.
+Present project health and keep-available policy separately. Saving is optional
+for everyday use; it is not a graduation step for a temporary project.
+
 ## The experience
 
 After the normal privileged setup, in a checkout without `locald.toml`:
@@ -24,7 +35,7 @@ After the normal privileged setup, in a checkout without `locald.toml`:
 locald try 'pnpm dev --port "$PORT"'
 ```
 
-The daemon creates one local draft for this physical checkout, starts its web
+The daemon stores one draft setup for this physical checkout, starts its web
 command through the normal managed-service machinery, and waits for readiness.
 The shell quoting above leaves `$PORT` for locald's command environment; the
 invoking shell must not substitute its own value. The command text and argument
@@ -34,11 +45,12 @@ Illustrative successful output:
 
 ```text
 Ready: https://my-app.localhost
-Draft: /path/to/my-app
+Project: /path/to/my-app
 
 Keep this project available: On
 Runs until you pause it; resumes when locald starts again.
-Not yet saved to locald.toml.
+Draft setup: stored by locald, not saved to locald.toml.
+Availability and recovery stay the same before and after saving.
 
 Dashboard: https://locald.localhost/…
 Pause:     locald stop
@@ -56,15 +68,17 @@ following logs. It does not pause the project. The terminal is an observer once
 the start request has completed.
 
 The dashboard shows the checkout and its service in the existing hierarchy,
-with a small **Draft** label explained as “Stored by locald; not in locald.toml.”
+with a small **Draft setup** label explained as “Not saved to locald.toml.”
+The project view states that locald manages the project with the same
+availability and recovery before and after the setup is saved.
 It offers the existing Open, logs, Pause, Resume and keep-available controls,
 plus **Save to project**. A missing executable or readiness failure shows the
 actual failed state and output; a live process alone is not a Ready result.
 
 ## Lifetime: until explicitly paused
 
-Create a new draft with **Keep this project available** On, and
-showing that choice in both the CLI result and dashboard. There is no fixed
+Start a project with a draft setup and **Keep this project available** On, and
+show that choice in both the CLI result and dashboard. There is no fixed
 four-hour expiry and no browser-idle countdown. Saving is not required to keep
 the project available.
 
@@ -75,21 +89,21 @@ still applies. Existing projects' policies are unchanged.
 
 | Event | Behavior |
 | --- | --- |
-| Terminal, browser or editor closes | An unpaused draft with Keep available On stays available. |
+| Terminal, browser or editor closes | An unpaused project with Keep available On stays available. |
 | Four hours pass without requests | No expiry while that setting is On. |
-| Locald restarts, or the user logs in after reboot | An unpaused draft is restored under the same policy and trusted URL, subject to setup and runtime readiness. |
+| Locald restarts, or the user logs in after reboot | An unpaused project is restored under the same policy and trusted URL, subject to setup and runtime readiness. |
 | Machine sleeps | It cannot serve while asleep; availability resumes after wake as locald recovers. |
-| Dashboard Pause or `locald stop` | Stop the draft's managed process tree and retain its definition and logs. Keep-available remains the saved preference, suppressed by Pause. |
-| Locald restarts after Pause | The draft remains paused. |
+| Dashboard Pause or `locald stop` | Stop the project's managed process tree and retain its definition and logs. Keep-available remains the saved preference, suppressed by Pause. |
+| Locald restarts after Pause | The project remains paused. |
 | Viewing logs, opening the paused URL, or saving | Does not cross the pause boundary. The paused page may offer explicit Resume. |
-| Dashboard Resume or repeating the same `try` command | Explicitly resumes the draft. |
+| Dashboard Resume or repeating the same `try` command | Explicitly resumes the project. |
 | Keep available is turned Off | Existing Automatic availability rules apply, including the currently documented lack of browser renewal. This proposal does not redesign those rules. |
 | Discard draft | Stop its processes and remove its draft registration and routing claims. Do not delete project files or other registrations. The dashboard entry and its live log buffer are removed; export logs before discarding if they are needed. |
 
-This default has a real cost: an abandoned, unpaused draft consumes resources
-and can start again at login. The visible policy, Draft label, Pause and Discard
+This default has a real cost: an abandoned, unpaused project consumes resources
+and can start again at login. The visible policy, Draft setup label, Pause and Discard
 actions are essential to the proposal, not optional polish. The recommendation
-favors dependable availability during an experiment over guessing when someone
+favors dependable availability while someone works over guessing when someone
 has finished with it. Yehuda selected this explicit lifetime. A hidden timeout would repeat the
 problem exposed by the planning page.
 
@@ -99,7 +113,7 @@ of claiming health. A command that finishes successfully is Finished and is not
 repeated just to manufacture a running service. A launch that never becomes a
 usable web service must not become an endless crash loop. Those terminal cases
 must suppress automatic relaunch until explicit retry and retain the draft for
-inspection or saving. Once a draft has become Ready, it uses ordinary managed
+inspection or saving. Once a project has become Ready, it uses ordinary managed
 service recovery if its process later fails. Saving does not switch recovery
 on: that behavior is the same before and after Save.
 
@@ -123,14 +137,14 @@ the current numeric port, transient logs, captured shell environment, or private
 availability policy into the repository. Command text is shown for review;
 locald cannot assume a command contains no embedded secret.
 
-For a running draft, adopt the existing service without a second spawn. Preserve
+For a running project, adopt the existing service without a second spawn. Preserve
 its PID, trusted URL, logs, checkout identity and availability setting. For a
-paused, failed or finished draft, preserve that state. Saving must not call the
+paused, failed or finished project, preserve that state. Saving must not call the
 current `add_exec` path unchanged: that path writes configuration and immediately
 starts the project.
 
 The write and adoption need recoverable state transitions. If the file cannot
-be written, leave the draft usable. If the daemon exits after writing but before
+be written, keep the locally stored setup usable. If the daemon exits after writing but before
 acknowledging adoption, recover one saved service without a duplicate launch.
 If a configuration file has appeared or changed concurrently, report the
 conflict rather than overwriting it or starting both definitions. Save also
@@ -158,8 +172,8 @@ siblings. Detect that situation before mutation and explain the supported
 boundary. Do not forget or replace an existing registration just because its
 configuration file is missing.
 
-Repeating the same command for a live draft returns its existing status and
-URLs. A different command must not silently replace a running draft; require
+Repeating the same command for a running project with a draft setup returns its existing status and
+URLs. A different command must not silently replace a running project's command; require
 an explicit stop/replacement decision and preserve the previous attempt's
 diagnostics. Concurrent requests must not create duplicate processes or domain
 claims. Failed or unfinished start requests need an exact draft identity so an
@@ -204,12 +218,13 @@ projects for every lifecycle test. Cover:
   correctly identified dashboard entry. Missing setup/runtime and ignored PORT
   produce useful failures, never a false Ready result.
 - CLI exit, browser closure and advancing beyond the old four-hour lease do not
-  stop an unpaused draft with Keep available On. No fabricated owner or silent
+  stop an unpaused project with Keep available On. No fabricated owner or silent
   renewal supplies that result.
-- Daemon restart restores an active draft and preserves a paused draft as paused.
+- Daemon restart restores an active project and preserves a paused project as paused,
+  including when its setup is a draft.
   Explicit Pause wins over recovery, log viewing, requests and saving.
-- Saving a running draft preserves its process, URL and logs; saving a paused
-  draft leaves it paused. Concurrent writes, save failures and interruptions
+- Saving a running project's setup preserves its process, URL and logs; saving
+  a paused project's setup leaves it paused. Concurrent writes, save failures and interruptions
   never lose the draft, overwrite unrelated configuration or duplicate service
   execution.
 - Identical retries reuse an accepted draft. Different commands, existing
@@ -232,7 +247,7 @@ Implemented in the managed-try source branch; no everyday installation or
 project was changed. The new draft record is stored in locald's data directory,
 bound to the canonical checkout and its filesystem identity. CLI and dashboard
 Save compare the reviewed declaration and publish `locald.toml` without replacing
-an existing file. A saved running service keeps ordinary recovery; a failed or
+an existing file. A running service keeps ordinary recovery before and after saving; a failed or
 finished trial is not restarted merely because it was saved.
 
 Verified locally:

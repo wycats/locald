@@ -9,10 +9,14 @@ historical feature or the entire release roadmap.
 
 After one explicit privileged setup, `locald try` should demonstrate trusted
 URLs, managed availability and useful logs without first requiring repository
-configuration. Saving a successful trial leads to `locald.toml` and subsequent
-`locald up` use. This is the intended first-use path; the installed release still starts
-an attached shell child. The managed replacement is implemented and verified in isolation in this source
-branch; it has not been installed.
+configuration. A draft is the setup stored by locald before it is saved to the
+repo. Locald already manages the project; availability, supervision, recovery
+and restart behavior are the same before and after Save. Saving writes
+`locald.toml` for review and sharing, with `locald up` for subsequent starts.
+
+This is the intended first-use path; the installed release still starts an
+attached shell child. The managed replacement is implemented and verified in
+isolation in this source branch; it has not been installed.
 
 This guide carries forward the preserved local project guide and the
 [recorded launch-review answers](research/review/questions.md). The original
@@ -49,7 +53,7 @@ Pause, saving and recovery. Yehuda approved a locally stored draft with Keep
 available visibly On, lasting until explicit Pause and restoring across locald
 restarts. Saving is separate and must preserve the current runtime and policy.
 Implementation uses a stable service name chosen at `try` time; Save reviews the
-exact file rather than renaming the running service. A draft that has reached
+exact file rather than renaming the running service. A project that has reached
 Ready uses normal service recovery before and after Save; commands that never
 become ready retain their failed/finished result until explicit retry.
 

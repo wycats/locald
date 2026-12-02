@@ -28,21 +28,26 @@ locald try --name preview 'pnpm dev --port "$PORT"'
 
 One quoted argument is shell source; multiple arguments are literal executable
 arguments. Use the quoted form when the command needs `$PORT` expansion.
-Returns after readiness. The local draft defaults to **Keep available On**, stays
-available across terminal closure and locald restarts, and is suppressed by
-explicit project Pause. No configuration file is created. Exited or failed
-commands retain their output and need an explicit retry.
+Returns after readiness. Locald already manages the project. **Draft setup**
+means its setup is stored by locald and hasn’t been saved to `locald.toml` yet.
+**Keep available** starts On, keeping the project available across terminal closure and locald
+restarts until explicit Pause.
+
+Once the service is Ready, it uses the same supervision and recovery before
+and after Save. Commands that finish or fail before becoming Ready retain
+their output and wait for an explicit retry.
 
 ### `locald save [--yes]`
 
-Review and save this exact checkout's draft as `locald.toml`. Does not resume,
-restart or change availability. Preserves the service name chosen by `try` and
+Review and write this checkout's setup to `locald.toml` for sharing with the repo.
+Availability and recovery stay the same; Save preserves the current running,
+paused or failed state. It preserves the service name chosen by `try` and
 refuses to overwrite existing configuration. `--yes` confirms non-interactively.
 
 ### `locald discard [--yes]`
 
-Stop and remove this checkout's unsaved draft after confirmation. Keeps project
-files and does not affect other projects. `--yes` confirms non-interactively.
+Stop this project and remove its unsaved setup from locald after confirmation.
+Keeps project files and does not affect other projects. `--yes` confirms non-interactively.
 
 ### `locald init`
 
@@ -62,7 +67,7 @@ If a step fails, the UI will persist the error details for debugging.
 
 ### `locald stop`
 
-Without a service name, pause the current project, including a local draft. Pause persists across locald restart and overrides Keep available. A named service stop remains a service-level operation.
+Without a service name, pause the current project, including a project with a draft setup. Pause persists across locald restart and overrides Keep available. A named service stop remains a service-level operation.
 
 ### `locald server shutdown`
 
@@ -76,7 +81,7 @@ List running services.
 
 ### `locald logs`
 
-Read captured logs. `--follow` continues observing output; Ctrl+C stops observation without pausing the project. From a draft checkout, output is scoped to that draft.
+Read captured logs. `--follow` continues observing output; Ctrl+C stops observation without pausing the project. From a checkout with a draft setup, output is scoped to that project.
 
 ### `locald restart`
 

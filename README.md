@@ -32,10 +32,11 @@ Contributing guide: see `CONTRIBUTING.md`.
 ## Trying a project
 
 This source revision introduces managed try; older releases use an attached
-command. The managed workflow creates a local draft: after privileged
-setup, `locald try 'pnpm dev --port "$PORT"'` keeps the app available until explicit
-Pause, including across locald restarts. `locald save` writes its configuration
-without restarting it. See [the first-project guide](locald-docs/src/content/docs/getting-started/index.mdx)
+command. After privileged setup, `locald try 'pnpm dev --port "$PORT"'` keeps
+the app available until explicit Pause, including across locald restarts. Its **draft setup** is stored by locald
+until you choose to write it to `locald.toml` with `locald save`. Availability and
+recovery work the same before and after saving; Save makes the setup available
+for review and sharing in the repo. See [the first-project guide](locald-docs/src/content/docs/getting-started/index.mdx)
 and [the accepted design](docs/design/managed-try.md).
 
 ## Start here

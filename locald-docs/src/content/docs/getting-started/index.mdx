@@ -46,9 +46,13 @@ locald try 'python3 -m http.server "$PORT"'
 ```
 
 Keep the single quotes: they leave `$PORT` for locald to supply to the command.
-Locald stores a draft on your machine, assigns a port, captures output and waits
+Locald stores the setup on your machine, assigns a port, captures output and waits
 for the web service to listen before reporting Ready and its trusted URL. The
 terminal then returns. No `locald.toml` has been written.
+
+The setup is a **draft** because you haven’t saved it to the repo yet. Locald
+already manages the project. Availability, supervision, recovery and restart
+behavior work the same before and after saving.
 
 **Keep this project available is On.** It remains available when you close the
 terminal, browser or editor, and starts again when locald starts after login or
@@ -64,7 +68,8 @@ for a web service, not a recurring job runner.
 
 Open the URL from the result or visit the
 [dashboard](https://locald.localhost). Select the checkout to see its status,
-service and logs. The **Draft** label means “Stored by locald; not in locald.toml.”
+service and logs. **Draft setup** means the setup is stored by locald and hasn’t
+been saved to `locald.toml`.
 The keep-available setting describes intent; Ready describes current health.
 
 ```sh
@@ -79,8 +84,8 @@ locald stop
 
 Pause survives locald restarting. Opening the URL, reading logs and saving do
 not resume it. Use dashboard **Resume**, or repeat the same `locald try` command,
-when you want to run it again. A different command is rejected while the draft
-exists; inspect and explicitly discard the old draft before replacing it.
+when you want to run it again. A different command is rejected while the setup
+exists; inspect and explicitly discard the old setup before replacing it.
 
 Turning Keep available Off opts into the existing Automatic policy. Browser
 requests do not currently renew that policy's activity window.
@@ -93,11 +98,12 @@ locald save
 
 Review the command and confirm the exact `locald.toml`. The dashboard's **Save to
 project** offers the same review. The service defaults to `web`; choose a name
-with `locald try --name preview '…'` when creating the draft, so saving never has
+with `locald try --name preview '…'` when starting the project, so saving never has
 to rename a live service.
 
-Saving preserves the process, URL, output and availability setting. Saving a
-paused or failed draft leaves it paused or failed. The file contains the command
+Saving writes the setup to the repo for review and sharing. It preserves the
+process, URL, output, availability and recovery behavior. Saving a paused or
+failed project leaves it paused or failed. The file contains the command
 and semantic domain, without the current port, captured shell environment or
 your keep-available preference. Review commands for embedded secrets before
 sharing the file. An existing configuration file is never overwritten.
@@ -105,13 +111,14 @@ sharing the file. An existing configuration file is never overwritten.
 After saving, `locald up` is the normal explicit start/resume command. A colleague
 cloning the repository gets the service declaration, not your personal policy.
 
-To remove an unwanted unsaved experiment, use dashboard **Discard** or:
+To stop the project and remove its unsaved setup from locald, use dashboard
+**Discard** or:
 
 ```sh
 locald discard
 ```
 
-Discard stops its processes and removes the draft registration. It does not
+Discard stops its processes and removes the setup and project registration. It does not
 delete project files. Its dashboard entry and live log buffer are removed;
 export any logs you want to keep before discarding.
 

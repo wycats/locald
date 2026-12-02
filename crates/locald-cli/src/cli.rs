@@ -114,15 +114,15 @@ pub enum Commands {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Save this checkout's local draft to locald.toml without restarting it
+    /// Save this checkout's setup to locald.toml without restarting it
     Save {
         /// Save the displayed configuration without an interactive confirmation
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Stop and remove this checkout's unsaved draft; project files are preserved
+    /// Stop this project and discard its unsaved setup; project files are preserved
     Discard {
-        /// Confirm discarding the draft without an interactive confirmation
+        /// Confirm discarding the setup without an interactive confirmation
         #[arg(long, short = 'y')]
         yes: bool,
     },
