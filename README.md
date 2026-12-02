@@ -42,6 +42,7 @@ Contributing guide: see `CONTRIBUTING.md`.
 
 Design/architecture references:
 
+- `docs/PROJECT.md` — current direction, delivery evidence, and colleague-readiness work
 - `docs/design/` (axioms, vision, architecture)
 - `docs/rfcs/` (decision history)
 

@@ -1,0 +1,94 @@
+# Ready for colleagues
+
+## Direction
+
+Turn on locald, then work on the project rather than managing its dev servers.
+The next milestone is one dependable workflow a Vercel colleague can try on a
+real project. Prioritize a coherent supported experience over completing every
+historical feature or the entire release roadmap.
+
+After one explicit privileged setup, `locald try` should demonstrate trusted
+URLs, managed availability and useful logs without first requiring repository
+configuration. Saving a successful trial leads to `locald.toml` and subsequent
+`locald up` use. This is the intended first-use path; current `try` still starts
+an attached shell child and does not yet fulfill it.
+
+This guide carries forward the preserved local project guide and the
+[recorded launch-review answers](research/review/questions.md). The original
+local planning file and archived conversations remain historical evidence.
+Exosuit owns operational task state; this is a direction and evidence guide,
+not a replacement task database.
+
+## Current checkpoint — December 2, 2026
+
+- [PR #156](https://github.com/wycats/locald/pull/156) delivered the accepted
+  dashboard direction and simpler availability setting. Its macOS stable
+  artifact is installed on the author's machine. Six running apps recovered
+  during the approved switch; logs were preserved and no rollback was needed.
+- Dashboard unit/browser tests, native tests and isolated upgrade/rollback
+  rehearsals passed. The new installed dashboard has not received a fresh
+  interactive browser check by this agent because permission is denied.
+- [PR #157](https://github.com/wycats/locald/pull/157) merged the Linux e2e
+  executable-path fix. Its PR startup regression passed. Full post-merge Linux
+  verification is pending during GitHub's Actions/Webhooks outage, and the user
+  has deferred that follow-through until GitHub recovers.
+- macOS CI retains a tested Apple-silicon archive, checksums and build provenance.
+  These expiring CI artifacts are not yet a colleague distribution path. The
+  public installer still rejects macOS. A fresh-machine installation, trust,
+  upgrade and removal walkthrough remains necessary before invitation.
+
+These results establish meaningful everyday progress on one machine. They do
+not establish first-use success or equivalent readiness on every platform.
+
+## Next increment: managed `try`
+
+The user has selected managed `locald try` as the next work. The
+[managed-try proposal](design/managed-try.md) gives the behavior to review before
+implementation: trying, lifetime, Pause, saving and recovery. Its recommendation
+is a locally stored draft with the existing Keep available setting visibly On;
+that lifetime and the proposed save command still require approval.
+
+The first implementation should prove one host web command in an unconfigured
+checkout. Use the existing dashboard and managed-service behavior. Preserve
+runtime semantics for existing projects and qualify lifecycle changes only on
+disposable services. Correct the tutorial, CLI reference and setup hints with
+the implementation so they teach the same supported experience.
+
+Acceptance is a person following the supported instructions to start a useful
+project, open its trusted app, understand availability, inspect a failure, stop
+intentionally and save the setup for later. A configured-workspace demo is not
+first-use evidence.
+
+## Colleague invitation
+
+Choose one colleague and real project before broadening support. A single Node
+web app on Apple silicon is the current recommendation, not a selected pilot.
+Check which Node and package manager the daemon actually uses. A concrete
+runtime-selection failure can take priority over further onboarding polish;
+it does not automatically require implementing the full toolchain RFC.
+
+Prepare a versioned macOS delivery candidate and concise prerequisites,
+setup, upgrade/rollback and removal instructions. Qualify the real download
+and macOS trust/Gatekeeper experience before invitation. Decide which signing,
+notarization and packaging work that invitation requires from that evidence.
+The broader release commitments remain owned.
+
+v0 remains a candidate demonstration rather than a prerequisite. Its held PR
+must not enter team review without the user's decision and coordination with
+its existing owner.
+
+## Retained work
+
+Automatic availability and browser activity remain a separate product decision;
+the dashboard change did not redefine them. Repository-declared toolchains,
+published-service and observability acceptance, RFC 0147 reconciliation, the
+bounded v0 feasibility check, old PR dispositions, and release/docs/canon work
+remain owned. The toolchain draft and other local planning material must be
+preserved and reconciled without silently promoting RFCs or treating historical
+task completion as current user acceptance.
+
+Follow the July dossier's existing old-PR dispositions. Do not revive rejected
+Runtime holds, adopt the Linux tray wholesale, or make checkout cleanup a gate
+for the colleague workflow. Preserve stashes, local commits, project
+registrations and original chat/profile evidence. Exosuit writes require first
+establishing their Git commit behavior and target branch.
