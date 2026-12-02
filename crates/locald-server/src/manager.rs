@@ -1,5 +1,11 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::option_if_let_else)]
+mod drafts;
+
+enum EnsureProjectIntent {
+    Demand(DemandKey),
+    KeepAvailable,
+}
 use crate::agent_context::resolve_agent_workspace;
 use crate::catalog_publication::{
     CatalogPublicationJournal, CatalogPublicationPhase, CatalogPublicationTransaction,
@@ -1304,6 +1310,8 @@ pub struct ProcessManager {
     service_stop_suppressions: Arc<Mutex<HashSet<ServiceKey>>>,
     deferred_generated_file_cleanups: Arc<Mutex<Vec<DeferredGeneratedFileCleanup>>>,
     generated_file_cleanup_retry_lock: Arc<Mutex<()>>,
+    drafts: crate::drafts::DraftStore,
+    draft_operations: Arc<Mutex<()>>,
     availability_data_dir: PathBuf,
     availability_clock: SharedAvailabilityClock,
     lifecycle_journal: LifecycleJournal,
@@ -2317,6 +2325,8 @@ impl ProcessManager {
             service_stop_suppressions: Arc::new(Mutex::new(HashSet::new())),
             deferred_generated_file_cleanups: Arc::new(Mutex::new(Vec::new())),
             generated_file_cleanup_retry_lock: Arc::new(Mutex::new(())),
+            drafts: crate::drafts::DraftStore::new(&availability_data_dir),
+            draft_operations: Arc::new(Mutex::new(())),
             availability_data_dir,
             availability_clock,
             lifecycle_journal,
@@ -7008,7 +7018,7 @@ impl ProcessManager {
         let (mut config, dot_env_vars) = self
             .await_publisher_cold_admission(
                 publisher_cold_admission,
-                ConfigLoader::load_project_config(&path),
+                self.load_managed_config(&path),
             )
             .await??;
 
@@ -8349,6 +8359,7 @@ impl ProcessManager {
             let durability_error = self
                 .ensure_service_start_availability_locked(instance_id)
                 .await?;
+            self.drafts.set_terminal(&path, None).await?;
             self.watch_config(path.clone()).await;
             let start = self
                 .apply_config_locked(
@@ -8862,6 +8873,7 @@ impl ProcessManager {
             self.availability_authorizes_start(instance_id).await?;
             self.stop_service_locked(&key, &path).await?;
             self.clear_service_stop_suppression(&key).await;
+            self.drafts.set_terminal(&path, None).await?;
             self.watch_config(path.clone()).await;
             self.apply_config_locked(
                 path,
@@ -11170,7 +11182,8 @@ impl ProcessManager {
         discovery: ProjectDiscovery,
     ) -> Result<AgentProjectStatus> {
         let project_path = discovery.project_root().to_path_buf();
-        let (config, _) = ConfigLoader::load_project_config(&project_path)
+        let (config, _) = self
+            .load_managed_config(&project_path)
             .await
             .with_context(|| {
                 format!(
@@ -11271,7 +11284,8 @@ impl ProcessManager {
         };
 
         let configured_services = if presence == CatalogPresence::Active {
-            let (config, _) = ConfigLoader::load_project_config(&project_path)
+            let (config, _) = self
+                .load_managed_config(&project_path)
                 .await
                 .with_context(|| {
                     format!(
@@ -11530,7 +11544,26 @@ impl ProcessManager {
             demand.kind() != DemandKind::LegacyProcessAttachment,
             "EnsureProject does not accept legacy process-attachment demands"
         );
+        self.ensure_project_with_intent(
+            project_path,
+            EnsureProjectIntent::Demand(demand),
+            trusted_launch_path,
+            event_tx,
+            verbose,
+            agent_conversation,
+        )
+        .await
+    }
 
+    async fn ensure_project_with_intent(
+        &self,
+        project_path: PathBuf,
+        intent: EnsureProjectIntent,
+        trusted_launch_path: Option<String>,
+        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
+        verbose: bool,
+        agent_conversation: Option<AgentConversationKey>,
+    ) -> Result<EnsureProjectResult> {
         let canonical = Self::normalize_ensure_project_root(project_path).await?;
         self.wait_for_https_proxy_listener().await?;
         self.run_admitted_availability_transition(|| async {
@@ -11578,7 +11611,12 @@ impl ProcessManager {
             if let Some(path) = trusted_launch_path {
                 batch.push(AvailabilityBatchOperation::SetTrustedLaunchPath(Some(path)));
             }
-            batch.push(AvailabilityBatchOperation::EnsureDemand(demand));
+            batch.push(match intent {
+                EnsureProjectIntent::KeepAvailable => AvailabilityBatchOperation::SetAlwaysOn(true),
+                EnsureProjectIntent::Demand(demand) => {
+                    AvailabilityBatchOperation::EnsureDemand(demand)
+                }
+            });
             let durability_error = if target.catalog_base == target.catalog_target {
                 let mut availability = self.load_availability(instance_id).await?;
                 let was_paused = availability.snapshot().await?.is_paused();
@@ -13109,7 +13147,22 @@ impl ProcessManager {
             .filter_map(|(demand, effective)| effective.then_some(demand))
             .collect();
 
-        Ok(Some(ProjectAvailabilityStatus {
+        let (terminal, draft_error) = if let Some(path) =
+            self.active_path_for_instance(instance_id).await
+        {
+            match self.drafts.read(&path).await {
+                Ok(draft) => (draft.and_then(|draft| draft.terminal), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "Cannot read this project's local draft: {error:#}. Its saved record has been retained."
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+        let mut status = ProjectAvailabilityStatus {
             desired,
             state,
             always_on: availability.always_on(),
@@ -13118,7 +13171,35 @@ impl ProcessManager {
             demands,
             next_transition_at,
             last_error,
-        }))
+        };
+        if let Some(terminal) = terminal {
+            status.next_transition_at = None;
+            status
+                .reasons
+                .retain(|reason| reason.code != "convergence_failed");
+            status.reasons.push(AvailabilityReason {
+                code: "draft_attempt_ended".to_owned(),
+                message: terminal.clone(),
+            });
+            if !status.paused && terminal.starts_with("Finished.") {
+                status.state = ProjectLifecycleState::Stopped;
+                status.last_error = None;
+            }
+        }
+        if let Some(message) = draft_error {
+            // A damaged draft must remain visible without hiding every other
+            // project from the dashboard's project-list request.
+            status.next_transition_at = None;
+            status.last_error = Some(message.clone());
+            status.reasons.push(AvailabilityReason {
+                code: "draft_unreadable".to_owned(),
+                message,
+            });
+            if !status.paused {
+                status.state = ProjectLifecycleState::Degraded;
+            }
+        }
+        Ok(Some(status))
     }
 
     fn inactive_project_availability(
@@ -13272,6 +13353,7 @@ impl ProcessManager {
         };
 
         Ok(ProjectStatusInfo {
+            draft: self.draft_info(&canonical).await?,
             project_path: canonical,
             project_name,
             attachments,
@@ -13302,6 +13384,10 @@ impl ProcessManager {
         }
         all_projects.extend(attachment_snapshot.attachments.keys().cloned());
         all_projects.extend(attachment_snapshot.manually_stopped.iter().cloned());
+        match self.drafts.unsaved_paths().await {
+            Ok(paths) => all_projects.extend(paths),
+            Err(error) => tracing::warn!("Cannot list local drafts: {error:#}"),
+        }
 
         let service_snapshot = self.list_with_instance_owner_snapshot(None).await;
         let runtime_identities = service_snapshot.runtime_identities;
@@ -13429,6 +13515,7 @@ impl ProcessManager {
             let is_running = instance_id.is_some_and(|id| running_instances.contains(&id));
 
             let entry = ProjectListEntry {
+                draft: self.draft_info(&canonical).await?,
                 project_path: canonical,
                 project_name,
                 attachments: attachments_for,
@@ -15002,6 +15089,24 @@ impl ProcessManager {
                     );
                 }
             };
+            if matches!(decision, ConvergenceDecision::EnsureUp)
+                && !matches!(options.retry_mode, AvailabilityRetryMode::Explicit)
+                && let Some(path) = self.active_path_for_instance(instance_id).await
+                && self
+                    .drafts
+                    .read(&path)
+                    .await?
+                    .is_some_and(|draft| draft.terminal.is_some())
+            {
+                self.clear_availability_retry(instance_id);
+                return Self::surface_availability_durability(
+                    Ok(AvailabilityConvergenceOutcome {
+                        decision,
+                        availability: snapshot,
+                    }),
+                    durability_error,
+                );
+            }
             let mut retry_claim = match self.availability_retry_attempt(
                 instance_id,
                 decision,
@@ -15091,8 +15196,9 @@ impl ProcessManager {
                         || !self.project_runtime_is_ready(instance_id).await;
                     if should_apply {
                         let action = async {
+                            self.draft_attempt_gate(&project_path, instance_id, matches!(options.retry_mode, AvailabilityRetryMode::Explicit)).await?;
                             self.apply_config_for_instance_with_options(
-                                project_path,
+                                project_path.clone(),
                                 event_tx.clone(),
                                 options.verbose,
                                 Some(instance_id),
@@ -15111,6 +15217,12 @@ impl ProcessManager {
                             Ok(())
                         }
                         .await;
+                        let failure = if action.is_err() {
+                            Some(self.draft_completed_outcome(instance_id).await.unwrap_or_else(|| "The command did not become ready. Inspect its logs, repair the command, then Resume to retry.".to_owned()))
+                        } else {
+                            None
+                        };
+                        self.drafts.record_attempt(&project_path, failure).await?;
                         (action, true, true)
                     } else {
                         (Ok(()), true, false)

@@ -37,6 +37,7 @@
 	import { projectLogSource } from '$lib/project-logs';
 	import KeepAvailableSetting from './KeepAvailableSetting.svelte';
 	import ProjectLogs from './ProjectLogs.svelte';
+	import DraftActions from './DraftActions.svelte';
 	import StartupFailureNotice from './StartupFailureNotice.svelte';
 	import ServiceDestination from './ServiceDestination.svelte';
 
@@ -161,7 +162,10 @@
 				<div class="status-fact">
 					<span class="fact-label">Status</span>
 					<span class="status" data-state={project.availability?.state}
-						><i></i>{availabilityState}</span
+						><i></i>{!project.availability?.paused &&
+						project.draft?.terminal?.startsWith('Finished.')
+							? 'Finished'
+							: availabilityState}</span
 					>
 				</div>
 				{#if keepAvailableSetting.enabled !== null}
@@ -227,6 +231,7 @@
 					{/if}
 				</div>
 			{/if}
+			{#key projectPath}<DraftActions {project} />{/key}
 			{#if $connection.state !== 'connected'}<p class="stale-status">
 					Reconnecting · last known status
 				</p>{/if}

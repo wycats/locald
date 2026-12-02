@@ -1,0 +1,728 @@
+use super::{ConfigLoader, EnsureProjectIntent, ProcessManager, Registry, ServiceRuntime};
+use anyhow::{Context, Result, ensure};
+use locald_core::{attachments::DraftInfo, config::LocaldConfig, ipc::EnsureProjectResult};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+impl ProcessManager {
+    pub(super) async fn draft_info(&self, path: &Path) -> Result<Option<DraftInfo>> {
+        match self.drafts.read(path).await {
+            Ok(draft) => draft
+                .filter(|draft| !draft.saved)
+                .map(|draft| draft.info())
+                .transpose(),
+            Err(error) => {
+                tracing::warn!(
+                    "Cannot inspect local draft at {}: {error:#}",
+                    path.display()
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    pub(super) async fn load_managed_config(
+        &self,
+        path: &PathBuf,
+    ) -> Result<(LocaldConfig, HashMap<String, String>)> {
+        if let Some(draft) = self.drafts.read(path).await? {
+            draft.validate_identity()?;
+            if !draft.saved {
+                ensure!(
+                    path.join("locald.toml").symlink_metadata().is_err()
+                        && path.join("Procfile").symlink_metadata().is_err(),
+                    "configuration appeared in this draft checkout; resolve the conflict before starting it"
+                );
+                // The first-use draft owns exactly one command, not ancestor services.
+                return ConfigLoader::load_draft_config(path, draft.config).await;
+            }
+        }
+        ConfigLoader::load_project_config(path).await
+    }
+
+    /// A detached trial has durable policy, never a pretend terminal/editor owner.
+    pub(crate) async fn try_project(
+        &self,
+        path: PathBuf,
+        command: String,
+        name: String,
+        launch_path: String,
+    ) -> Result<EnsureProjectResult> {
+        ensure!(!command.trim().is_empty(), "empty command");
+        ensure!(
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "service name must contain letters, digits, hyphens or underscores"
+        );
+        let path = Self::normalize_ensure_project_root(path).await?;
+        self.wait_for_https_proxy_listener().await?;
+        let _operation = self.draft_operations.lock().await;
+        let (path, transition) = self.transition_lock_for_path(&path).await;
+        let guard = transition.lock().await;
+        self.ensure_accepting_lifecycle_requests()?;
+        let new = if let Some(draft) = self.drafts.read(&path).await? {
+            draft.validate_identity()?;
+            ensure!(!draft.saved, "this project has been saved; use locald up");
+            ensure!(
+                draft
+                    .config
+                    .services
+                    .get(&name)
+                    .and_then(|service| match service {
+                        locald_core::config::ServiceConfig::Typed(
+                            locald_core::config::TypedServiceConfig::Exec(exec),
+                        ) => exec.command.as_deref(),
+                        locald_core::config::ServiceConfig::Typed(_)
+                        | locald_core::config::ServiceConfig::Legacy(_) => None,
+                    })
+                    == Some(command.as_str()),
+                "this checkout already has a different draft; inspect it, then explicitly discard it before trying another command"
+            );
+            let discovery = Registry::discover(path.clone()).await?;
+            let instance = {
+                let registry = self.registry.lock().await;
+                Self::registered_instance_for_discovery(&registry, &discovery)
+            };
+            match instance {
+                Some(instance) => !self.availability_record_exists(instance).await?,
+                None => true,
+            }
+        } else {
+            let discovery = Registry::discover(path.clone()).await?;
+            let registry = self.registry.lock().await;
+            ensure!(
+                Self::registered_instance_for_discovery(&registry, &discovery).is_none()
+                    && !registry.unresolved_legacy.contains_key(&path)
+                    && !registry.legacy_paths.contains_key(&path),
+                "this checkout is already registered; use locald up or inspect its existing registration"
+            );
+            drop(registry);
+            ConfigLoader::validate_draft_context(&path).await?;
+            self.drafts.create(&path, command, name).await?;
+            true
+        };
+        drop(guard);
+        // Repeated identical requests do not restart an already healthy runtime.
+        // Explicit Resume clears a pause; a new draft additionally enables policy.
+        let intent = if new {
+            EnsureProjectIntent::KeepAvailable
+        } else {
+            EnsureProjectIntent::Demand(locald_core::DemandKey::explicit_resume())
+        };
+        let result = self
+            .ensure_project_with_intent(path.clone(), intent, Some(launch_path), None, false, None)
+            .await;
+        // Admission failures can precede catalog registration. Keep that draft
+        // visible and explain the failure without repeatedly attempting it.
+        if let Err(error) = &result
+            && self
+                .drafts
+                .read(&path)
+                .await?
+                .is_some_and(|draft| !draft.established && draft.terminal.is_none())
+        {
+            self.drafts
+                .set_terminal(
+                    &path,
+                    Some(format!("Could not start this draft: {error:#}")),
+                )
+                .await?;
+        }
+        result
+    }
+
+    pub(crate) async fn save_draft(&self, path: PathBuf, reviewed: &str) -> Result<()> {
+        let path = Self::normalize_ensure_project_root(path).await?;
+        let _operation = self.draft_operations.lock().await;
+        let (_, transition) = self.transition_lock_for_path(&path).await;
+        let _guard = transition.lock().await;
+        self.ensure_accepting_lifecycle_requests()?;
+        let draft = self
+            .drafts
+            .read(&path)
+            .await?
+            .context("no local draft in this checkout")?;
+        ensure!(
+            draft.contents()? == reviewed,
+            "the draft changed since you reviewed it; review its current configuration before saving"
+        );
+        ConfigLoader::load_draft_config(&path, draft.config).await?;
+        self.drafts.save(&path).await?;
+        // Save changes declaration ownership only. The watcher sees an identical
+        // service configuration; no availability demand or lifecycle start occurs.
+        Ok(())
+    }
+
+    pub(crate) async fn discard_draft(&self, path: PathBuf) -> Result<()> {
+        let path = Self::normalize_ensure_project_root(path).await?;
+        let _operation = self.draft_operations.lock().await;
+        let draft = self
+            .drafts
+            .read(&path)
+            .await?
+            .context("no local draft in this checkout")?;
+        draft.validate_identity()?;
+        ensure!(!draft.saved, "saved projects cannot be discarded as drafts");
+        // Retain the definition until removal has durably stopped and unregistered
+        // the exact instance. A failed removal can then be retried safely.
+        self.remove_project(&path).await?;
+        self.drafts.remove(&path).await
+    }
+
+    /// Called under the instance runtime lock. A completed trial is not a
+    /// recurring job. Automatic convergence retains its outcome until retry.
+    pub(super) async fn draft_attempt_gate(
+        &self,
+        path: &Path,
+        instance: locald_core::ProjectInstanceId,
+        explicit: bool,
+    ) -> Result<()> {
+        let Some(draft) = self.drafts.read(path).await? else {
+            return Ok(());
+        };
+        // A saved, nonterminal web service now follows ordinary configured
+        // project recovery. Retain only failed/finished attempts until retry.
+        if draft.saved && (explicit || draft.terminal.is_none()) {
+            self.drafts.remove(path).await?;
+            return Ok(());
+        }
+        if explicit {
+            self.drafts.set_terminal(path, None).await?;
+            return Ok(());
+        }
+        if let Some(reason) = draft.terminal {
+            anyhow::bail!("{reason}");
+        }
+        if draft.established {
+            return Ok(());
+        }
+        if let Some(message) = self.draft_completed_outcome(instance).await {
+            self.drafts
+                .set_terminal(path, Some(message.clone()))
+                .await?;
+            anyhow::bail!("{message}");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn draft_completed_outcome(
+        &self,
+        instance: locald_core::ProjectInstanceId,
+    ) -> Option<String> {
+        let controllers = self
+            .services
+            .lock()
+            .await
+            .values()
+            .filter(|service| service.instance_id == instance)
+            .filter_map(|service| match &service.runtime_state {
+                ServiceRuntime::Controller(controller) => Some(controller.clone()),
+                ServiceRuntime::None => None,
+            })
+            .collect::<Vec<_>>();
+        for controller in controllers {
+            let outcome = controller.lock().await.completed_successfully();
+            if let Some(success) = outcome {
+                return Some(if success { "Finished. This command exited successfully. Resume explicitly to run it again." } else { "The command exited with an error. Inspect its logs and repair the command before resuming." }.to_owned());
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::SharedAvailabilityClock;
+    use crate::{
+        manager::{HostSet, HostSetWriter},
+        state::StateManager,
+    };
+    use locald_core::attachments::AttachmentStore;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    struct NoHosts;
+    #[async_trait::async_trait]
+    impl HostSetWriter for NoHosts {
+        async fn replace_complete(&self, _hosts: HostSet) -> Result<()> {
+            Ok(())
+        }
+    }
+    async fn manager(root: &Path, reopen: bool) -> ProcessManager {
+        let catalog = if reopen {
+            Registry::load_from_paths(locald_core::CatalogPaths::for_data_dir(root))
+                .await
+                .unwrap()
+        } else {
+            Registry::with_path(root.join("catalog.json"))
+        };
+        let mut pm = ProcessManager::new_with_availability_data_dir_and_clock(
+            root.join("notify.sock"),
+            Arc::new(StateManager::with_path(root.join("state.json"))),
+            Arc::new(Mutex::new(catalog)),
+            Arc::new(Mutex::new(AttachmentStore::new(
+                root.join("attachments.json"),
+            ))),
+            None,
+            root.join("availability"),
+            SharedAvailabilityClock::system(),
+        )
+        .unwrap();
+        pm.set_host_syncer(Arc::new(NoHosts));
+        // No real proxy, privileged port, host, trust or helper operation is used.
+        pm.set_https_port(Some(443)).await;
+        pm
+    }
+    fn project(root: &Path) -> PathBuf {
+        let path = root.join("trial");
+        std::fs::create_dir(&path).unwrap();
+        // Test child self-expires even if an assertion interrupts cleanup.
+        std::fs::write(path.join("server.py"), r#"import os, signal, http.server, threading, time
+signal.alarm(60)
+def fail_when_requested():
+    while True:
+        if os.path.exists('fail-child'):
+            os.unlink('fail-child')
+            os._exit(1)
+        time.sleep(0.02)
+threading.Thread(target=fail_when_requested, daemon=True).start()
+print('draft-output-marker', flush=True)
+http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.SimpleHTTPRequestHandler).serve_forever()
+"#).unwrap();
+        path.canonicalize().unwrap()
+    }
+    async fn start(pm: &ProcessManager, path: &Path) -> EnsureProjectResult {
+        pm.try_project(
+            path.to_owned(),
+            "/usr/bin/python3 -u server.py".into(),
+            "web".into(),
+            "/usr/bin:/bin".into(),
+        )
+        .await
+        .unwrap()
+    }
+    async fn save(pm: &ProcessManager, path: &Path) {
+        let reviewed = pm
+            .drafts
+            .read(path)
+            .await
+            .unwrap()
+            .unwrap()
+            .contents()
+            .unwrap();
+        pm.save_draft(path.to_owned(), &reviewed).await.unwrap();
+    }
+    #[tokio::test]
+    async fn changed_review_cannot_save_a_different_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        start(&pm, &path).await;
+        let before = pm.project_status(&path).await.unwrap();
+        assert!(
+            pm.save_draft(path.clone(), "a previously reviewed command")
+                .await
+                .is_err()
+        );
+        assert!(!path.join("locald.toml").exists());
+        assert_eq!(
+            before.service_details[0].pid,
+            pm.project_status(&path).await.unwrap().service_details[0].pid
+        );
+        save(&pm, &path).await;
+        pm.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn managed_draft_save_retains_pid_url_logs_and_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        let first = start(&pm, &path).await;
+        let before = pm.project_status(&path).await.unwrap();
+        assert!(before.availability.as_ref().unwrap().always_on);
+        assert!(before.attachments.is_empty());
+        assert!(before.availability.as_ref().unwrap().demands.is_empty());
+        let pid = before.service_details[0].pid;
+        assert!(pid.is_some());
+        let repeated = start(&pm, &path).await;
+        assert_eq!(first.urls, repeated.urls);
+        assert_eq!(
+            pid,
+            pm.project_status(&path).await.unwrap().service_details[0].pid
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if pm.log_buffers.lock().unwrap().values().any(|buffer| {
+                    buffer
+                        .logs
+                        .get_all()
+                        .iter()
+                        .any(|record| record.message.contains("draft-output-marker"))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("capture actual child output before saving");
+        let logs_before = pm
+            .log_buffers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, buffer)| (key.clone(), buffer.logs.get_all()))
+            .collect::<Vec<_>>();
+        save(&pm, &path).await;
+        pm.reload_config(path.clone()).await.unwrap();
+        let after = pm.project_status(&path).await.unwrap();
+        assert!(after.draft.is_none());
+        assert_eq!(pid, after.service_details[0].pid);
+        assert_eq!(before.service_details[0].url, after.service_details[0].url);
+        assert_eq!(
+            before.service_details[0].instance_id,
+            after.service_details[0].instance_id
+        );
+        assert!(after.availability.unwrap().always_on);
+        for (key, records) in logs_before {
+            let retained = pm
+                .log_buffers
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .logs
+                .get_all();
+            assert!(retained.starts_with(&records));
+        }
+        pm.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn working_draft_recovers_before_and_after_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        start(&pm, &path).await;
+        for saved in [false, true] {
+            if saved {
+                save(&pm, &path).await;
+            }
+            let before = pm.project_status(&path).await.unwrap();
+            let instance = before.service_details[0].instance_id.unwrap();
+            // Ask only this disposable child to fail. The controller retains
+            // its real exit status; no lifecycle/Pause action supplies recovery.
+            std::fs::write(path.join("fail-child"), "").unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while pm.draft_completed_outcome(instance).await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            pm.converge_all_project_availability().await;
+            let after = pm.project_status(&path).await.unwrap();
+            assert!(after.is_running, "recovery with saved={saved}");
+            assert_ne!(before.service_details[0].pid, after.service_details[0].pid);
+            assert_eq!(before.service_details[0].url, after.service_details[0].url);
+            assert!(
+                after
+                    .draft
+                    .as_ref()
+                    .is_none_or(|draft| draft.terminal.is_none())
+            );
+        }
+        pm.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_draft_restarts_but_pause_and_save_stay_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        let first = start(&pm, &path).await;
+        let instance = pm.project_status(&path).await.unwrap().service_details[0]
+            .instance_id
+            .unwrap();
+        let state = pm
+            .load_availability(instance)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert!(state.desired_up_at(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(24 * 3600)
+        ));
+        pm.shutdown().await.unwrap();
+        let resumed = manager(dir.path(), true).await;
+        resumed
+            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
+            .await;
+        assert!(resumed.project_status(&path).await.unwrap().is_running);
+        assert_eq!(
+            first.urls,
+            resumed.ensure_project_result(instance).await.unwrap().urls
+        );
+        resumed.project_pause_availability(&path).await.unwrap();
+        resumed.shutdown().await.unwrap();
+        let paused = manager(dir.path(), true).await;
+        paused
+            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
+            .await;
+        let status = paused.project_status(&path).await.unwrap();
+        assert!(!status.is_running);
+        assert!(status.availability.unwrap().paused);
+        save(&paused, &path).await;
+        assert!(!paused.project_status(&path).await.unwrap().is_running);
+        assert!(
+            paused
+                .project_status(&path)
+                .await
+                .unwrap()
+                .availability
+                .unwrap()
+                .paused
+        );
+        paused.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn managed_draft_rejects_other_commands_and_discard_preserves_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        start(&pm, &path).await;
+        let before = pm.project_status(&path).await.unwrap();
+        assert!(
+            pm.try_project(
+                path.clone(),
+                "echo other".into(),
+                "web".into(),
+                "/usr/bin:/bin".into()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            before.service_details[0].pid,
+            pm.project_status(&path).await.unwrap().service_details[0].pid
+        );
+        pm.discard_draft(path.clone()).await.unwrap();
+        assert!(path.join("server.py").is_file());
+        assert!(!path.join("locald.toml").exists());
+        assert!(pm.drafts.read(&path).await.unwrap().is_none());
+        assert!(!pm.project_status(&path).await.unwrap().is_running);
+        pm.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn managed_draft_failure_is_retained_without_repeated_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        let result = pm
+            .try_project(
+                path.clone(),
+                "echo attempted >> attempts; exit 1".into(),
+                "web".into(),
+                "/usr/bin:/bin".into(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(
+            pm.drafts
+                .read(&path)
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal
+                .is_some()
+        );
+        let attempts = std::fs::read_to_string(path.join("attempts")).unwrap();
+        pm.converge_all_project_availability().await;
+        assert_eq!(
+            attempts,
+            std::fs::read_to_string(path.join("attempts")).unwrap()
+        );
+        pm.shutdown().await.unwrap();
+        let reopened = manager(dir.path(), true).await;
+        reopened
+            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
+            .await;
+        assert_eq!(
+            attempts,
+            std::fs::read_to_string(path.join("attempts")).unwrap()
+        );
+        save(&reopened, &path).await;
+        assert!(!reopened.project_status(&path).await.unwrap().is_running);
+        reopened.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn draft_domain_collision_retains_diagnostics_without_disturbing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        start(&pm, &first).await;
+        let pid = pm.project_status(&first).await.unwrap().service_details[0].pid;
+        let sibling = dir.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        let second = project(&sibling);
+        assert!(
+            pm.try_project(
+                second.clone(),
+                "/usr/bin/python3 -u server.py".into(),
+                "web".into(),
+                "/usr/bin:/bin".into()
+            )
+            .await
+            .is_err()
+        );
+        let projects = pm.project_list(None).await.unwrap();
+        let refused = projects
+            .iter()
+            .find(|entry| entry.project_path == second)
+            .expect("failed draft remains inspectable");
+        assert!(refused.draft.as_ref().unwrap().terminal.is_some());
+        assert_eq!(
+            pid,
+            pm.project_status(&first).await.unwrap().service_details[0].pid
+        );
+        pm.discard_draft(second).await.unwrap();
+        assert!(pm.project_status(&first).await.unwrap().is_running);
+        pm.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn damaged_draft_keeps_other_projects_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        start(&pm, &path).await;
+        let sibling = dir.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        let other = project(&sibling);
+        // A different name avoids an intentionally conflicting semantic domain.
+        let renamed = sibling.join("other");
+        std::fs::rename(&other, &renamed).unwrap();
+        let renamed = renamed.canonicalize().unwrap();
+        start(&pm, &renamed).await;
+        let drafts = dir.path().join("availability/drafts");
+        for entry in std::fs::read_dir(&drafts).unwrap() {
+            let file = entry.unwrap().path();
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            if record["path"] == path.to_string_lossy().as_ref() {
+                std::fs::write(file, "damaged record").unwrap();
+            }
+        }
+        let projects = pm.project_list(None).await.unwrap();
+        assert_eq!(projects.len(), 2);
+        let damaged = projects
+            .iter()
+            .find(|entry| entry.project_path == path)
+            .unwrap();
+        assert!(
+            damaged
+                .availability
+                .as_ref()
+                .unwrap()
+                .last_error
+                .as_ref()
+                .unwrap()
+                .contains("Cannot read")
+        );
+        assert!(
+            projects
+                .iter()
+                .find(|entry| entry.project_path == renamed)
+                .unwrap()
+                .is_running
+        );
+        pm.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_draft_successful_finite_command_finishes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        assert!(
+            pm.try_project(
+                path.clone(),
+                "echo once >> attempts; exit 0".into(),
+                "web".into(),
+                "/usr/bin:/bin".into()
+            )
+            .await
+            .is_err()
+        );
+        let status = pm.project_status(&path).await.unwrap();
+        assert!(
+            status
+                .draft
+                .unwrap()
+                .terminal
+                .unwrap()
+                .starts_with("Finished.")
+        );
+        assert!(status.availability.unwrap().next_transition_at.is_none());
+        pm.shutdown().await.unwrap();
+        let reopened = manager(dir.path(), true).await;
+        reopened
+            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(path.join("attempts")).unwrap(),
+            "once\n"
+        );
+        save(&reopened, &path).await;
+        assert!(!reopened.project_status(&path).await.unwrap().is_running);
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_draft_concurrent_try_has_one_service_and_does_not_claim_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project(dir.path());
+        let pm = manager(dir.path(), false).await;
+        let (first, second) = tokio::join!(start(&pm, &path), start(&pm, &path));
+        assert_eq!(first.urls, second.urls);
+        assert_eq!(
+            pm.project_status(&path)
+                .await
+                .unwrap()
+                .service_details
+                .len(),
+            1
+        );
+        let other = dir.path().join("configured");
+        std::fs::create_dir(&other).unwrap();
+        let text = "[project]\nname = \"configured\"\n";
+        std::fs::write(other.join("locald.toml"), &text).unwrap();
+        assert!(
+            pm.try_project(
+                other.clone(),
+                "echo no".into(),
+                "web".into(),
+                "/usr/bin:/bin".into()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("locald.toml")).unwrap(),
+            text
+        );
+        assert!(
+            pm.drafts
+                .read(&other.canonicalize().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(pm.project_status(&path).await.unwrap().is_running);
+        pm.shutdown().await.unwrap();
+    }
+}

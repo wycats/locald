@@ -382,6 +382,20 @@ pub enum LogMode {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum IpcRequest {
+    /// Start or reuse a detached local command draft.
+    TryProject {
+        project_path: PathBuf,
+        command: String,
+        name: String,
+        launch_path: String,
+    },
+    /// Save this checkout's draft without changing its runtime or availability.
+    SaveDraft {
+        project_path: PathBuf,
+        configuration: String,
+    },
+    /// Stop and discard this checkout's unsaved declaration.
+    DiscardDraft { project_path: PathBuf },
     /// Check if the server is alive.
     ///
     /// **Response:** `IpcResponse::Pong`

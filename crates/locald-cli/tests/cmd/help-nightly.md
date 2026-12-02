@@ -9,7 +9,9 @@ Usage: locald [OPTIONS] <COMMAND>
 Commands:
   init          Initialize a new locald project
   build         Build a project using Cloud Native Buildpacks (nightly only)
-  try           Experiment with a command (attached). On exit, prompts to save to locald.toml
+  try           Try a daemon-managed web command without writing locald.toml
+  save          Save this checkout's local draft to locald.toml without restarting it
+  discard       Stop and remove this checkout's unsaved draft; project files are preserved
   run           Run a one-off task in the context of a service (with injected environment)
   add           Add a service to locald.toml
   service       Manage services

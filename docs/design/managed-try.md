@@ -1,8 +1,9 @@
 # Managed `locald try`
 
-Proposal for discussion, December 2, 2026. The user has selected managed `try`
-as the next increment. The lifetime, saving behavior, and command additions
-below are recommendations awaiting approval, not implemented behavior.
+Approved design, December 2, 2026. Yehuda selected availability until explicit
+Pause, including across locald restarts, with saving independent of availability.
+The bounded implementation is present in this source branch. Verification and
+remaining rollout gates are recorded below; this is not an installed-release claim.
 
 ## Purpose
 
@@ -11,11 +12,11 @@ get a trusted local URL and useful dashboard, and decide afterward whether to
 put that command in the repository. Configuration should follow demonstrated
 value. The first experience should demonstrate locald managing the service.
 
-The current `try` implementation starts an attached shell child, waits for it,
+The previously shipped `try` implementation starts an attached shell child, waits for it,
 then offers to save. It has no managed URL or daemon-owned service. This proposal
 replaces that path for the supported first-use workflow.
 
-## The proposed experience
+## The experience
 
 After the normal privileged setup, in a checkout without `locald.toml`:
 
@@ -45,8 +46,9 @@ Save:      locald save
 Logs:      locald logs
 ```
 
-`locald save` is proposed new syntax. The other examples describe their intended
-behavior for a draft, not a claim that today's commands resolve drafts.
+`locald save` and `locald discard` are new commands in this implementation.
+These examples require the managed-try build; they do not describe older installed
+releases.
 
 The CLI returns after readiness; logs are available in the dashboard or through
 the existing log command. Closing a log follower or pressing Ctrl+C in it stops
@@ -61,7 +63,7 @@ actual failed state and output; a live process alone is not a Ready result.
 
 ## Lifetime: until explicitly paused
 
-Recommend creating a new draft with **Keep this project available** On, and
+Create a new draft with **Keep this project available** On, and
 showing that choice in both the CLI result and dashboard. There is no fixed
 four-hour expiry and no browser-idle countdown. Saving is not required to keep
 the project available.
@@ -71,7 +73,7 @@ indefinite Runtime attachment, fabricate an editor owner, or keep renewing a
 manual activity lease in the background. The July rejection of Runtime holds
 still applies. Existing projects' policies are unchanged.
 
-| Event | Proposed result |
+| Event | Behavior |
 | --- | --- |
 | Terminal, browser or editor closes | An unpaused draft with Keep available On stays available. |
 | Four hours pass without requests | No expiry while that setting is On. |
@@ -82,23 +84,24 @@ still applies. Existing projects' policies are unchanged.
 | Viewing logs, opening the paused URL, or saving | Does not cross the pause boundary. The paused page may offer explicit Resume. |
 | Dashboard Resume or repeating the same `try` command | Explicitly resumes the draft. |
 | Keep available is turned Off | Existing Automatic availability rules apply, including the currently documented lack of browser renewal. This proposal does not redesign those rules. |
-| Discard draft | Stop its processes and remove its draft registration and routing claims. Do not delete project files or other registrations. Explain what retained log history remains under the normal log-retention policy. |
+| Discard draft | Stop its processes and remove its draft registration and routing claims. Do not delete project files or other registrations. The dashboard entry and its live log buffer are removed; export logs before discarding if they are needed. |
 
 This default has a real cost: an abandoned, unpaused draft consumes resources
 and can start again at login. The visible policy, Draft label, Pause and Discard
 actions are essential to the proposal, not optional polish. The recommendation
 favors dependable availability during an experiment over guessing when someone
-has finished with it. If that cost is unacceptable, we should choose a different
-explicit lifetime before implementation; a hidden timeout would repeat the
+has finished with it. Yehuda selected this explicit lifetime. A hidden timeout would repeat the
 problem exposed by the planning page.
 
 The guarantee concerns intended availability, not immunity from failures. Use
-the existing bounded recovery behavior for crashes and expose failures instead
+a bounded trial attempt and expose failures instead
 of claiming health. A command that finishes successfully is Finished and is not
 repeated just to manufacture a running service. A launch that never becomes a
 usable web service must not become an endless crash loop. Those terminal cases
 must suppress automatic relaunch until explicit retry and retain the draft for
-inspection or saving.
+inspection or saving. Once a draft has become Ready, it uses ordinary managed
+service recovery if its process later fails. Saving does not switch recovery
+on: that behavior is the same before and after Save.
 
 ## Stopping and saving answer different questions
 
@@ -106,10 +109,12 @@ inspection or saving.
 in the project so it can be reviewed, shared and used by `locald up`. **Discard**
 removes an unwanted local draft. No save prompt is required merely to stop.
 
-Recommend `locald save` from the draft's checkout and **Save to project** in its
+Use `locald save` from the draft's checkout and **Save to project** in its
 dashboard. Both select that exact checkout's draft. The CLI shows the proposed
-`locald.toml` and asks for a service name, defaulting to `web`; an explicitly
-named non-interactive form should be available. It must not pick the last
+`locald.toml` and asks for confirmation (`--yes` is available for non-interactive
+use). Choose the service name at creation with `try --name`, defaulting to `web`.
+Save retains that name so service identity does not have to change under a live
+process. It must not pick the last
 command from another directory through the existing global history file.
 
 Saving writes the project and service declaration, including the command with
@@ -128,7 +133,9 @@ The write and adoption need recoverable state transitions. If the file cannot
 be written, leave the draft usable. If the daemon exits after writing but before
 acknowledging adoption, recover one saved service without a duplicate launch.
 If a configuration file has appeared or changed concurrently, report the
-conflict rather than overwriting it or starting both definitions.
+conflict rather than overwriting it or starting both definitions. Save also
+compares the current draft with the exact configuration reviewed by the caller;
+a stale review cannot save a replacement command.
 
 After saving, `locald up` is the normal explicit start/resume entry point. The
 current user's keep-available preference remains local. Someone else cloning
@@ -213,7 +220,52 @@ projects for every lifecycle test. Cover:
 - The refreshed tutorial and CLI help are followed without unpublished author
   knowledge. Existing project policies, processes and raw log data are preserved.
 
-The decision needed before implementation is the default lifetime: **a visible
+The approved default lifetime is: **a visible
 Keep available On policy for a local draft, lasting until explicit Pause or
 Discard and restoring after locald restarts**. Saving remains independent of
 that decision.
+
+
+## Source verification — December 2, 2026
+
+Implemented in the managed-try source branch; no everyday installation or
+project was changed. The new draft record is stored in locald's data directory,
+bound to the canonical checkout and its filesystem identity. CLI and dashboard
+Save compare the reviewed declaration and publish `locald.toml` without replacing
+an existing file. A saved running service keeps ordinary recovery; a failed or
+finished trial is not restarted merely because it was saved.
+
+Verified locally:
+
+- 17 storage and manager tests cover real disposable web processes, readiness,
+  durable policy beyond 24 hours, manager restoration, persistent Pause, Save
+  without changing PID/URL/logs, concurrent trials and saves, interrupted Save,
+  conflicting configuration, stale review rejection, checkout replacement,
+  domain collisions, damaged records, finite/failed trials, and Discard.
+  An injected process failure recovers both before and after Save.
+- 53 existing availability tests, 19 configuration-loader tests and 5 existing
+  EnsureProject tests passed.
+- CLI quoting tests passed with a real shell round trip. Stable CLI snapshots
+  passed, including the updated try help and new save/discard help. The nightly
+  help fixture was updated, but a full nightly-feature build was not run.
+- 165 dashboard unit tests and 93 isolated Chromium browser tests passed. Five
+  focused draft browser tests passed again after the final Discard copy change.
+  The browser fixture checks exact Save payloads, no lifecycle mutation on Save,
+  preservation of paused policy, conflicts, confirmation and Finished status.
+- Dashboard type checking, ESLint and production build passed. Documentation
+  production build produced 78 pages. Native CLI/server Clippy passed with
+  `-D warnings -A unused-variables`: four pre-existing unused variables in the
+  headless asset module are outside this change. Formatting and diff checks pass.
+
+Limits: manager restoration tests reopen isolated durable state and launch real
+children, but deliberately substitute host synchronization and the advertised
+HTTPS port. They do not prove certificate trust, proxy serving, a full daemon
+restart, OS login/reboot, or a fresh colleague installation. The browser fixture
+never forwards to everyday locald or other running apps. No new release was
+installed, and Linux CI remains deferred as requested during the GitHub outage.
+
+The next acceptance step is the documented first-use workflow with a supported
+Node command in a disposable checkout and an isolated trusted-networking setup,
+including the actual runtime/package-manager paths, URL, full daemon restoration,
+Pause, Save and failure recovery. Package selection and fresh-machine macOS
+qualification belong to preparing the colleague invitation.

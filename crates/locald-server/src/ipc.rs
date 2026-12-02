@@ -790,6 +790,33 @@ async fn handle_connection(
     }
 
     let response = match request {
+        IpcRequest::TryProject { project_path, command, name, launch_path } => {
+            match authenticate_same_daemon_user(&stream).and_then(|()| authenticated_peer_pid(&stream)) {
+                Err(error) => IpcResponse::Error(format!("{error:#}")),
+                Ok(_) => {
+                    let manager = manager.clone();
+                    // The accepted start continues even if its CLI disconnects.
+                    match tokio::spawn(async move { manager.try_project(project_path, command, name, launch_path).await }).await? {
+                        Ok(result) => IpcResponse::ProjectEnsured(result),
+                        Err(error) => IpcResponse::Error(format!("{error:#}")),
+                    }
+                }
+            }
+        }
+        IpcRequest::SaveDraft { project_path, configuration } => match authenticate_same_daemon_user(&stream).and_then(|()| authenticated_peer_pid(&stream)) {
+            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Ok(_) => match manager.save_draft(project_path, &configuration).await {
+                Ok(()) => IpcResponse::Ok,
+                Err(error) => IpcResponse::Error(format!("{error:#}")),
+            }
+        },
+        IpcRequest::DiscardDraft { project_path } => match authenticate_same_daemon_user(&stream).and_then(|()| authenticated_peer_pid(&stream)) {
+            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Ok(_) => match manager.discard_draft(project_path).await {
+                Ok(()) => IpcResponse::Ok,
+                Err(error) => IpcResponse::Error(format!("{error:#}")),
+            }
+        },
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::GetVersion => IpcResponse::Version(version),
         IpcRequest::GetDaemonIdentity => match std::env::current_exe() {

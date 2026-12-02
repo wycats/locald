@@ -6,7 +6,7 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 export default defineConfig({
   testDir: "./tests",
-  testMatch: ["service-cards.spec.ts", "project-workflow.spec.ts"],
+  testMatch: ["service-cards.spec.ts", "project-workflow.spec.ts", "draft.spec.ts"],
   fullyParallel: false,
   workers: 1,
   retries: 0,

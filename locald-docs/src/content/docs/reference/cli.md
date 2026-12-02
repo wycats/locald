@@ -4,7 +4,7 @@ title: CLI Reference
 
 `locald` provides a powerful CLI for managing your development environment.
 
-> **Core focus**: The primary workflow is `locald up` → stable domains/HTTPS → monitor/logs. Optional or experimental commands are secondary.
+> **Core focus**: The first-use workflow is setup → `locald try` → inspect/pause → save. Use `locald up` for a configured project. Optional or experimental commands are secondary.
 
 For the canonical taught vocabulary (verbs/nouns and stability rules), see RFC 0114 “Surface Contract v1”.
 
@@ -15,6 +15,34 @@ For a complete list of commands and flags, run:
 ```bash
 locald --help
 ```
+
+### `locald try`
+
+In this source revision, try one daemon-managed host web command in an
+unconfigured checkout. Older releases used an attached terminal child.
+
+```sh
+locald try 'python3 -m http.server "$PORT"'
+locald try --name preview 'pnpm dev --port "$PORT"'
+```
+
+One quoted argument is shell source; multiple arguments are literal executable
+arguments. Use the quoted form when the command needs `$PORT` expansion.
+Returns after readiness. The local draft defaults to **Keep available On**, stays
+available across terminal closure and locald restarts, and is suppressed by
+explicit project Pause. No configuration file is created. Exited or failed
+commands retain their output and need an explicit retry.
+
+### `locald save [--yes]`
+
+Review and save this exact checkout's draft as `locald.toml`. Does not resume,
+restart or change availability. Preserves the service name chosen by `try` and
+refuses to overwrite existing configuration. `--yes` confirms non-interactively.
+
+### `locald discard [--yes]`
+
+Stop and remove this checkout's unsaved draft after confirmation. Keeps project
+files and does not affect other projects. `--yes` confirms non-interactively.
 
 ### `locald init`
 
@@ -34,7 +62,7 @@ If a step fails, the UI will persist the error details for debugging.
 
 ### `locald stop`
 
-Stop a running service. If no service name is provided, stops all services defined in `locald.toml` for the current project.
+Without a service name, pause the current project, including a local draft. Pause persists across locald restart and overrides Keep available. A named service stop remains a service-level operation.
 
 ### `locald server shutdown`
 
@@ -48,7 +76,7 @@ List running services.
 
 ### `locald logs`
 
-Stream logs from services.
+Read captured logs. `--follow` continues observing output; Ctrl+C stops observation without pausing the project. From a draft checkout, output is scoped to that draft.
 
 ### `locald restart`
 
@@ -96,15 +124,6 @@ locald doctor --json
 ## Advanced & Optional Workflows
 
 These commands are useful in specific situations but are not required for the core flow.
-
-### `locald try`
-
-Run a scratch command on your host with a dynamically assigned `$PORT` injected into the environment.
-
-```bash
-# Run a command with a dynamic PORT and save it later if desired
-locald try python3 -m http.server $PORT
-```
 
 ### `locald run`
 

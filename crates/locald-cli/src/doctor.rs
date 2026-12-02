@@ -270,7 +270,9 @@ fn render_human_plain(report: &DoctorReport, verbose: bool) {
                 }
 
                 if saw_admin_setup || saw_locald_up {
-                    println!("  - Next: run locald up.");
+                    println!(
+                        "  - Next: try a web command with locald try, or run locald up in a configured project."
+                    );
                 }
             }
 
@@ -450,7 +452,9 @@ fn render_human_cliclack(report: &DoctorReport, verbose: bool) {
         }
 
         if saw_admin_setup || saw_locald_up {
-            let _ = cliclack::log::info("Next: run locald up.");
+            let _ = cliclack::log::info(
+                "Next: try a web command with locald try, or run locald up in a configured project.",
+            );
         }
     }
 

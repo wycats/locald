@@ -10,8 +10,9 @@ historical feature or the entire release roadmap.
 After one explicit privileged setup, `locald try` should demonstrate trusted
 URLs, managed availability and useful logs without first requiring repository
 configuration. Saving a successful trial leads to `locald.toml` and subsequent
-`locald up` use. This is the intended first-use path; current `try` still starts
-an attached shell child and does not yet fulfill it.
+`locald up` use. This is the intended first-use path; the installed release still starts
+an attached shell child. The managed replacement is implemented and verified in isolation in this source
+branch; it has not been installed.
 
 This guide carries forward the preserved local project guide and the
 [recorded launch-review answers](research/review/questions.md). The original
@@ -43,16 +44,24 @@ not establish first-use success or equivalent readiness on every platform.
 ## Next increment: managed `try`
 
 The user has selected managed `locald try` as the next work. The
-[managed-try proposal](design/managed-try.md) gives the behavior to review before
-implementation: trying, lifetime, Pause, saving and recovery. Its recommendation
-is a locally stored draft with the existing Keep available setting visibly On;
-that lifetime and the proposed save command still require approval.
+[approved managed-try design](design/managed-try.md) records trying, lifetime,
+Pause, saving and recovery. Yehuda approved a locally stored draft with Keep
+available visibly On, lasting until explicit Pause and restoring across locald
+restarts. Saving is separate and must preserve the current runtime and policy.
+Implementation uses a stable service name chosen at `try` time; Save reviews the
+exact file rather than renaming the running service. A draft that has reached
+Ready uses normal service recovery before and after Save; commands that never
+become ready retain their failed/finished result until explicit retry.
 
-The first implementation should prove one host web command in an unconfigured
-checkout. Use the existing dashboard and managed-service behavior. Preserve
-runtime semantics for existing projects and qualify lifecycle changes only on
-disposable services. Correct the tutorial, CLI reference and setup hints with
-the implementation so they teach the same supported experience.
+The source acceptance record is in the [design document](design/managed-try.md#source-verification--december-2-2026).
+Trusted-networking, full-daemon restart/login and a real Node first-use rehearsal
+remain rollout gates; manager tests do not establish those results.
+
+The first implementation supports one host web command in an unconfigured
+checkout, using the existing dashboard and managed-service behavior. The
+tutorial, CLI reference and setup hints now teach that same experience and
+distinguish it from older releases. Lifecycle tests use disposable services;
+existing projects and the installed everyday daemon remain outside this work.
 
 Acceptance is a person following the supported instructions to start a useful
 project, open its trusted app, understand availability, inspect a failure, stop

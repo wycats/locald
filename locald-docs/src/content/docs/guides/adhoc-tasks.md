@@ -5,15 +5,15 @@ description: Running one-off commands and ephemeral containers.
 
 While `locald.toml` defines your long-running services, development often requires running one-off tasks: database migrations, REPLs, or testing tools. `locald` provides first-class support for these "Ad-Hoc" tasks.
 
-## The `try` Command
+## Trying a web service
 
-The `try` command lets you experiment with a scratch command. Today it injects a dynamic `$PORT` and can prompt to save the command into `locald.toml`.
+Use `locald try 'pnpm dev --port "$PORT"'` to create a managed local draft in an
+unconfigured checkout. This source revision keeps it available until explicit
+Pause, including across locald restarts. Save and Pause are separate actions;
+there is no save-on-exit prompt. See [Your first project](/getting-started/).
 
-```bash
-locald try npm run test
-```
-
-If the command is successful, `locald` will ask if you want to save it as a permanent service in your `locald.toml`.
+Use your test runner directly for a finite test command. A finished trial is
+retained for inspection, not automatically executed again.
 
 ## The `run` Command
 

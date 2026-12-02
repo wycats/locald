@@ -1,158 +1,122 @@
 ---
-title: Your First Workspace
-description: From zero to running services with clean URLs.
+title: Your First Project
+description: Try a web command, keep it available, and save it when you are ready.
 ---
 
-This tutorial gets you from “nothing running” to a working local service with:
+This guide describes the managed-try implementation in this source revision.
+Older releases run `try` in the terminal and do not provide this workflow.
+Check `locald try --help`: it should describe a daemon-managed command.
 
-- a free port via `$PORT`
-- a supervised process (auto-restart, logs captured)
-- a stable `*.localhost` URL with HTTPS that matches production behavior
-- a dashboard at `http://locald.localhost`
+## Install and set up once
 
-## 1. Installation
+Obtain a build for your platform. The public installer currently supports Linux;
+a supported macOS download and fresh-machine walkthrough are still being prepared.
+For source development, the repository is
+[wycats/locald](https://github.com/wycats/locald), and the CLI crate is
+`crates/locald-cli`. Follow the repository build instructions.
 
-Currently, `locald` is built from source.
+With that build installed, run the one-time privileged setup:
 
-```bash
-git clone https://github.com/wycats/dotlocal.git
-cd dotlocal
-cargo install --path locald-cli
+```sh
+sudo locald admin setup
 ```
 
-Before going deeper, keep the vocabulary small: follow the core flow first.
-Advanced and experimental features are labeled in the reference docs.
+This establishes the helper, trusted HTTPS and stable `*.localhost` domains on
+ports 80/443. If setup fails, repair it before continuing; a high-port URL or a
+browser certificate warning is not the standard experience.
 
-### Windows & WSL
+Install your project's own runtime and dependencies using its normal instructions.
+Locald does not install Node or a package manager as part of trying a command.
+Run `command -v node` and `command -v pnpm` in the terminal you will use, and check
+their versions. Locald records that terminal's executable search path for the
+managed command, while project environment declarations can override it.
 
-- **WSL**: `locald` should work inside WSL as a self-contained environment (best experience if your browser is also inside WSLg).
-- **Windows**: End-to-end Windows browser support is coming.
+## Try your web command
 
-See [Windows & WSL (Roadmap)](/roadmap/windows-and-wsl/).
+From a checkout with no `locald.toml`, Procfile or existing locald registration:
 
-## 2. The "Hello World" Moment
-
-Let's start with something ephemeral. You don't need a config file to see `locald` in action.
-
-```bash
-locald try python3 -m http.server $PORT
+```sh
+locald try 'pnpm dev --port "$PORT"'
 ```
 
-**What just happened?**
+Use the command your project supports. A small Python example is:
 
-1.  **Port Management**: `locald` assigned a random, free port to your process and injected it as `$PORT`. No more "Address already in use" errors.
-2.  **Process Supervision**: Your command isn’t just running in your shell; it’s supervised by the `locald` daemon.
-3.  **Graceful Shutdown**: Press `Ctrl+C`. `locald` catches the signal and shuts down the process cleanly.
-
-It will ask if you want to save this service. For now, say **No**. We'll build a real project next.
-
-## 3. Defining the Source of Truth
-
-A `locald` project starts with a `locald.toml` file. It defines _what_ should run, not _how_ to run it.
-
-Create a directory for your new project:
-
-```bash
-mkdir my-app
-cd my-app
+```sh
+locald try 'python3 -m http.server "$PORT"'
 ```
 
-Initialize the workspace:
+Keep the single quotes: they leave `$PORT` for locald to supply to the command.
+Locald stores a draft on your machine, assigns a port, captures output and waits
+for the web service to listen before reporting Ready and its trusted URL. The
+terminal then returns. No `locald.toml` has been written.
 
-```bash
-locald init
+**Keep this project available is On.** It remains available when you close the
+terminal, browser or editor, and starts again when locald starts after login or
+reboot. There is no four-hour expiry for this policy. The machine must be awake,
+and missing runtimes or application failures can still prevent readiness.
+
+A command that finishes or fails before becoming Ready retains its diagnostics
+and waits for an explicit retry. Once the web service is Ready, it uses normal
+managed recovery if it later fails, whether or not you have saved it. `try` is
+for a web service, not a recurring job runner.
+
+## Open, inspect and pause
+
+Open the URL from the result or visit the
+[dashboard](https://locald.localhost). Select the checkout to see its status,
+service and logs. The **Draft** label means “Stored by locald; not in locald.toml.”
+The keep-available setting describes intent; Ready describes current health.
+
+```sh
+locald logs --follow
 ```
 
-Follow the prompts. For this example, let's create a simple web service:
+Ctrl+C stops following logs. It does not stop the app. To pause the project:
 
-- **Project Name**: `my-app`
-- **Service Name**: `web`
-- **Command**: `python3 -m http.server $PORT`
-
-This generates a `locald.toml` that looks like this:
-
-```toml
-[project]
-name = "my-app"
-
-[services]
-web = { command = "python3 -m http.server $PORT" }
+```sh
+locald stop
 ```
 
-## 4. Bringing Up the Workspace
+Pause survives locald restarting. Opening the URL, reading logs and saving do
+not resume it. Use dashboard **Resume**, or repeat the same `locald try` command,
+when you want to run it again. A different command is rejected while the draft
+exists; inspect and explicitly discard the old draft before replacing it.
 
-Now, let's bring the platform to life.
+Turning Keep available Off opts into the existing Automatic policy. Browser
+requests do not currently renew that policy's activity window.
 
-```bash
-locald up
+## Save when it is useful
+
+```sh
+locald save
 ```
 
-Unlike `npm start` or `make run`, `locald up` doesn’t block your terminal with application logs. It asks the background daemon to make reality match what’s in `locald.toml`.
+Review the command and confirm the exact `locald.toml`. The dashboard's **Save to
+project** offers the same review. The service defaults to `web`; choose a name
+with `locald try --name preview '…'` when creating the draft, so saving never has
+to rename a live service.
 
-- The daemon starts your `web` service.
-- It captures `stdout` and `stderr`.
-- It keeps the service running (restarting it if it crashes).
+Saving preserves the process, URL, output and availability setting. Saving a
+paused or failed draft leaves it paused or failed. The file contains the command
+and semantic domain, without the current port, captured shell environment or
+your keep-available preference. Review commands for embedded secrets before
+sharing the file. An existing configuration file is never overwritten.
 
-Your terminal is now free. You can close it, open a new one, or walk away. Your workspace persists.
+After saving, `locald up` is the normal explicit start/resume command. A colleague
+cloning the repository gets the service declaration, not your personal policy.
 
-## 5. The Dashboard
+To remove an unwanted unsaved experiment, use dashboard **Discard** or:
 
-To see what's happening, we need observability. `locald` provides a rich web interface that acts as your cockpit.
-
-Visit **[http://locald.localhost](http://locald.localhost)**.
-
-This is your **Workspace**.
-
-<div class="screenshot-wide">
-
-[![Dashboard overview showing the Rack sidebar, Stream timeline, and pinned tiles](/screenshots/dashboard-overview.png)](/screenshots/dashboard-overview.png)
-
-</div>
-
-- **The Rack** (Left): See all your running services at a glance.
-- **The Stream** (Center): A unified timeline of logs from all services.
-- **The Deck**: Monitor services in a focused, tiled layout.
-- **System Plane**: Monitor `locald` itself (via “System Normal”) to view daemon logs and status.
-- **Control**: Start, stop, or restart services with a click.
-
-<div class="screenshot-wide">
-
-[![System Plane view showing locald pinned as a virtual service](/screenshots/dashboard-system-plane.png)](/screenshots/dashboard-system-plane.png)
-
-</div>
-
-_Tip: You can also use `locald monitor` for a terminal-based version of this dashboard._
-
-## 6. HTTPS (core)
-
-HTTPS is part of the core `locald` promise: the same domain and TLS setup you expect remotely should work locally too.
-
-First, perform a **one-time system setup** to trust the local Certificate Authority:
-
-```bash
-locald admin setup
+```sh
+locald discard
 ```
 
-Now, update your `locald.toml` to claim a domain:
+Discard stops its processes and removes the draft registration. It does not
+delete project files. Its dashboard entry and live log buffer are removed;
+export any logs you want to keep before discarding.
 
-```toml
-[project]
-name = "my-app"
-domain = "my-app.localhost"  # <--- Add this line
+## Next steps
 
-[services]
-web = { command = "python3 -m http.server $PORT" }
-```
-
-Run `locald up` again to apply the changes.
-
-Open **[https://my-app.localhost](https://my-app.localhost)**.
-You now have a secure, domain-bound service running locally with the same network expectations as production.
-
-## 7. Next Steps
-
-You have a running workspace. Where to next?
-
-- **[Add a Database](/guides/managed-services/)**: Need Postgres or Redis? Don't install them; let `locald` manage them.
-- **[Configure Your Stack](/guides/project-setup/)**: See examples for Node, Python, Go, and Rust.
-- **[Learn the Dashboard Model](/concepts/workspace/)**: Rack, Stream, Deck, and the System Plane.
+- [CLI reference](/reference/cli/) for exact commands and non-interactive options.
+- [Configure your project](/guides/project-setup/) for multiple services.
+- [One-off tasks](/guides/adhoc-tasks/) for commands in an existing service's environment.

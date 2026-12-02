@@ -593,6 +593,16 @@ impl ServiceController for ExecController {
         }
     }
 
+    fn completed_successfully(&self) -> Option<bool> {
+        self.child
+            .as_ref()?
+            .lock()
+            .ok()?
+            .try_wait()
+            .ok()?
+            .map(|status| status.success())
+    }
+
     fn owned_process_id(&self) -> Option<u32> {
         self.owned_process_id
     }
