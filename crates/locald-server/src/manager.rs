@@ -1434,8 +1434,9 @@ impl ProcessManager {
             .lock()
             .await
             .get(key)
-            .map(|runtime| runtime.bindings.listeners().clone())
-            .unwrap_or_default();
+            .map_or_else(BTreeMap::new, |runtime| {
+                runtime.bindings.listeners().clone()
+            });
         let mut listeners = BTreeMap::new();
         let mut guards = Vec::with_capacity(service_config.listeners().len());
 
@@ -2552,7 +2553,7 @@ impl ProcessManager {
         };
 
         // Determine service type from config
-        let service_type = service_config.map(ServiceType::from).unwrap_or_default();
+        let service_type = service_config.map_or_else(ServiceType::default, ServiceType::from);
 
         // Owned routed domains remain meaningful while a service is stopped:
         // the proxy still serves locald's stopped/paused surface there. Raw
@@ -13903,8 +13904,9 @@ impl ProcessManager {
             .await;
         let mut retry_instances_seen_this_sweep = prior_dispatch
             .as_ref()
-            .map(|dispatch| dispatch.retry_instances_seen.clone())
-            .unwrap_or_default();
+            .map_or_else(HashSet::new, |dispatch| {
+                dispatch.retry_instances_seen.clone()
+            });
         retry_instances_seen_this_sweep.extend(dispatch.retry_instances_seen.iter().copied());
 
         for instance_id in instance_ids {
