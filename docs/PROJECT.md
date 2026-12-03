@@ -78,8 +78,9 @@ cleanup hang in the exact pinned XPC dependency. It supports tracking native
 connection closure independently of whether Rust has consumed the event. Normal
 reply cleanup worked; the original startup delay remains unexplained. The
 correction now has bounded explicit close, nonblocking Drop, owned incoming
-descriptors and isolated native regressions. No helper fix is installed. Yehuda
-authorized draft-PR CI for Linux qualification; the successful PR #158 run only
+descriptors and isolated native regressions. No helper fix is installed.
+[Draft PR #159](https://github.com/wycats/locald/pull/159) carries the correction
+and its Linux qualification; the successful PR #158 run only
 covers the base. Retained system logs narrow the historical gap to cleanup or
 later trust/catalogue work, without identifying the cause. See the lifecycle
 design's dated investigation and qualification notes.

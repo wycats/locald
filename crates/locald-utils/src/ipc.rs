@@ -250,20 +250,38 @@ mod control_deadline_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("socket");
         let listener = UnixListener::bind(&path).unwrap();
+        // UnixListener's default backlog is platform-dependent (Linux can
+        // admit more than 1024 clients). Control the kernel queue explicitly.
+        nix::sys::socket::listen(&listener, nix::sys::socket::Backlog::new(1).unwrap()).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let mut clients = Vec::new();
         let mut filled = false;
-        for _ in 0..1024 {
+        for _ in 0..16 {
             let started = Instant::now();
-            match connect_before(&path, started + Duration::from_millis(100)) {
+            let result = connect_before(&path, started + Duration::from_millis(100));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            match result {
                 Ok(stream) => clients.push(stream),
-                Err(_) => {
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) || (cfg!(target_os = "macos")
+                            && error.kind() == std::io::ErrorKind::ConnectionRefused),
+                        "expected a full queue, got {error:?}"
+                    );
                     filled = true;
                     break;
                 }
             }
-            assert!(started.elapsed() < Duration::from_secs(1));
         }
+        assert!(!clients.is_empty(), "fixture must first admit a connection");
         assert!(filled, "fixture must actually fill the accept backlog");
+        // Darwin can refuse a full queue. Prove the listener is still live
+        // and draining a pending connection makes room for another client.
+        let (_accepted, _) = listener.accept().unwrap();
+        let _replacement = connect_before(&path, Instant::now() + Duration::from_secs(1)).unwrap();
         drop(listener);
     }
 }

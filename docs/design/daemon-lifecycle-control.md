@@ -201,18 +201,23 @@ registrations/policies and service PIDs. The whiteboard's trusted HTTPS URL was
 rechecked successfully. No Linux run or standard-mode installation/rollback was
 performed for this correction.
 
-### Linux qualification status — December 3, 2026
+### Linux qualification — December 3, 2026
 
-Linux tests have **not run on the lifecycle correction**. The successful full
-Linux run for merged PR #158 covers its base, not this change. The configured
-Docker endpoint is unavailable, Lima has no instances, and the saved Linux SSH
-host did not answer within the connection deadline. The existing GitHub CI
-workflow runs on PRs, main pushes and its nightly schedule; it has no manual
-dispatch entry point. This branch remains unpublished.
+At the initial investigation checkpoint, no Linux runner was available locally:
+Docker was unavailable, Lima had no instances, and the saved SSH host did not
+answer within the connection deadline. The earlier successful full Linux run
+for PR #158 covers the base, not this correction.
 
-The next Linux run needs an available isolated Linux runner or publication of
-the reviewed branch as a draft PR. The existing PR lane covers all-feature
-workspace tests and the daemon-lifecycle e2e suite. Full qualification also
+[Draft PR #159](https://github.com/wycats/locald/pull/159) now carries this change
+and its CI results. Its first Linux run passed workspace doctests and 753 server
+tests, then exposed a portability error in the accept-backlog fixture: Linux
+could admit more than its assumed 1024 clients. The fixture now explicitly sets
+a backlog of one, requires a successful initial connection and a bounded
+queue-full result, and rejects unrelated resource errors. Production connection
+behavior was not changed by that test correction.
+
+The PR lane covers all-feature workspace tests and the daemon-lifecycle e2e
+suite; use the PR's exact-head checks for the latest outcome. Full qualification also
 needs the stable/default lane, workspace doctests and the complete privileged
 e2e invocation from the main lane, on a disposable Linux runner. Do not run
 privileged setup against a shared Linux development environment merely to
