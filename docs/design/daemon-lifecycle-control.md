@@ -216,6 +216,18 @@ a backlog of one, requires a successful initial connection and a bounded
 queue-full result, and rejects unrelated resource errors. Production connection
 behavior was not changed by that test correction.
 
+The corrected Linux run passed. Its macOS all-features run then exposed an
+intermittent managed-draft finite-command outcome assertion. That CI assertion
+did not retain the actual terminal text; the test now reports it. A separate,
+deterministic reproduction showed that a command exiting before native process
+identity capture lost its exit result when failed-adoption cleanup cleared the
+child handle. The controller now retains an observed natural outcome only after
+cleanup succeeds and clears it before a new attempt. Incomplete cleanup with an
+unverified live process group cannot report a finished command. This preserves
+the process-ownership checks; it does not make missing identity a successful
+adoption. This reproduced race is distinct from the historical startup delay,
+and the Mac CI failure's exact terminal remains unavailable.
+
 The PR lane covers all-feature workspace tests and the daemon-lifecycle e2e
 suite; use the PR's exact-head checks for the latest outcome. Full qualification also
 needs the stable/default lane, workspace doctests and the complete privileged

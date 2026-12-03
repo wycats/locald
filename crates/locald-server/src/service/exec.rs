@@ -41,6 +41,9 @@ pub struct ExecController {
     container_id: Option<String>,
     owned_process_id: Option<u32>,
     process_identity: Option<PersistedProcessIdentity>,
+    // A finite command can exit before native identity capture. Keep its
+    // observed outcome only after retained-child cleanup has been confirmed.
+    completed_before_identity: Option<bool>,
     cgroup_path: Option<String>,
     port: Option<u16>,
     log_tx: broadcast::Sender<LogEntry>,
@@ -98,6 +101,7 @@ impl ExecController {
             container_id: None,
             owned_process_id: None,
             process_identity: None,
+            completed_before_identity: None,
             cgroup_path: None,
             port,
             log_tx,
@@ -200,6 +204,7 @@ impl ExecController {
         self.container_id = Some(container_id);
         self.owned_process_id = owned_process_id;
         self.process_identity = None;
+        self.completed_before_identity = None;
         self.pty_tx = Some(pty_tx);
 
         let identity_result = owned_process_id
@@ -213,6 +218,7 @@ impl ExecController {
         match identity_result {
             Ok(identity) => self.process_identity = Some(identity),
             Err(capture_error) => {
+                let completed = self.observed_child_completion();
                 // `stop` terminates through the retained child handle and, for
                 // a known PID, verifies that neither the PID nor its process
                 // group remains before clearing controller ownership.
@@ -222,6 +228,7 @@ impl ExecController {
                         self.id
                     ));
                 }
+                self.completed_before_identity = completed;
                 self.pty_tx = None;
                 return Err(capture_error).context(format!(
                     "failed to establish durable process ownership for service `{}`; the spawned process was synchronously stopped",
@@ -242,6 +249,16 @@ impl ExecController {
         });
 
         Ok(())
+    }
+
+    fn observed_child_completion(&self) -> Option<bool> {
+        self.child
+            .as_ref()?
+            .lock()
+            .ok()?
+            .try_wait()
+            .ok()?
+            .map(|status| status.success())
     }
 }
 
@@ -339,6 +356,7 @@ impl ServiceController for ExecController {
     }
 
     async fn start(&mut self) -> Result<()> {
+        self.completed_before_identity = None;
         let spawned = if let Some(bundle_dir) = &self.bundle_dir {
             self.runtime
                 .start_container_process(self.id.clone(), bundle_dir)?
@@ -594,13 +612,13 @@ impl ServiceController for ExecController {
     }
 
     fn completed_successfully(&self) -> Option<bool> {
-        self.child
-            .as_ref()?
-            .lock()
-            .ok()?
-            .try_wait()
-            .ok()?
-            .map(|status| status.success())
+        self.completed_before_identity.or_else(|| {
+            // Failed adoption with incomplete cleanup can retain a reaped
+            // child while an unverified process group is still alive. That
+            // must not be reported as a completed command.
+            self.process_identity.as_ref()?;
+            self.observed_child_completion()
+        })
     }
 
     fn owned_process_id(&self) -> Option<u32> {
@@ -1055,6 +1073,11 @@ mod tests {
         assert!(controller.owned_process_id().is_none());
         assert!(controller.process_identity().is_none());
         assert!(controller.pty_tx.is_none());
+        assert_eq!(
+            controller.completed_successfully(),
+            None,
+            "cleanup killed a live child; it did not finish naturally"
+        );
     }
 
     #[cfg(unix)]
@@ -1111,6 +1134,67 @@ mod tests {
         .await;
     }
 
+    async fn assert_completion_before_identity(exit_code: u32) {
+        let dir = tempdir().expect("create completed-child directory");
+        let mut controller = ExecController::new(
+            "completed:web".to_owned(),
+            ProcessRuntime::new(dir.path().join("notify.sock")),
+            ServiceConfig::Typed(TypedServiceConfig::Worker(WorkerServiceConfig {
+                command: "sleep 30".to_owned(),
+                ..Default::default()
+            })),
+            dir.path().to_path_buf(),
+            None,
+            std::collections::HashMap::new(),
+        );
+        let mut spawned = controller
+            .runtime
+            .start_host_process(
+                controller.id.clone(),
+                dir.path(),
+                &format!("exit {exit_code}"),
+                &std::collections::HashMap::new(),
+                None,
+            )
+            .expect("spawn finite command");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while spawned.0.try_wait().expect("observe owned child").is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "finite child did not exit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        controller
+            .adopt_spawned_process(spawned, |_, _| Ok(None))
+            .await
+            .expect_err("a completed child cannot be adopted as a running process");
+        assert!(controller.child.is_none(), "cleanup must finish first");
+        assert!(controller.owned_process_id().is_none());
+        assert_eq!(controller.completed_successfully(), Some(exit_code == 0));
+
+        controller
+            .start()
+            .await
+            .expect("start a distinct live attempt");
+        assert_eq!(
+            controller.completed_successfully(),
+            None,
+            "new attempt clears the old outcome"
+        );
+        controller.stop().await.expect("stop the owned test child");
+    }
+
+    #[tokio::test]
+    async fn successful_exit_before_identity_keeps_its_outcome_after_cleanup() {
+        assert_completion_before_identity(0).await;
+    }
+
+    #[tokio::test]
+    async fn failed_exit_before_identity_keeps_its_outcome_after_cleanup() {
+        assert_completion_before_identity(7).await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn identity_capture_cleanup_never_signals_an_unverified_reused_process_group() {
@@ -1150,7 +1234,7 @@ mod tests {
             .lock()
             .expect("test child state is not poisoned");
         assert_eq!(child_state.kill_calls, 0);
-        assert_eq!(child_state.wait_calls, 1);
+        assert_eq!(child_state.wait_calls, 2);
         drop(child_state);
         for _ in 0..25 {
             assert!(
@@ -1162,6 +1246,11 @@ mod tests {
         assert!(controller.child.is_some());
         assert_eq!(controller.owned_process_id(), Some(sentinel_pid));
         assert!(controller.process_identity().is_none());
+        assert_eq!(
+            controller.completed_successfully(),
+            None,
+            "unverified live group prevents a completed outcome"
+        );
     }
 
     #[tokio::test]
@@ -1194,7 +1283,7 @@ mod tests {
             .lock()
             .expect("pidless child state is not poisoned");
         assert_eq!(child_state.kill_calls, 1);
-        assert_eq!(child_state.wait_calls, 2);
+        assert_eq!(child_state.wait_calls, 3);
         drop(child_state);
         assert!(controller.child.is_none());
         assert!(controller.pty_master.is_none());
@@ -1203,6 +1292,11 @@ mod tests {
         assert!(controller.get_metadata("container_id").is_none());
         assert!(controller.owned_process_id().is_none());
         assert!(controller.process_identity().is_none());
+        assert_eq!(
+            controller.completed_successfully(),
+            None,
+            "a child killed during cleanup is not a successful command"
+        );
         assert!(controller.pty_tx.is_none());
     }
 
