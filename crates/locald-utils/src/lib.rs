@@ -10,6 +10,9 @@ pub mod cert;
 pub mod cgroup;
 /// Container detection helpers.
 pub mod container;
+/// Daemon ownership and control before application readiness.
+#[cfg(unix)]
+pub mod daemon;
 /// Port discovery utilities.
 pub mod discovery;
 /// Environment variable utilities.

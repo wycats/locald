@@ -8,6 +8,8 @@ use locald_helper_protocol::{
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use tracing::info;
 use xpc_connection::Message;
 
@@ -92,26 +94,70 @@ fn xpc_request(request: &HelperRequest) -> Result<Option<RawFd>> {
     use futures::stream::StreamExt;
     use xpc_connection::XpcClient;
 
+    static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+    let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let command = request.command();
+    let started = Instant::now();
+    let progress = |stage: &'static str, stage_started: Instant| {
+        info!(
+            pid = std::process::id(),
+            helper_request_id = request_id,
+            operation = command.as_str(),
+            stage,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            stage_elapsed_ms = stage_started.elapsed().as_secs_f64() * 1000.0,
+            "Privileged helper request progress"
+        );
+    };
+
     #[allow(clippy::expect_used)]
     let name = CString::new(MACH_SERVICE).expect("static CString");
+    let connection_started = Instant::now();
+    progress("connection_start", connection_started);
     let mut client = XpcClient::connect(&name);
-    let command = request.command();
+    progress("connection_complete", connection_started);
+    let send_started = Instant::now();
+    progress("send_start", send_started);
     client.send_message(request_message(request));
+    progress("send_complete", send_started);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("Failed to build tokio runtime for XPC")?;
-    let response = runtime
-        .block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
-                .await
-                .context("Timed out waiting for helper response")?
-                .context("Helper connection closed without response")
-        })
-        .map_err(|error| helper_unavailable(&error))?;
+    let result = (|| {
+        let runtime_started = Instant::now();
+        progress("response_runtime_start", runtime_started);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("Failed to build tokio runtime for XPC")?;
+        progress("response_runtime_ready", runtime_started);
+        let response_started = Instant::now();
+        progress("response_wait_start", response_started);
+        let response = runtime
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+                    .await
+                    .context("Timed out waiting for helper response")?
+                    .context("Helper connection closed without response")
+            })
+            .map_err(|error| helper_unavailable(&error));
+        progress(
+            if response.is_ok() {
+                "response_received"
+            } else {
+                "response_wait_failed"
+            },
+            response_started,
+        );
 
-    parse_response(command, &response)
+        parse_response(command, &response?)
+    })();
+
+    // The dependency's Drop waits for native cancellation separately from the
+    // response timeout. Keep both sides visible, including on request errors.
+    let cleanup_started = Instant::now();
+    progress("client_cleanup_start", cleanup_started);
+    drop(client);
+    progress("client_cleanup_complete", cleanup_started);
+    result
 }
 
 fn request_message(request: &HelperRequest) -> Message {

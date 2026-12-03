@@ -297,13 +297,20 @@ fn stop_user_daemon_at(
     let mut stable_since = None;
     let mut acquired_lock = None;
 
+    // A starting daemon may own the catalog before ordinary IPC exists.
+    // Its authenticated lifecycle control is available independently of that
+    // readiness boundary. Legacy installations still use verified IPC below.
+    if let Some(data) = catalog_writer_lock.parent() {
+        locald_utils::daemon::stop(data, user_uid, timeout)?;
+    }
+
     loop {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "timed out waiting for the installed locald daemon to become quiescent"
         );
 
-        let socket_absent = match std::os::unix::net::UnixStream::connect(socket) {
+        let socket_absent = match locald_utils::ipc::connect_before(socket, deadline) {
             Ok(mut stream) => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 let bounded_request = request_timeout.min(remaining);

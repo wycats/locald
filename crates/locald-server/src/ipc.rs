@@ -36,6 +36,7 @@ pub(crate) async fn run_ipc_server(
     shutdown_tx: Sender<ShutdownReason>,
     version: String,
     publisher_transport: PublisherTransportDiscovery,
+    progress: locald_utils::daemon::Handle,
 ) -> Result<()> {
     let socket_path = locald_utils::ipc::socket_path()?;
 
@@ -52,6 +53,7 @@ pub(crate) async fn run_ipc_server(
     }
 
     let listener = UnixListener::bind(&socket_path)?;
+    progress.ready();
     info!("IPC server listening on {:?}", socket_path);
 
     loop {

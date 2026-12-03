@@ -72,7 +72,7 @@ pub fn upgrade(version: Option<&str>) -> Result<()> {
     extract_tarball(&tarball_path, &extract_dir)?;
 
     // 6. Check if daemon is running and stop it
-    if is_daemon_running() {
+    if is_daemon_running()? {
         println!("Stopping daemon...");
         stop_daemon()?;
     }
@@ -202,24 +202,19 @@ fn extract_tarball(tarball: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_daemon_running() -> bool {
-    crate::client::send_request(&locald_core::IpcRequest::Ping).is_ok()
+fn is_daemon_running() -> Result<bool> {
+    Ok(!matches!(
+        locald_utils::daemon::observe(
+            &locald_core::storage::data_dir(),
+            nix::unistd::geteuid().as_raw()
+        )?,
+        locald_utils::daemon::Observation::Absent
+    ) || crate::client::probe(&locald_core::IpcRequest::Ping).is_ok())
 }
 
 fn stop_daemon() -> Result<()> {
-    let _ = crate::client::send_request(&locald_core::IpcRequest::Shutdown);
-
-    for _ in 0..20 {
-        if crate::client::send_request(&locald_core::IpcRequest::Ping).is_err() {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-
-    anyhow::bail!(
-        "locald daemon appears to still be running after shutdown timeout; \
-proceeding with self-upgrade may fail if the binary is still in use."
-    );
+    crate::utils::stop_daemon()?;
+    Ok(())
 }
 
 fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {

@@ -28,6 +28,8 @@ mod macos {
     enum DaemonStatus {
         Checking,
         NotRunning,
+        Starting(String),
+        Unresponsive(String),
         Running {
             total: usize,
             running: usize,
@@ -40,6 +42,8 @@ mod macos {
             match self {
                 DaemonStatus::Checking => "Status: checking...".to_string(),
                 DaemonStatus::NotRunning => "Status: not running".to_string(),
+                DaemonStatus::Starting(stage) => format!("Status: starting — {stage}"),
+                DaemonStatus::Unresponsive(detail) => format!("Status: not responding — {detail}"),
                 DaemonStatus::Running {
                     total,
                     running,
@@ -270,15 +274,28 @@ mod macos {
     fn spawn_poll_thread(update_tx: mpsc::Sender<PollUpdate>) {
         thread::spawn(move || {
             let mut last_start_attempt: Option<std::time::Instant> = None;
+            let mut child: Option<std::process::Child> = None;
             loop {
-                let daemon = poll_daemon_status();
+                if let Some(owned) = child.as_mut() {
+                    match owned.try_wait() {
+                        Ok(Some(_)) => child = None,
+                        Ok(None) => {}
+                        Err(error) => log_agent_message(&format!(
+                            "locald-agent: child observation failed: {error}"
+                        )),
+                    }
+                }
+                let mut daemon = poll_daemon_status();
+                if daemon == DaemonStatus::NotRunning && child.is_some() {
+                    daemon = DaemonStatus::Starting("launching process".into());
+                }
 
                 if daemon == DaemonStatus::NotRunning {
                     let should_start =
                         last_start_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
                     if should_start {
                         last_start_attempt = Some(std::time::Instant::now());
-                        start_daemon();
+                        child = start_daemon();
                     }
                 }
 
@@ -294,7 +311,22 @@ mod macos {
 
     fn poll_daemon_status() -> DaemonStatus {
         if !matches!(send_request(&IpcRequest::Ping), Ok(IpcResponse::Pong)) {
-            return DaemonStatus::NotRunning;
+            return match locald_utils::daemon::observe(
+                &locald_core::storage::data_dir(),
+                nix::unistd::geteuid().as_raw(),
+            ) {
+                Ok(locald_utils::daemon::Observation::Absent) => DaemonStatus::NotRunning,
+                Ok(locald_utils::daemon::Observation::Present(status)) if !status.ready => {
+                    DaemonStatus::Starting(status.stage)
+                }
+                Ok(locald_utils::daemon::Observation::Present(status)) => {
+                    DaemonStatus::Unresponsive(status.stage)
+                }
+                Ok(locald_utils::daemon::Observation::Unresponsive(error)) => {
+                    DaemonStatus::Unresponsive(error)
+                }
+                Err(error) => DaemonStatus::Unresponsive(error.to_string()),
+            };
         }
 
         match send_request(&IpcRequest::Status) {
@@ -405,41 +437,23 @@ mod macos {
 
     /// Spawn the daemon if it isn't running. Errors are intentionally
     /// swallowed — the poll loop will retry on the next cycle.
-    fn start_daemon() {
+    fn start_daemon() -> Option<std::process::Child> {
         let exe_path = match locald_path_for_daemon_start() {
             Ok(path) => path,
             Err(message) => {
                 log_agent_message(&format!("locald-agent: {message}"));
-                return;
+                return None;
             }
         };
-        let log_file = match std::fs::File::create("/tmp/locald.log") {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        let log_clone = match log_file.try_clone() {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-
-        use std::os::unix::process::CommandExt;
-        #[allow(clippy::disallowed_methods)]
-        let mut cmd = std::process::Command::new(&exe_path);
-        cmd.arg("server")
-            .arg("start")
-            .stdout(log_clone)
-            .stderr(log_file);
-        #[allow(unsafe_code)]
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-        if let Err(e) = cmd.spawn() {
-            log_agent_message(&format!(
-                "locald-agent: failed to start daemon from {exe_path}: {e}"
-            ));
+        match locald_utils::daemon::launch(
+            &locald_core::storage::data_dir(),
+            std::path::Path::new(&exe_path),
+        ) {
+            Ok(child) => child,
+            Err(error) => {
+                log_agent_message(&format!("locald-agent: launch failed: {error}"));
+                None
+            }
         }
     }
 

@@ -19,8 +19,9 @@ and restart behavior are the same before and after Save. Saving writes
 `locald.toml` for review and sharing, with `locald up` for subsequent starts.
 
 This is the intended first-use path; the installed release still starts an
-attached shell child. The managed replacement is implemented and verified in
-isolation in this source branch; it has not been installed.
+attached shell child. The managed replacement merged in PR #158 and passed isolated qualification.
+The first everyday upgrade was rolled back; the restored release still has the
+attached-shell behavior. See the daemon startup checkpoint below.
 
 This guide carries forward the preserved local project guide and the
 [recorded launch-review answers](research/review/questions.md). The original
@@ -49,6 +50,28 @@ not a replacement task database.
 
 These results establish meaningful everyday progress on one machine. They do
 not establish first-use success or equivalent readiness on every platform.
+
+## Daemon startup and rollback checkpoint — December 2, 2026
+
+[PR #158](https://github.com/wycats/locald/pull/158) merged at
+`69fd5167bea71211e1424d9ce11d95e998cea473`. Its first everyday switch did not
+meet the user's 60-second recovery limit. The candidate held the catalog lock
+but had no request socket. The agent attempted another launch, while automatic
+rollback could not stop the first one through that missing socket. The exact
+candidate process was subsequently stopped and the previous installation
+restored. All six working apps were reverified about 7 minutes 21 seconds after
+the interruption; the initial sampler does not establish each app's recovery time.
+The older build also started slowly, so the delay is not yet attributable to
+managed `try`. Complete early startup output was lost when retries truncated the
+shared log.
+
+The next correction makes daemon ownership and control precede readiness.
+[Daemon lifecycle control](design/daemon-lifecycle-control.md) records the
+implementation, its verification and the remaining startup investigation.
+It is isolated source work, not an installed update. The restored everyday
+binary, project policies and running apps remain the baseline. A future switch
+requires qualification of the standard macOS installation path and bounded
+rollback; the first everyday managed-try walkthrough remains pending.
 
 ## Next increment: managed `try`
 
