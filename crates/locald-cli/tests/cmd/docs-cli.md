@@ -74,17 +74,22 @@ Options:
 
 ```console
 $ locald try --help
-Experiment with a command (attached). On exit, prompts to save to locald.toml.
+Try a daemon-managed web command without writing locald.toml.
 
-This command runs the specified command in the current terminal. It injects a dynamic PORT and sets up the environment. When the command exits (e.g. via Ctrl-C), you will be asked if you want to save it as a permanent service in your locald.toml.
+Returns after readiness. Keep available defaults On, including across daemon restarts, until you explicitly pause with `locald stop`. Pass one quoted shell command to preserve expansions such as '$PORT'.
 
-Usage: locald try [OPTIONS] [COMMAND]...
+Usage: locald try [OPTIONS] <COMMAND>...
 
 Arguments:
-  [COMMAND]...
-          Command to run
+  <COMMAND>...
+          One quoted shell command, or an executable followed by literal arguments
 
 Options:
+      --name <NAME>
+          Service name, retained when saving
+          [..]
+          [default: web]
+
       --sandbox <SANDBOX>
           Run in a sandbox environment
 
@@ -93,5 +98,37 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+```
+
+# locald save --help
+
+```console
+$ locald save --help
+Save this checkout's setup to locald.toml without restarting it
+
+Usage: locald save [OPTIONS]
+
+Options:
+      --sandbox <SANDBOX>        Run in a sandbox environment
+  -y, --yes                      Save the displayed configuration without an interactive confirmation
+      --sandbox-no-host-suspend  Assert that this sandbox's host cannot suspend while locald is running
+  -h, --help                     Print help
+
+```
+
+# locald discard --help
+
+```console
+$ locald discard --help
+Stop this project and discard its unsaved setup; project files are preserved
+
+Usage: locald discard [OPTIONS]
+
+Options:
+      --sandbox <SANDBOX>        Run in a sandbox environment
+  -y, --yes                      Confirm discarding the setup without an interactive confirmation
+      --sandbox-no-host-suspend  Assert that this sandbox's host cannot suspend while locald is running
+  -h, --help                     Print help
 
 ```

@@ -3,17 +3,19 @@ title: Ad-Hoc Execution
 description: Running one-off commands and ephemeral containers.
 ---
 
-While `locald.toml` defines your long-running services, development often requires running one-off tasks: database migrations, REPLs, or testing tools. `locald` provides first-class support for these "Ad-Hoc" tasks.
+Locald manages long-running services with either a draft setup or `locald.toml`. Development also requires one-off tasks: database migrations, REPLs, or testing tools. `locald` provides first-class support for these "Ad-Hoc" tasks.
 
-## The `try` Command
+## Trying a web service
 
-The `try` command lets you experiment with a scratch command. Today it injects a dynamic `$PORT` and can prompt to save the command into `locald.toml`.
+Use `locald try 'pnpm dev --port "$PORT"'` to start a managed web service in an
+unconfigured checkout. Locald stores a **draft setup**, meaning it hasn’t been
+saved to the repo yet. With Keep available On by default, the project stays
+available until explicit Pause, including across locald restarts. Once Ready,
+it uses the same recovery before and after Save. Save writes `locald.toml` for
+review and sharing; Pause stops the project. There is no save-on-exit prompt. See [Your first project](/getting-started/).
 
-```bash
-locald try npm run test
-```
-
-If the command is successful, `locald` will ask if you want to save it as a permanent service in your `locald.toml`.
+Use your test runner directly for a finite test command. A command that finishes before becoming Ready is retained for inspection and
+waits for an explicit retry.
 
 ## The `run` Command
 

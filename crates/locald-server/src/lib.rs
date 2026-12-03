@@ -81,6 +81,7 @@ pub(crate) mod catalog_publication;
 pub mod config_loader;
 #[doc(hidden)]
 pub mod container;
+pub(crate) mod drafts;
 // This module is an internal sibling API. Keep its surface explicitly
 // crate-scoped instead of exporting generated runtime-file internals.
 #[allow(clippy::redundant_pub_crate)]

@@ -237,23 +237,39 @@ mod tests {
     }
 
     #[test]
-    fn guard_reserves_and_releases_both_loopback_families() {
+    fn guard_reserves_and_releases_both_loopback_families() -> std::io::Result<()> {
         let allocator = PortAllocator::new();
-        let mut guard = allocator.allocate().unwrap();
-        let port = guard.port();
-        let ipv6_available = guard.listeners.len() == 2;
-        assert!(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
-        if ipv6_available {
-            assert!(TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).is_err());
+        for _ in 0..10 {
+            let mut guard = allocator.allocate().unwrap();
+            let port = guard.port();
+            let ipv6_available = guard.listeners.len() == 2;
+            assert!(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
+            if ipv6_available {
+                assert!(TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).is_err());
+            }
+            guard.release_listener();
+            assert!(allocator.inner.lock().unwrap().pending.contains(&port));
+
+            // Other tests/processes may claim an ephemeral port after release.
+            // Retry with a new reservation only for that collision. A broken
+            // release still fails every attempt while its guard remains alive.
+            let rebound = (|| -> std::io::Result<_> {
+                let ipv4 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+                let ipv6 = ipv6_available
+                    .then(|| TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)))
+                    .transpose()?;
+                Ok((ipv4, ipv6))
+            })();
+            match rebound {
+                Ok(_listeners) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(error) => return Err(error),
+            }
         }
-        guard.release_listener();
-        let _ipv4 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-        let _ipv6 = ipv6_available
-            .then(|| TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).unwrap());
-        assert!(
-            allocator.try_allocate_specific(port).is_none(),
-            "still pending"
-        );
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "could not rebind released loopback reservations after 10 attempts",
+        ))
     }
 
     #[test]

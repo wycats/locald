@@ -387,12 +387,47 @@ impl ConfigLoader {
     pub async fn load_project_config(
         path: &PathBuf,
     ) -> Result<(LocaldConfig, HashMap<String, String>)> {
+        Self::load_with_declaration(path, None).await
+    }
+
+    pub(crate) async fn validate_draft_context(path: &PathBuf) -> Result<()> {
+        let upstream = Self::load_upstream_configs(path).await;
+        anyhow::ensure!(
+            upstream
+                .iter()
+                .all(|(config, _)| config.services.is_empty()),
+            "managed try requires a checkout without inherited services; configure this project with locald.toml instead"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn load_draft_config(
+        path: &PathBuf,
+        config: LocaldConfig,
+    ) -> Result<(LocaldConfig, HashMap<String, String>)> {
+        Self::load_with_declaration(path, Some(config)).await
+    }
+
+    async fn load_with_declaration(
+        path: &PathBuf,
+        draft: Option<LocaldConfig>,
+    ) -> Result<(LocaldConfig, HashMap<String, String>)> {
         // 1. Load Global/Context/Workspace Config (Recursive)
         let workspace_env = Self::load_workspace_config(path).await?;
         let upstream_configs = Self::load_upstream_configs(path).await;
 
         // 2. Read Project Config
-        let (mut config, _config_source_path) = Self::read_project_config(path).await?;
+        let mut config = if let Some(config) = draft {
+            anyhow::ensure!(
+                upstream_configs
+                    .iter()
+                    .all(|(config, _)| config.services.is_empty()),
+                "managed try requires a checkout without inherited services; configure this project with locald.toml instead"
+            );
+            config
+        } else {
+            Self::read_project_config(path).await?.0
+        };
 
         // Populate Workspace and Constellation info
         for (layer_config, layer_path) in &upstream_configs {

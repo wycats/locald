@@ -230,6 +230,12 @@ pub trait ServiceController: Send + Sync + std::fmt::Debug {
     /// The manager combines this with static config to form the full status view.
     async fn read_state(&self) -> RuntimeState;
 
+    /// Whether an owned command has exited, and whether it succeeded.
+    /// Controllers that do not own a finite command return None.
+    fn completed_successfully(&self) -> Option<bool> {
+        None
+    }
+
     /// Return the immutable process ID captured when this controller spawned
     /// its current child. Unlike `RuntimeState::pid`, this cleanup handle stays
     /// present after the leader exits and is cleared only after `stop()` has

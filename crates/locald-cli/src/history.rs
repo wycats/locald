@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::PathBuf;
 
 fn get_history_path() -> Result<PathBuf> {
@@ -11,22 +11,6 @@ fn get_history_path() -> Result<PathBuf> {
     };
 
     Ok(data_dir.join("locald/history"))
-}
-
-pub fn append(command: &str) -> Result<()> {
-    let path = get_history_path()?;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-
-    writeln!(file, "{}", command.trim())?;
-    Ok(())
 }
 
 pub fn get_last() -> Result<String> {

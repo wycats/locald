@@ -173,8 +173,20 @@ pub enum ProjectFilter {
     All,
 }
 
+/// A local declaration that has not yet been saved in the checkout.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct DraftInfo {
+    /// Exact configuration offered for saving, with no captured environment.
+    pub configuration: String,
+    /// Why the last attempt ended; explicit Resume may retry it.
+    pub terminal: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ProjectStatusInfo {
+    /// Present while this checkout uses a local draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftInfo>,
     pub project_path: PathBuf,
     pub project_name: Option<String>,
     #[serde(default)]
@@ -192,6 +204,9 @@ pub struct ProjectStatusInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ProjectListEntry {
+    /// Present while this checkout uses a local draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftInfo>,
     pub project_path: PathBuf,
     pub project_name: Option<String>,
     #[serde(default)]

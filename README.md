@@ -29,6 +29,21 @@ This repo is a Rust workspace with a small privileged helper (`locald-shim`) and
 
 Contributing guide: see `CONTRIBUTING.md`.
 
+## Start with your command
+
+The everyday locald experience starts with `try`: bring in the command you
+already use and keep working on your project. Save the setup when putting it
+in the repo becomes useful. You can keep using the locally stored setup without
+saving it.
+
+This source revision introduces managed try; older releases use an attached
+command. After privileged setup, `locald try 'pnpm dev --port "$PORT"'` keeps
+the app available until explicit Pause, including across locald restarts. Its **draft setup** is stored by locald
+until you choose to write it to `locald.toml` with `locald save`. Availability and
+recovery work the same before and after saving; Save makes the setup available
+for review and sharing in the repo. See [the first-project guide](locald-docs/src/content/docs/getting-started/index.mdx)
+and [the accepted design](docs/design/managed-try.md).
+
 ## Start here
 
 - **CLI (user entrypoint):** `crates/locald-cli/`
@@ -42,6 +57,7 @@ Contributing guide: see `CONTRIBUTING.md`.
 
 Design/architecture references:
 
+- `docs/PROJECT.md` — current direction, delivery evidence, and colleague-readiness work
 - `docs/design/` (axioms, vision, architecture)
 - `docs/rfcs/` (decision history)
 

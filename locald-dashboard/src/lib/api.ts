@@ -59,6 +59,7 @@ export async function restartAllServices(): Promise<void> {
 }
 
 export interface ProjectListEntry {
+	draft?: { configuration: string; terminal: string | null };
 	project_path: string;
 	project_name: string | null;
 	attachments: Array<{
@@ -269,4 +270,12 @@ export function connectEvents(onLifecycleChange?: () => void) {
 export function reconnect() {
 	resetReconnectDelay();
 	openEventSource();
+}
+
+export async function saveDraft(path: string, configuration: string): Promise<void> {
+	await postProjectAction('save-draft', { path, configuration });
+}
+
+export async function discardDraft(path: string): Promise<void> {
+	await postProjectAction('discard-draft', { path });
 }

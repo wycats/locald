@@ -32,6 +32,8 @@ pub fn router(pm: ProcessManager) -> Router {
         .route("/projects/pause", post(handle_project_pause))
         .route("/projects/always-on", post(handle_project_always_on))
         .route("/projects/remove", post(handle_project_remove))
+        .route("/projects/save-draft", post(handle_save_draft))
+        .route("/projects/discard-draft", post(handle_discard_draft))
         .route("/services/stop-all", post(handle_stop_all))
         .route("/services/restart-all", post(handle_restart_all))
         .route("/services/:name/start", post(handle_service_start))
@@ -481,6 +483,32 @@ async fn handle_project_always_on(
     {
         Ok(()) => StatusCode::OK.into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveDraftRequest {
+    path: String,
+    configuration: String,
+}
+
+async fn handle_save_draft(
+    State(pm): State<Arc<ProcessManager>>,
+    axum::Json(body): axum::Json<SaveDraftRequest>,
+) -> impl IntoResponse {
+    match pm.save_draft(body.path.into(), &body.configuration).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(error) => (StatusCode::CONFLICT, format!("{error:#}")).into_response(),
+    }
+}
+
+async fn handle_discard_draft(
+    State(pm): State<Arc<ProcessManager>>,
+    axum::Json(body): axum::Json<ProjectPathRequest>,
+) -> impl IntoResponse {
+    match pm.discard_draft(body.path.into()).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(error) => (StatusCode::CONFLICT, format!("{error:#}")).into_response(),
     }
 }
 

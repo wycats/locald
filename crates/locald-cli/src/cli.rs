@@ -101,16 +101,30 @@ pub enum Commands {
         #[arg(long, short)]
         verbose: bool,
     },
-    /// Experiment with a command (attached). On exit, prompts to save to locald.toml.
+    /// Try a daemon-managed web command without writing locald.toml.
     ///
-    /// This command runs the specified command in the current terminal.
-    /// It injects a dynamic PORT and sets up the environment.
-    /// When the command exits (e.g. via Ctrl-C), you will be asked if you want
-    /// to save it as a permanent service in your locald.toml.
+    /// Returns after readiness. Keep available defaults On, including across
+    /// daemon restarts, until you explicitly pause with `locald stop`.
+    /// Pass one quoted shell command to preserve expansions such as '$PORT'.
     Try {
-        /// Command to run
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        /// Service name, retained when saving
+        #[arg(long, default_value = "web")]
+        name: String,
+        /// One quoted shell command, or an executable followed by literal arguments
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+    /// Save this checkout's setup to locald.toml without restarting it
+    Save {
+        /// Save the displayed configuration without an interactive confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Stop this project and discard its unsaved setup; project files are preserved
+    Discard {
+        /// Confirm discarding the setup without an interactive confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Run a one-off task in the context of a service (with injected environment)
     ///
@@ -130,9 +144,9 @@ pub enum Commands {
     /// Examples:
     ///   locald add npm start        # Add an exec service
     ///   locald add postgres mydb    # Add a postgres service named "mydb"
-    ///   locald add last             # Add the last successful `try` command
+    ///   locald add last             # Read legacy attached-try history
     Add {
-        /// Command to run, "postgres [name]", or "last" for the last successful `try` command
+        /// Command to run, "postgres [name]", or "last" for legacy history. Use `locald save` for managed drafts
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
         /// Name of the service (default: web for exec, db for postgres)

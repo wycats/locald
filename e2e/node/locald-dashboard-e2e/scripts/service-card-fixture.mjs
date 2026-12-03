@@ -192,6 +192,26 @@ export async function startFixtureServer({ port = 0, root = buildRoot } = {}) {
         services = fixtureServices(); projects = fixtureProjects(); logRecords = fixtureLogs(services); requests = []; unexpected = [];
         return send(response, 200, { ok: true });
       }
+      if (request.method === "POST" && url.pathname === "/__fixture/draft") {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const input = JSON.parse(body);
+        const project = projects.find((item) => item.project_path === input.path);
+        if (!project) return send(response, 404, { error: "Unknown fixture checkout" });
+        project.draft = input.draft;
+        return send(response, 200, { ok: true });
+      }
+      if (request.method === "POST" && ["/api/projects/save-draft", "/api/projects/discard-draft"].includes(url.pathname)) {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const input = JSON.parse(body);
+        requests.push({ method: request.method, path: url.pathname, body: input });
+        const project = projects.find((item) => item.project_path === input.path);
+        if (!project?.draft) return send(response, 409, { error: "No draft" });
+        if (url.pathname.endsWith("save-draft")) delete project.draft;
+        else { projects = projects.filter((item) => item !== project); services = services.filter((item) => item.path !== input.path); }
+        return send(response, 200, { ok: true });
+      }
       if (request.method === "POST" && url.pathname === "/__fixture/availability") {
         let body = "";
         for await (const chunk of request) body += chunk;

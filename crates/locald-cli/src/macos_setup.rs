@@ -620,7 +620,9 @@ pub fn run_setup() -> Result<()> {
         );
     }
     cliclack::outro("Setup complete")?;
-    println!("Next: run `locald up`.");
+    println!(
+        "Next: try a web command with `locald try`, or run `locald up` in a configured project."
+    );
     Ok(())
 }
 

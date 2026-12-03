@@ -516,10 +516,17 @@ pub fn run(cli: Cli) -> CliResult<()> {
         } => {
             build::run(path, builder, buildpack, *verbose)?;
         }
-        Commands::Try { command } => {
+        Commands::Try { command, name } => {
             utils::ensure_daemon_running()?;
-            try_cmd::run_adhoc(command.join(" "))?;
+            try_cmd::run_managed(command, name)?;
         }
+        Commands::Save { yes } => {
+            try_cmd::save(*yes)?;
+        }
+        Commands::Discard { yes } => {
+            try_cmd::discard(*yes)?;
+        }
+
         Commands::Exec { service, command } => {
             utils::ensure_daemon_running()?;
             run::run_task(service, command)?;
@@ -904,10 +911,28 @@ pub fn run(cli: Cli) -> CliResult<()> {
         Commands::Stop { name, json } => {
             if name.is_none() {
                 let current_dir = std::env::current_dir()?;
-                let project_root = resolve_project_stop_target(&current_dir)?;
+                let draft = try_cmd::current_draft()?;
+                let project_root = if draft.is_some() {
+                    current_dir
+                } else {
+                    resolve_project_stop_target(&current_dir)?
+                };
                 let config_path = project_root.join("locald.toml");
                 let json_actions = if *json {
-                    Some(project_stop_json_actions(&config_path)?)
+                    Some(if let Some(draft) = &draft {
+                        JsonServiceActions {
+                            services: draft
+                                .service_details
+                                .iter()
+                                .map(|service| JsonServiceAction {
+                                    service: service.name.clone(),
+                                    status: "stopped".to_owned(),
+                                })
+                                .collect(),
+                        }
+                    } else {
+                        project_stop_json_actions(&config_path)?
+                    })
                 } else {
                     None
                 };
@@ -1114,8 +1139,20 @@ pub fn run(cli: Cli) -> CliResult<()> {
         Commands::Logs { service, follow } => {
             utils::ensure_daemon_running()?;
             let current_dir = std::env::current_dir()?;
-            let (service_name, project_path) =
-                resolve_logs_context(service.as_deref(), &current_dir)?;
+            let (service_name, project_path) = if let Some(draft) = try_cmd::current_draft()? {
+                (
+                    service.as_ref().map(|name| {
+                        if name.contains(':') {
+                            name.clone()
+                        } else {
+                            format!("{}:{name}", draft.project_name.unwrap_or_default())
+                        }
+                    }),
+                    Some(current_dir.canonicalize()?),
+                )
+            } else {
+                resolve_logs_context(service.as_deref(), &current_dir)?
+            };
 
             client::stream_logs(service_name, project_path, *follow)?;
         }
@@ -1312,7 +1349,9 @@ pub fn run(cli: Cli) -> CliResult<()> {
                         }
 
                         cliclack::outro("Setup complete")?;
-                        println!("Next: run `locald up`.");
+                        println!(
+                            "Next: try a web command with `locald try`, or run `locald up` in a configured project."
+                        );
                     }
 
                     #[cfg(target_os = "macos")]
