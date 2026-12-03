@@ -725,24 +725,20 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         let dir = tempfile::tempdir().unwrap();
         let path = project(dir.path());
         let pm = manager(dir.path(), false).await;
-        assert!(
-            pm.try_project(
+        let result = pm
+            .try_project(
                 path.clone(),
                 "echo once >> attempts; exit 0".into(),
                 "web".into(),
-                "/usr/bin:/bin".into()
+                "/usr/bin:/bin".into(),
             )
-            .await
-            .is_err()
-        );
+            .await;
+        assert!(result.is_err());
         let status = pm.project_status(&path).await.unwrap();
+        let terminal = status.draft.unwrap().terminal.unwrap();
         assert!(
-            status
-                .draft
-                .unwrap()
-                .terminal
-                .unwrap()
-                .starts_with("Finished.")
+            terminal.starts_with("Finished."),
+            "terminal: {terminal}; start result: {result:?}"
         );
         assert!(status.availability.unwrap().next_transition_at.is_none());
         pm.shutdown().await.unwrap();

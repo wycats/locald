@@ -20,6 +20,7 @@ members = [
     "crates/locald-publisher-protocol",
     "crates/locald-publisher-client",
     "tools/fetch-kernel",
+    "vendor/xpc-connection",
 ]
 # Cross-platform crates. Platform-specific crates (locald-shim, locald-vmm,
 # locald-e2e = Linux-only; locald-agent = macOS-only) are still workspace

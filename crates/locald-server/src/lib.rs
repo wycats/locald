@@ -139,7 +139,6 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use tracing::{error, info, warn};
 use tracing_subscriber::prelude::*;
@@ -333,10 +332,10 @@ fn take_inherited_catalog_writer_lock_fd() -> Result<Option<RawFd>> {
     Ok(Some(fd))
 }
 
-fn restart_environment(inherited_fd: RawFd) -> Result<Vec<CString>> {
+fn restart_environment(inherited_fd: RawFd, lease_fd: RawFd) -> Result<Vec<CString>> {
     let marker_name = OsStr::new(INHERITED_CATALOG_WRITER_LOCK_FD);
     let mut environment = std::env::vars_os()
-        .filter(|(name, _)| name != marker_name)
+        .filter(|(name, _)| name != marker_name && name != locald_utils::daemon::LEASE_FD_ENV)
         .map(|(name, value)| {
             let mut entry = name.as_os_str().as_bytes().to_vec();
             entry.push(b'=');
@@ -348,11 +347,25 @@ fn restart_environment(inherited_fd: RawFd) -> Result<Vec<CString>> {
         CString::new(format!("{INHERITED_CATALOG_WRITER_LOCK_FD}={inherited_fd}"))
             .context("catalog writer lock environment marker contained an interior NUL")?,
     );
+    environment.push(CString::new(format!(
+        "{}={lease_fd}",
+        locald_utils::daemon::LEASE_FD_ENV
+    ))?);
     Ok(environment)
 }
 
 #[allow(clippy::disallowed_methods)]
 pub fn run(foreground: bool, version: String) -> Result<()> {
+    run_with_preflight(foreground, version, || Ok(()))
+}
+
+/// Establish ownership and Stop before performing the caller's installation checks.
+#[allow(clippy::disallowed_methods)]
+pub fn run_with_preflight(
+    foreground: bool,
+    version: String,
+    preflight: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<()> {
     let inherited_catalog_writer_lock_fd = take_inherited_catalog_writer_lock_fd()?;
 
     // Idempotency check: if already running, exit successfully
@@ -381,7 +394,11 @@ pub fn run(foreground: bool, version: String) -> Result<()> {
         }
     }
 
-    let catalog_writer_lock = CatalogWriterLock::acquire(inherited_catalog_writer_lock_fd)?;
+    // Process ownership and control precede catalog/trust/helper initialization.
+    // Neither depends on the ordinary request socket becoming available.
+    let control = std::sync::Arc::new(locald_utils::daemon::Control::bind(
+        locald_utils::daemon::Lease::enter(&locald_core::storage::data_dir())?,
+    )?);
 
     // Initialize logging
     let (log_tx, _) = tokio::sync::broadcast::channel(100);
@@ -400,15 +417,63 @@ pub fn run(foreground: bool, version: String) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Start Tokio runtime
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async_main(version, log_tx, catalog_writer_lock))
+        .build()?;
+    let handle = control.handle();
+    #[allow(clippy::redundant_clone)] // Keep control alive until runtime shutdown.
+    let startup_control = control.clone();
+    let mut startup = runtime.spawn(async move {
+        let progress = startup_control.handle();
+        progress.stage("checking installation");
+        tokio::task::spawn_blocking(preflight)
+            .await
+            .context("installation preflight task failed")??;
+        progress.stage("acquiring project catalog");
+        let catalog_writer_lock = CatalogWriterLock::acquire(inherited_catalog_writer_lock_fd)?;
+        Box::pin(async_main(
+            version,
+            log_tx,
+            catalog_writer_lock,
+            startup_control,
+        ))
+        .await
+    });
+    let result = runtime.block_on(async {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = &mut startup => return result.context("daemon runtime task failed")?,
+            () = handle.stopped() => {},
+            _ = terminate.recv() => handle.request_stop(),
+            _ = tokio::signal::ctrl_c() => handle.request_stop(),
+        }
+        if handle.activated() {
+            // Services can now exist: use the same managed shutdown as IPC.
+            startup.await.context("daemon shutdown task failed")?
+        } else {
+            // Stop is latched against begin_activation. No project child can
+            // start after this point, even if a blocked native call returns.
+            startup.abort();
+            Ok(())
+        }
+    });
+    // A stuck native helper's spawn_blocking cleanup must not prevent an
+    // explicit pre-readiness Stop from releasing this process. No service
+    // activation is allowed on that path; serving shutdown is awaited above.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(250));
+    result
 }
 
 fn is_already_running() -> bool {
     // Try to connect to the socket to see if a server is listening
-    locald_utils::ipc::socket_path().is_ok_and(|path| UnixStream::connect(path).is_ok())
+    locald_utils::ipc::socket_path().is_ok_and(|path| {
+        locald_utils::ipc::connect_before(
+            &path,
+            std::time::Instant::now() + std::time::Duration::from_millis(500),
+        )
+        .is_ok()
+    })
 }
 
 #[allow(clippy::similar_names)]
@@ -615,7 +680,9 @@ async fn async_main(
     version: String,
     log_tx: tokio::sync::broadcast::Sender<locald_core::ipc::LogEntry>,
     catalog_writer_lock: CatalogWriterLock,
+    control: std::sync::Arc<locald_utils::daemon::Control>,
 ) -> Result<()> {
+    let progress = control.handle();
     let executable = std::env::current_exe().ok();
     info!(
         "locald-server starting... (version: {}, pid: {}, executable: {})",
@@ -626,6 +693,7 @@ async fn async_main(
             .map_or_else(|| "<unknown>".into(), |path| path.display().to_string())
     );
 
+    progress.stage("loading configuration");
     // Load configuration
     let config = crate::config_loader::ConfigLoader::load()
         .await
@@ -658,9 +726,13 @@ async fn async_main(
 
     #[cfg(target_os = "macos")]
     if !config.server.is_sandbox() {
+        progress.stage("checking privileged helper");
         let helper_probe = helper_client::probe_helper().await;
+        progress.stage("checking HTTPS trust");
         validate_macos_standard_preflight(locald_utils::cert::is_ca_trusted(), helper_probe)?;
     }
+
+    progress.stage("loading project catalog");
 
     // The notify socket must be sandbox-aware (tests and parallel sandboxes), otherwise
     // multiple daemon instances will contend for the same fixed path.
@@ -725,10 +797,12 @@ async fn async_main(
     if config.server.is_sandbox() {
         manager.use_sandbox_host_set_writer();
     }
+    progress.stage("recovering catalog and host publication");
     manager
         .recover_catalog_publication_state()
         .await
         .context("Failed to recover catalog, domain, and hosts publication")?;
+    progress.stage("recovering lifecycle policy");
     manager
         .recover_and_migrate_lifecycle_state()
         .await
@@ -784,6 +858,7 @@ async fn async_main(
     // Reconcile stale runtime evidence before accepting lifecycle requests that
     // could launch new processes. Availability-policy convergence happens in
     // the background once IPC is online.
+    progress.stage("reconciling previous runtime");
     let restore_plan = manager
         .reconcile_stale_runtime_state()
         .await
@@ -796,6 +871,7 @@ async fn async_main(
         .await
         .context("Failed to reconcile legacy lifecycle owners")?;
 
+    progress.stage("loading HTTPS certificates");
     // Initialize CertManager
     let certificate_domains = manager.domain_index();
     let cert_manager = match locald_utils::cert::CertManager::new(move |server_name| {
@@ -816,6 +892,7 @@ async fn async_main(
         }
     };
     let https_enabled = cert_manager.is_some();
+    progress.stage("binding app listeners");
 
     // Run Proxy server
     let api_router = crate::api::router(manager.clone());
@@ -932,6 +1009,11 @@ async fn async_main(
         manager.set_https_port(Some(port)).await;
     }
 
+    // From this point every cancellation must clean up managed services: HTTP
+    // and publisher requests can activate a project before ordinary IPC binds.
+    progress.stage("starting request service");
+    progress.begin_activation()?;
+
     if let Some(l) = listener_https {
         let proxy_clone = proxy.clone();
         tokio::spawn(async move {
@@ -954,6 +1036,7 @@ async fn async_main(
     // recovery, durable origin validation, and all front-door listeners have
     // completed. A bind failure leaves ordinary discovery explicitly inactive
     // so installed publishers fail visibly rather than deriving a socket.
+    progress.stage("activating publisher transport");
     let publisher_socket_path = locald_core::storage::data_dir()
         .join(locald_publisher_protocol::PUBLISHER_SOCKET_RELATIVE_PATH);
     let publisher_socket = publisher_socket_path
@@ -1035,11 +1118,14 @@ async fn async_main(
 
     // Only after catalogued origins agree with the bound listeners may any
     // lifecycle request, policy restoration, or background convergence run.
+    // Serialize activation with lifecycle Stop before any request handler,
+    // restoration task or maintenance worker can launch a project child.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<ShutdownReason>(1);
     let manager_clone = manager.clone();
     let container_manager_clone = container_manager.clone();
     let version_clone = version.clone();
     let shutdown_tx_ipc = shutdown_tx.clone();
+    let ipc_progress = progress.clone();
     let mut ipc_handle = tokio::spawn(async move {
         ipc::run_ipc_server(
             manager_clone,
@@ -1047,6 +1133,7 @@ async fn async_main(
             shutdown_tx_ipc,
             version_clone,
             publisher_discovery,
+            ipc_progress,
         )
         .await
     });
@@ -1095,6 +1182,10 @@ async fn async_main(
     });
 
     let (reason, ipc_joined) = tokio::select! {
+        () = progress.stopped() => {
+            info!("Lifecycle control requested shutdown");
+            (ShutdownReason::Stop, false)
+        },
         _ = tokio::signal::ctrl_c() => {
             info!("Received Ctrl+C, shutting down");
             (ShutdownReason::Stop, false)
@@ -1137,7 +1228,15 @@ async fn async_main(
     if let Ok(path) = locald_utils::ipc::socket_path() {
         let _ = tokio::fs::remove_file(path).await;
     }
-    let _ = tokio::fs::remove_file("/tmp/locald.pid").await;
+    // A disposable sandbox must never remove the everyday daemon's legacy
+    // record. Foreground daemons likewise do not own another process's record.
+    if !sandbox
+        && tokio::fs::read_to_string("/tmp/locald.pid")
+            .await
+            .is_ok_and(|pid| pid.trim() == std::process::id().to_string())
+    {
+        let _ = tokio::fs::remove_file("/tmp/locald.pid").await;
+    }
 
     if matches!(reason, ShutdownReason::Restart) {
         info!("Restarting process...");
@@ -1152,9 +1251,23 @@ async fn async_main(
         }
 
         let inherited_fd = catalog_writer_lock.file.as_raw_fd();
-        let environment = restart_environment(inherited_fd)?;
-        let spawn_permit = locald_utils::process_spawn::ProcessSpawnBarrier::global().enter_spawn();
-        catalog_writer_lock.prepare_for_exec()?;
+        let exec_guard = locald_utils::process_spawn::ProcessSpawnBarrier::global()
+            .enter_descriptor_acquisition_before(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )?;
+        progress.restart_unless_stopping(|| {
+        let lease_fd = control.prepare_exec()?;
+        let environment = match restart_environment(inherited_fd, lease_fd) {
+            Ok(environment) => environment,
+            Err(error) => {
+                control.cancel_exec()?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = catalog_writer_lock.prepare_for_exec() {
+            control.cancel_exec()?;
+            return Err(error);
+        }
         let err = execve(&exe, &argv, &environment)
             .err()
             .context("execve unexpectedly returned Ok")?;
@@ -1163,9 +1276,11 @@ async fn async_main(
                 "Failed to restore catalog writer lock descriptor after exec error: {restore_error}"
             );
         }
-        drop(spawn_permit);
+        control.cancel_exec()?;
         error!("Failed to exec: {}", err);
-        return Err(err.into());
+        Err(err.into())
+        })?;
+        drop(exec_guard);
     }
 
     info!("locald-server stopped");
@@ -1505,7 +1620,7 @@ mod catalog_writer_lock_tests {
 
     #[test]
     fn restart_environment_contains_one_private_lock_marker() {
-        let environment = restart_environment(42).expect("build restart environment");
+        let environment = restart_environment(42, 43).expect("build restart environment");
         let prefix = format!("{INHERITED_CATALOG_WRITER_LOCK_FD}=");
         let markers: Vec<_> = environment
             .iter()
@@ -1938,5 +2053,118 @@ mod lifecycle_startup_tests {
                 .expect("read preserved dangling compatibility-state link"),
             missing_target
         );
+    }
+}
+
+#[cfg(test)]
+mod native_startup_control_tests {
+    use locald_utils::daemon::{self, Observation};
+    use std::time::{Duration, Instant};
+
+    // Runs only in the explicitly isolated subprocess below. The permanently
+    // blocked native worker models the XPC cleanup boundary, not an async sleep.
+    #[test]
+    fn blocked_startup_fixture() {
+        if std::env::var_os("LOCALD_TEST_BLOCK_STARTUP").is_none() {
+            return;
+        }
+        super::run_with_preflight(true, "blocked-startup-test".into(), || {
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn stop_exits_a_blocked_native_startup_without_application_ipc() {
+        blocked_startup(false);
+    }
+
+    #[test]
+    fn sigterm_exits_a_blocked_native_startup_without_application_ipc() {
+        blocked_startup(true);
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn blocked_startup(signal: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let data_home = root.path().join("data");
+        let data = data_home.join("locald");
+        let socket = root.path().join("ipc.sock");
+        let log = std::fs::File::create(root.path().join("startup.log")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_startup_control_tests::blocked_startup_fixture",
+                "--nocapture",
+            ])
+            .env("LOCALD_TEST_BLOCK_STARTUP", "1")
+            .env("LOCALD_SANDBOX_ACTIVE", "1")
+            .env("LOCALD_SOCKET", &socket)
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env_remove(daemon::LEASE_FD_ENV)
+            .env_remove(super::INHERITED_CATALOG_WRITER_LOCK_FD)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let observed = loop {
+            if let Ok(Observation::Present(status)) = daemon::observe(&data, uid)
+                && status.stage == "checking installation"
+            {
+                break status;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "fixture never reached blocked startup: {}",
+                    std::fs::read_to_string(root.path().join("startup.log")).unwrap()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(observed.pid, child.id());
+        assert!(!observed.ready);
+        assert!(!socket.exists());
+        assert!(
+            daemon::launch(&data, std::path::Path::new("/does-not-exist"))
+                .unwrap()
+                .is_none()
+        );
+        let stopped = Instant::now();
+        if signal {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap()),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .unwrap();
+        } else {
+            daemon::stop(&data, uid, Duration::from_secs(3)).unwrap();
+        }
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if stopped.elapsed() > Duration::from_secs(3) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Stop did not end blocked startup");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !socket.exists(),
+            "no request listener or project activation after early Stop"
+        );
+        assert!(matches!(
+            daemon::observe(&data, uid).unwrap(),
+            Observation::Absent
+        ));
     }
 }

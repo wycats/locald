@@ -661,7 +661,7 @@ pub fn run(cli: Cli) -> CliResult<()> {
             monitor::run()?;
         }
         Commands::Ping => {
-            let response = client::send_request(&IpcRequest::Ping)?;
+            let response = client::probe(&IpcRequest::Ping)?;
             println!("Received: {response:?}");
         }
         Commands::Trust => {
@@ -672,15 +672,18 @@ pub fn run(cli: Cli) -> CliResult<()> {
                 // Run the server logic directly
                 // The server will use the shim (via shim_client) to bind privileged ports if needed.
                 let version = env!("LOCALD_BUILD_VERSION").to_string();
-                locald_server::run(true, version)?;
+                locald_server::run_with_preflight(true, version, || {
+                    utils::verify_shim();
+                    Ok(())
+                })?;
             }
             ServerCommands::Shutdown => {
-                let response = client::send_request(&IpcRequest::Shutdown)?;
-                println!("{response:?}");
+                utils::stop_daemon()?;
+                println!("locald stopped.");
             }
             ServerCommands::Restart => {
-                match client::send_request(&IpcRequest::Shutdown) {
-                    Ok(_) => println!("Shutting down locald..."),
+                match utils::stop_daemon() {
+                    Ok(()) => println!("Shutting down locald..."),
                     Err(e) => {
                         if !matches!(
                             e,
@@ -696,14 +699,14 @@ pub fn run(cli: Cli) -> CliResult<()> {
 
                 // Wait for shutdown
                 for _ in 0..50 {
-                    if client::send_request(&IpcRequest::Ping).is_err() {
+                    if client::probe(&IpcRequest::Ping).is_err() {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
 
                 println!("Starting locald server...");
-                utils::spawn_daemon()?;
+                utils::ensure_daemon_running()?;
                 println!("{} locald restarted successfully.", style::CHECK);
             }
         },
@@ -800,10 +803,10 @@ pub fn run(cli: Cli) -> CliResult<()> {
             };
 
             if should_restart {
-                let _ = client::send_request(&IpcRequest::Shutdown);
+                utils::stop_daemon()?;
                 // Wait for shutdown
                 for _ in 0..20 {
-                    if client::send_request(&IpcRequest::Ping).is_err() {
+                    if client::probe(&IpcRequest::Ping).is_err() {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -822,7 +825,7 @@ pub fn run(cli: Cli) -> CliResult<()> {
                 cliclack::intro("locald up")?;
                 let s = cliclack::spinner();
                 s.start("Starting locald server...");
-                utils::spawn_daemon()?;
+                utils::ensure_daemon_running()?;
                 s.stop("locald server started");
             }
 
@@ -1699,7 +1702,30 @@ pub fn run(cli: Cli) -> CliResult<()> {
             DebugCommands::Identity { json } => {
                 let cli_executable = std::env::current_exe()?;
                 let cli_version = env!("LOCALD_BUILD_VERSION");
-                match client::send_request(&IpcRequest::GetDaemonIdentity) {
+                let lifecycle = locald_utils::daemon::observe(
+                    &locald_core::storage::data_dir(),
+                    nix::unistd::geteuid().as_raw(),
+                )?;
+                if let locald_utils::daemon::Observation::Present(ref status) = lifecycle
+                    && !status.ready
+                {
+                    if *json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"cli": {"version": cli_version, "executable": cli_executable}, "daemon": null, "lifecycle": status})
+                        );
+                    } else {
+                        println!(
+                            "Daemon process {}: {} ({} ms)",
+                            status.pid, status.stage, status.stage_elapsed_ms
+                        );
+                        if let Some(log) = &status.log {
+                            println!("Startup log: {}", log.display());
+                        }
+                    }
+                    return Ok(());
+                }
+                match client::probe(&IpcRequest::GetDaemonIdentity) {
                     Ok(IpcResponse::DaemonIdentity(identity)) => {
                         if *json {
                             let output = serde_json::json!({
@@ -1739,7 +1765,14 @@ pub fn run(cli: Cli) -> CliResult<()> {
                         }
                     }
                     Ok(r) => return Err(CliError::message(format!("Unexpected response: {r:?}"))),
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if let locald_utils::daemon::Observation::Unresponsive(detail) = lifecycle {
+                            return Err(CliError::message(format!(
+                                "locald owns a daemon process ({detail}); identity request failed: {e}"
+                            )));
+                        }
+                        return Err(e);
+                    }
                 }
             }
         },

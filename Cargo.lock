@@ -8475,10 +8475,11 @@ dependencies = [
 [[package]]
 name = "xpc-connection"
 version = "0.2.3"
-source = "git+https://github.com/dfrankland/xpc-connection-rs.git?branch=master#cd4fb3d05edb4292ccb9566ae27cdeb874222d2a"
 dependencies = [
  "block",
+ "core-foundation",
  "futures",
+ "libc",
  "xpc-connection-sys",
 ]
 

@@ -7,7 +7,9 @@ use locald_helper_protocol::{
 };
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tracing::info;
 use xpc_connection::Message;
 
@@ -23,15 +25,8 @@ pub async fn bind_privileged_port(port: u16) -> Result<std::net::TcpListener> {
         .context("XPC helper task panicked")??
         .context("helper bind response did not include a listener")?;
 
-    // SAFETY: xpc-connection duplicated this descriptor from the authenticated helper response.
-    #[allow(unsafe_code)]
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_cloexec(&fd).context("Failed to set FD_CLOEXEC on helper listener")?;
-    let fd = fd.into_raw_fd();
-
-    // SAFETY: ownership transfers from OwnedFd into TcpListener exactly once.
-    #[allow(unsafe_code)]
-    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    let listener = std::net::TcpListener::from(fd);
     info!("Acquired port {port} from helper");
     Ok(listener)
 }
@@ -88,30 +83,100 @@ fn set_cloexec(fd: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
-fn xpc_request(request: &HelperRequest) -> Result<Option<RawFd>> {
+fn xpc_request(request: &HelperRequest) -> Result<Option<OwnedFd>> {
     use futures::stream::StreamExt;
     use xpc_connection::XpcClient;
 
+    static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+    let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let command = request.command();
+    let started = Instant::now();
+    let progress = |stage: &'static str, stage_started: Instant| {
+        info!(
+            pid = std::process::id(),
+            helper_request_id = request_id,
+            operation = command.as_str(),
+            stage,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            stage_elapsed_ms = stage_started.elapsed().as_secs_f64() * 1000.0,
+            "Privileged helper request progress"
+        );
+    };
+
     #[allow(clippy::expect_used)]
     let name = CString::new(MACH_SERVICE).expect("static CString");
+    let connection_started = Instant::now();
+    progress("connection_start", connection_started);
     let mut client = XpcClient::connect(&name);
-    let command = request.command();
+    progress("connection_complete", connection_started);
+    let send_started = Instant::now();
+    progress("send_start", send_started);
     client.send_message(request_message(request));
+    progress("send_complete", send_started);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("Failed to build tokio runtime for XPC")?;
-    let response = runtime
-        .block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
-                .await
-                .context("Timed out waiting for helper response")?
-                .context("Helper connection closed without response")
-        })
-        .map_err(|error| helper_unavailable(&error))?;
+    let result = (|| {
+        let runtime_started = Instant::now();
+        progress("response_runtime_start", runtime_started);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("Failed to build tokio runtime for XPC")?;
+        progress("response_runtime_ready", runtime_started);
+        let response_started = Instant::now();
+        progress("response_wait_start", response_started);
+        let response = runtime
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+                    .await
+                    .context("Timed out waiting for helper response")?
+                    .context("Helper connection closed without response")
+            })
+            .map_err(|error| helper_unavailable(&error));
+        progress(
+            if response.is_ok() {
+                "response_received"
+            } else {
+                "response_wait_failed"
+            },
+            response_started,
+        );
 
-    parse_response(command, &response)
+        parse_response(command, &response?)
+    })();
+
+    // Observe native cancellation within a separate, explicit budget. Drop is
+    // nonblocking even if the native callback has not yet finished. Its captured
+    // state remains owned by XPC, and any received descriptors are owned values.
+    let cleanup_started = Instant::now();
+    progress("client_cleanup_start", cleanup_started);
+    let cleanup = client.close(Duration::from_secs(2));
+    drop(client);
+    progress(
+        if cleanup.is_ok() {
+            "client_cleanup_complete"
+        } else {
+            "client_cleanup_incomplete"
+        },
+        cleanup_started,
+    );
+    finish_request(result, cleanup)
+}
+
+fn finish_request(
+    result: Result<Option<OwnedFd>>,
+    cleanup: std::io::Result<()>,
+) -> Result<Option<OwnedFd>> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_owned_reply), Err(error)) => Err(anyhow::anyhow!(
+            "helper replied, but connection cleanup did not complete: {error}; \
+             the request was not retried"
+        )),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "helper connection cleanup also did not complete: {cleanup_error}; \
+             the request was not retried"
+        ))),
+    }
 }
 
 fn request_message(request: &HelperRequest) -> Message {
@@ -128,7 +193,7 @@ fn request_message(request: &HelperRequest) -> Message {
     Message::Dictionary(dict)
 }
 
-fn parse_response(command: HelperCommand, response: &Message) -> Result<Option<RawFd>> {
+fn parse_response(command: HelperCommand, response: &Message) -> Result<Option<OwnedFd>> {
     let Message::Dictionary(dict) = response else {
         return Err(setup_required("helper returned an unexpected XPC response"));
     };
@@ -159,6 +224,7 @@ fn parse_response(command: HelperCommand, response: &Message) -> Result<Option<R
     match command {
         HelperCommand::Probe | HelperCommand::SyncHosts => Ok(None),
         HelperCommand::Bind => response_fd(dict, "fd")
+            .context("Failed to take ownership of helper listener")?
             .map(Some)
             .ok_or_else(|| setup_required("helper bind response omitted fd")),
     }
@@ -257,11 +323,13 @@ fn response_int(dict: &HashMap<CString, Message>, field: &str) -> Option<i64> {
     }
 }
 
-fn response_fd(dict: &HashMap<CString, Message>, field: &str) -> Option<RawFd> {
-    let key = CString::new(field).ok()?;
+fn response_fd(dict: &HashMap<CString, Message>, field: &str) -> std::io::Result<Option<OwnedFd>> {
+    let Ok(key) = CString::new(field) else {
+        return Ok(None);
+    };
     match dict.get(&key) {
-        Some(Message::Fd(fd)) => Some(*fd),
-        _ => None,
+        Some(Message::ReceivedFd(fd)) => fd.as_fd().try_clone_to_owned().map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -315,14 +383,83 @@ mod tests {
     #[test]
     fn probe_accepts_current_success_response_without_fd() {
         let message = Message::Dictionary(response(HelperStatus::Success));
-        assert_eq!(
-            parse_response(HelperCommand::Probe, &message).expect("probe success"),
-            None
+        assert!(
+            parse_response(HelperCommand::Probe, &message)
+                .expect("probe success")
+                .is_none()
         );
-        assert_eq!(
-            parse_response(HelperCommand::SyncHosts, &message).expect("host sync success"),
-            None
+        assert!(
+            parse_response(HelperCommand::SyncHosts, &message)
+                .expect("host sync success")
+                .is_none()
         );
+    }
+
+    fn bind_reply() -> (Message, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("disposable listener");
+        let address = listener.local_addr().expect("listener address");
+        let mut dict = response(HelperStatus::Success);
+        dict.insert(
+            CString::new("fd").expect("static"),
+            Message::ReceivedFd(xpc_connection::ReceivedFd::from(OwnedFd::from(listener))),
+        );
+        (Message::Dictionary(dict), address)
+    }
+
+    #[test]
+    fn bind_reply_remains_owned_after_response_is_dropped() {
+        let (message, address) = bind_reply();
+        let fd = parse_response(HelperCommand::Bind, &message)
+            .expect("valid response")
+            .expect("owned listener");
+        drop(message);
+        let listener = std::net::TcpListener::from(fd);
+        assert_eq!(listener.local_addr().expect("still open"), address);
+    }
+
+    #[test]
+    fn cleanup_failure_releases_successful_bind_reply() {
+        let (message, address) = bind_reply();
+        let result = parse_response(HelperCommand::Bind, &message);
+        drop(message);
+        let error = finish_request(
+            result,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "late cancellation",
+            )),
+        )
+        .expect_err("incomplete cleanup must be visible");
+        assert!(error.to_string().contains("request was not retried"));
+        let _rebound = std::net::TcpListener::bind(address).expect("reply descriptor was closed");
+    }
+
+    #[test]
+    fn rejected_response_does_not_leak_received_descriptor() {
+        let (mut message, address) = bind_reply();
+        let Message::Dictionary(ref mut dict) = message else {
+            unreachable!()
+        };
+        insert_int(dict, "protocol_version", i64::from(PROTOCOL_VERSION + 1));
+        assert!(parse_response(HelperCommand::Bind, &message).is_err());
+        drop(message);
+        let _rebound =
+            std::net::TcpListener::bind(address).expect("rejected descriptor was closed");
+    }
+
+    #[test]
+    fn response_and_cleanup_failures_are_both_retained() {
+        let error = finish_request(
+            Err(anyhow::anyhow!("original helper rejection")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "late cancellation",
+            )),
+        )
+        .expect_err("both errors");
+        let chain = format!("{error:#}");
+        assert!(chain.contains("original helper rejection"));
+        assert!(chain.contains("late cancellation"));
     }
 
     #[test]

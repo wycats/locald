@@ -126,6 +126,11 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
         } | cli::Commands::Doctor { .. }
             | cli::Commands::Server {
                 command: cli::ServerCommands::Shutdown
+                    | cli::ServerCommands::Start
+                    | cli::ServerCommands::Restart
+            }
+            | cli::Commands::Debug {
+                command: cli::DebugCommands::Identity { .. }
             }
             | cli::Commands::Trust
             | cli::Commands::Surface { .. }
@@ -149,6 +154,11 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
         } | cli::Commands::Doctor { .. }
             | cli::Commands::Server {
                 command: cli::ServerCommands::Shutdown
+                    | cli::ServerCommands::Start
+                    | cli::ServerCommands::Restart
+            }
+            | cli::Commands::Debug {
+                command: cli::DebugCommands::Identity { .. }
             }
             | cli::Commands::Trust
             | cli::Commands::Surface { .. }

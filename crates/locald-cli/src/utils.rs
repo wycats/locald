@@ -54,51 +54,39 @@ pub fn setup_sandbox(name: &str, no_host_suspend: bool) -> CliResult<()> {
     Ok(())
 }
 
-pub fn spawn_daemon() -> CliResult<()> {
-    let exe_path = std::env::current_exe()?;
+pub fn spawn_daemon() -> CliResult<Option<std::process::Child>> {
+    locald_utils::daemon::launch(&locald_core::storage::data_dir(), &std::env::current_exe()?)
+        .map_err(CliError::from)
+}
 
-    // Do not try to auto-repair the privileged shim here.
-    // - The daemon can run without privileged ports (e.g. LOCALD_HTTP_PORT=0 in tests).
-    // - Daemon contexts must never block on interactive sudo prompts.
-    // Privileged operations (port binding, container execution) enforce shim requirements at call sites.
-
-    let log_file = std::fs::File::create("/tmp/locald.log")?;
-
-    // Use pre_exec to call setsid() (the POSIX syscall) in the child process before
-    // exec. This creates a new session so the daemon isn't killed by SIGHUP when the
-    // terminal closes. Works on both Linux and macOS.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        let mut cmd = std::process::Command::new(&exe_path);
-        cmd.arg("server")
-            .arg("start")
-            .stdout(log_file.try_clone()?)
-            .stderr(log_file);
-        // SAFETY: setsid() is async-signal-safe (POSIX.1-2008). It only affects the
-        // child process between fork and exec, with no side effects in the parent.
-        #[allow(unsafe_code)]
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
+/// Stop a current daemon through lifecycle control; retain legacy IPC support.
+/// A held lease with no control response is an error, never permission to kill
+/// an unverified PID or launch its replacement.
+pub fn stop_daemon() -> CliResult<()> {
+    if locald_utils::daemon::stop(
+        &locald_core::storage::data_dir(),
+        nix::unistd::geteuid().as_raw(),
+        std::time::Duration::from_secs(15),
+    )? {
+        return Ok(());
+    }
+    crate::client::probe(&IpcRequest::Shutdown)?;
+    // Legacy IPC acknowledges before managed services have finished stopping.
+    // Do not permit replacement until both ownership and the request socket end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    locald_utils::daemon::wait_for_release(
+        &locald_core::storage::data_dir(),
+        nix::unistd::geteuid().as_raw(),
+        deadline,
+    )?;
+    while crate::client::probe(&IpcRequest::Ping).is_ok() {
+        if std::time::Instant::now() >= deadline {
+            return Err(CliError::message(
+                "older locald daemon has not finished shutting down",
+            ));
         }
-        cmd.spawn()?;
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
-
-    #[cfg(not(unix))]
-    {
-        std::process::Command::new(&exe_path)
-            .arg("server")
-            .arg("start")
-            .stdout(log_file.try_clone()?)
-            .stderr(log_file)
-            .spawn()?;
-    }
-
-    std::thread::sleep(std::time::Duration::from_millis(500));
     Ok(())
 }
 
@@ -115,7 +103,7 @@ fn write_daemon_starting(
 pub fn ensure_daemon_running() -> CliResult<()> {
     let sandbox_active = std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok();
     // Try to ping first
-    match crate::client::send_request(&IpcRequest::Ping) {
+    match crate::client::probe(&IpcRequest::Ping) {
         Ok(_) => return Ok(()),
         Err(e) => {
             if !sandbox_active {
@@ -128,18 +116,49 @@ pub fn ensure_daemon_running() -> CliResult<()> {
         }
     }
 
-    write_daemon_starting(std::io::stderr().lock(), sandbox_active)?;
-    spawn_daemon()?;
+    let mut child = spawn_daemon()?;
+    if child.is_some() {
+        write_daemon_starting(std::io::stderr().lock(), sandbox_active)?;
+    } else if !sandbox_active {
+        eprintln!("locald already owns a daemon process; waiting for readiness...");
+    }
 
     // Wait for it to be ready
     for _ in 0..50 {
-        if crate::client::send_request(&IpcRequest::Ping).is_ok() {
+        if let Some(child) = child.as_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            return Err(CliError::message(format!(
+                "locald exited during startup ({status}); inspect the retained daemon launch log"
+            )));
+        }
+        if crate::client::probe(&IpcRequest::Ping).is_ok() {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    Err(CliError::message("Timed out waiting for locald to start"))
+    let observed = locald_utils::daemon::observe(
+        &locald_core::storage::data_dir(),
+        nix::unistd::geteuid().as_raw(),
+    )?;
+    let detail = match observed {
+        locald_utils::daemon::Observation::Present(status) => format!(
+            "{} ({} ms); log: {}",
+            status.stage,
+            status.stage_elapsed_ms,
+            status
+                .log
+                .map_or_else(|| "foreground output".into(), |p| p.display().to_string())
+        ),
+        locald_utils::daemon::Observation::Unresponsive(error) => {
+            format!("process launch is owned but control is unavailable: {error}")
+        }
+        locald_utils::daemon::Observation::Absent => "process exited".to_owned(),
+    };
+    Err(CliError::message(format!(
+        "locald is not ready: {detail}. No duplicate was launched; use locald server shutdown to stop this attempt."
+    )))
 }
 
 #[cfg(target_os = "linux")]

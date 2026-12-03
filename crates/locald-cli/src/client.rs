@@ -11,7 +11,11 @@ use crate::error::{CliError, CliResult, DaemonError};
 fn connect_to_daemon() -> Result<(UnixStream, String), DaemonError> {
     let socket_path = locald_utils::ipc::socket_path().map_err(DaemonError::from)?;
     let socket_display = socket_path.display().to_string();
-    let stream = UnixStream::connect(&socket_path).map_err(|e| match e.kind() {
+    let stream = locald_utils::ipc::connect_before(
+        &socket_path,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+    .map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => DaemonError::NotRunning {
             socket_path: socket_display.clone(),
         },
@@ -32,6 +36,16 @@ fn connect_to_daemon() -> Result<(UnixStream, String), DaemonError> {
 pub fn send_request(request: &IpcRequest) -> CliResult<IpcResponse> {
     let (mut stream, _socket_display) = connect_to_daemon()?;
     send_request_on_stream(&mut stream, request)
+}
+
+/// Bound readiness/identity probes without changing long-running operations.
+pub fn probe(request: &IpcRequest) -> CliResult<IpcResponse> {
+    let (mut stream, _) = connect_to_daemon()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    locald_utils::ipc::write_before(&mut stream, &serialize_request(request)?, deadline)?;
+    let bytes =
+        locald_utils::ipc::read_before(&mut stream, deadline, MAX_IPC_REQUEST_BYTES, false)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(target_os = "macos")]

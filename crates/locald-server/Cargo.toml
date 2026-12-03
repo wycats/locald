@@ -83,7 +83,7 @@ tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14.11"
-xpc-connection = { git = "https://github.com/dfrankland/xpc-connection-rs.git", branch = "master" }
+xpc-connection = { path = "../../vendor/xpc-connection" }
 
 [lints]
 workspace = true
