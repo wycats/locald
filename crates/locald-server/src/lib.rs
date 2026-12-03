@@ -332,10 +332,17 @@ fn take_inherited_catalog_writer_lock_fd() -> Result<Option<RawFd>> {
     Ok(Some(fd))
 }
 
-fn restart_environment(inherited_fd: RawFd, lease_fd: RawFd) -> Result<Vec<CString>> {
+fn restart_environment(
+    inherited_fd: Option<RawFd>,
+    launch_markers: &[(&str, String)],
+) -> Result<Vec<CString>> {
     let marker_name = OsStr::new(INHERITED_CATALOG_WRITER_LOCK_FD);
     let mut environment = std::env::vars_os()
-        .filter(|(name, _)| name != marker_name && name != locald_utils::daemon::LEASE_FD_ENV)
+        .filter(|(name, _)| {
+            name != marker_name
+                && name != locald_utils::daemon::LEASE_FD_ENV
+                && !launch_markers.iter().any(|(marker, _)| name == *marker)
+        })
         .map(|(name, value)| {
             let mut entry = name.as_os_str().as_bytes().to_vec();
             entry.push(b'=');
@@ -343,14 +350,15 @@ fn restart_environment(inherited_fd: RawFd, lease_fd: RawFd) -> Result<Vec<CStri
             CString::new(entry).context("environment variable contained an interior NUL")
         })
         .collect::<Result<Vec<_>>>()?;
-    environment.push(
-        CString::new(format!("{INHERITED_CATALOG_WRITER_LOCK_FD}={inherited_fd}"))
-            .context("catalog writer lock environment marker contained an interior NUL")?,
-    );
-    environment.push(CString::new(format!(
-        "{}={lease_fd}",
-        locald_utils::daemon::LEASE_FD_ENV
-    ))?);
+    if let Some(inherited_fd) = inherited_fd {
+        environment.push(
+            CString::new(format!("{INHERITED_CATALOG_WRITER_LOCK_FD}={inherited_fd}"))
+                .context("catalog writer lock environment marker contained an interior NUL")?,
+        );
+    }
+    for (name, value) in launch_markers {
+        environment.push(CString::new(format!("{name}={value}"))?);
+    }
     Ok(environment)
 }
 
@@ -366,10 +374,43 @@ pub fn run_with_preflight(
     version: String,
     preflight: impl FnOnce() -> Result<()> + Send + 'static,
 ) -> Result<()> {
-    let inherited_catalog_writer_lock_fd = take_inherited_catalog_writer_lock_fd()?;
+    run_with_runtime(foreground, version, preflight, || {
+        let crypto = locald_utils::startup::Timing::begin("startup.crypto_provider");
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        crypto.complete();
+        locald_utils::startup::measure("startup.runtime", || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(Into::into)
+        })
+    })
+}
 
-    // Idempotency check: if already running, exit successfully
-    if is_already_running() {
+/// Keep the launch supervisor in charge until synchronous runtime construction
+/// is done. Binding daemon control transfers Stop responsibility to the runtime.
+#[allow(clippy::disallowed_methods)]
+fn run_with_runtime(
+    foreground: bool,
+    version: String,
+    preflight: impl FnOnce() -> Result<()> + Send + 'static,
+    make_runtime: impl FnOnce() -> Result<tokio::runtime::Runtime>,
+) -> Result<()> {
+    let inherited_catalog_writer_lock_fd = take_inherited_catalog_writer_lock_fd()?;
+    // The old image made this descriptor inheritable for exec. Secure it before
+    // runtime threads or installation checks can spawn any helper child.
+    let inherited_catalog_writer_lock = inherited_catalog_writer_lock_fd
+        .map(|descriptor| CatalogWriterLock::acquire(Some(descriptor)))
+        .transpose()?;
+    let inherited_lease = std::env::var_os(locald_utils::daemon::LEASE_FD_ENV).is_some();
+    anyhow::ensure!(
+        foreground || !inherited_lease,
+        "a supervised daemon must remain in the foreground of its launch owner"
+    );
+
+    // A reserved launch validates its inherited lease below. An application
+    // socket probe must not delay entry into its independent control boundary.
+    if !inherited_lease && is_already_running() {
         println!("locald is already running.");
         return Ok(());
     }
@@ -394,12 +435,6 @@ pub fn run_with_preflight(
         }
     }
 
-    // Process ownership and control precede catalog/trust/helper initialization.
-    // Neither depends on the ordinary request socket becoming available.
-    let control = std::sync::Arc::new(locald_utils::daemon::Control::bind(
-        locald_utils::daemon::Lease::enter(&locald_core::storage::data_dir())?,
-    )?);
-
     // Initialize logging
     let (log_tx, _) = tokio::sync::broadcast::channel(100);
 
@@ -413,24 +448,33 @@ pub fn run_with_preflight(
         .with(broadcast_layer)
         .try_init();
 
-    // Install default crypto provider
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Log ownership and control attachment before installation checks can block.
+    let lease = locald_utils::startup::measure("startup.adopt_lease", || {
+        locald_utils::daemon::Lease::enter(&locald_core::storage::data_dir())
+    })?;
+    // Before control handoff, the supervisor can terminate and reap a candidate
+    // stuck here. No services or startup workers exist yet.
+    let runtime = make_runtime()?;
+    let control = std::sync::Arc::new(locald_utils::startup::measure(
+        "startup.bind_control",
+        || locald_utils::daemon::Control::bind(lease),
+    )?);
 
-    // Start Tokio runtime
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
     let handle = control.handle();
     #[allow(clippy::redundant_clone)] // Keep control alive until runtime shutdown.
     let startup_control = control.clone();
     let mut startup = runtime.spawn(async move {
         let progress = startup_control.handle();
         progress.stage("checking installation");
-        tokio::task::spawn_blocking(preflight)
-            .await
-            .context("installation preflight task failed")??;
+        tokio::task::spawn_blocking(move || {
+            locald_utils::startup::measure("startup.installation_preflight", preflight)
+        })
+        .await
+        .context("installation preflight task failed")??;
         progress.stage("acquiring project catalog");
-        let catalog_writer_lock = CatalogWriterLock::acquire(inherited_catalog_writer_lock_fd)?;
+        let catalog_writer_lock = locald_utils::startup::measure("startup.catalog_lock", || {
+            inherited_catalog_writer_lock.map_or_else(|| CatalogWriterLock::acquire(None), Ok)
+        })?;
         Box::pin(async_main(
             version,
             log_tx,
@@ -694,6 +738,7 @@ async fn async_main(
     );
 
     progress.stage("loading configuration");
+    let configuration_timing = locald_utils::startup::Timing::begin("startup.configuration");
     // Load configuration
     let config = crate::config_loader::ConfigLoader::load()
         .await
@@ -702,6 +747,7 @@ async fn async_main(
             warn!("Failed to load global config: {e}. Using defaults.");
             locald_core::config::GlobalConfig::default()
         });
+    configuration_timing.complete();
 
     let http_port_override = std::env::var_os("LOCALD_HTTP_PORT");
     let https_port_override = std::env::var_os("LOCALD_HTTPS_PORT");
@@ -727,94 +773,147 @@ async fn async_main(
     #[cfg(target_os = "macos")]
     if !config.server.is_sandbox() {
         progress.stage("checking privileged helper");
-        let helper_probe = helper_client::probe_helper().await;
+        let helper_probe = locald_utils::startup::measure_async(
+            "startup.helper_probe",
+            helper_client::probe_helper(),
+        )
+        .await;
         progress.stage("checking HTTPS trust");
         validate_macos_standard_preflight(locald_utils::cert::is_ca_trusted(), helper_probe)?;
     }
 
     progress.stage("loading project catalog");
+    let (manager, notify_path) = Box::pin(locald_utils::startup::measure_async(
+        "startup.catalog",
+        async {
+            // The notify socket must be sandbox-aware (tests and parallel sandboxes), otherwise
+            // multiple daemon instances will contend for the same fixed path.
+            let notify_path = locald_utils::ipc::socket_path()
+                .map(|p| p.with_file_name("locald-notify.sock"))
+                .unwrap_or_else(|_| PathBuf::from("/tmp/locald-notify.sock"));
 
-    // The notify socket must be sandbox-aware (tests and parallel sandboxes), otherwise
-    // multiple daemon instances will contend for the same fixed path.
-    let notify_path = locald_utils::ipc::socket_path()
-        .map(|p| p.with_file_name("locald-notify.sock"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/locald-notify.sock"));
+            let state_manager = std::sync::Arc::new(locald_utils::startup::measure(
+                "catalog.state_manager",
+                || crate::state::StateManager::new().context("Failed to initialize state manager"),
+            )?);
 
-    let state_manager = std::sync::Arc::new(
-        crate::state::StateManager::new().context("Failed to initialize state manager")?,
-    );
+            let catalog_path = locald_core::registry::Registry::path();
+            let catalog_publication_journal =
+                catalog_publication::CatalogPublicationJournal::for_catalog_path(&catalog_path)
+                    .context("Failed to locate catalog publication recovery authority")?;
+            progress.stage("loading catalog publication journal");
+            let catalog_publication_preflight =
+                locald_utils::startup::measure_async("catalog.publication_journal", async {
+                    catalog_publication_journal
+                        .load(&catalog_path)
+                        .await
+                        .context("Failed to preflight catalog publication recovery authority")
+                })
+                .await?;
+            progress.stage("loading lifecycle journal");
+            let lifecycle_preflight =
+                locald_utils::startup::measure_async("catalog.lifecycle_journal", async {
+                    lifecycle_transaction::LifecycleJournal::at(&locald_core::storage::data_dir())
+                        .preflight()
+                        .await
+                        .context("Failed to preflight lifecycle recovery authority")
+                })
+                .await?;
+            progress.stage("loading project registry");
+            let registry = locald_utils::startup::measure_async("catalog.registry", async {
+                let catalog_exists = path_entry_exists(&catalog_path).await.with_context(|| {
+                    format!(
+                        "Failed to inspect project identity catalog `{}`",
+                        catalog_path.display()
+                    )
+                })?;
+                let startup_authority = select_startup_catalog_authority(
+                    &catalog_path,
+                    catalog_exists,
+                    catalog_publication_preflight.as_ref(),
+                    &lifecycle_preflight,
+                )?;
+                let registry = match startup_authority.recovery_catalog {
+                    Some(catalog) => catalog,
+                    None => locald_core::registry::Registry::load_for_lifecycle_recovery(
+                        startup_authority.allow_legacy_bootstrap,
+                    )
+                    .await
+                    .context("Failed to initialize project identity catalog")?,
+                };
+                Ok::<_, anyhow::Error>(std::sync::Arc::new(tokio::sync::Mutex::new(registry)))
+            })
+            .await?;
 
-    let catalog_path = locald_core::registry::Registry::path();
-    let catalog_publication_journal =
-        catalog_publication::CatalogPublicationJournal::for_catalog_path(&catalog_path)
-            .context("Failed to locate catalog publication recovery authority")?;
-    let catalog_publication_preflight = catalog_publication_journal
-        .load(&catalog_path)
-        .await
-        .context("Failed to preflight catalog publication recovery authority")?;
-    let lifecycle_preflight =
-        lifecycle_transaction::LifecycleJournal::at(&locald_core::storage::data_dir())
-            .preflight()
-            .await
-            .context("Failed to preflight lifecycle recovery authority")?;
-    let catalog_exists = path_entry_exists(&catalog_path).await.with_context(|| {
-        format!(
-            "Failed to inspect project identity catalog `{}`",
-            catalog_path.display()
-        )
-    })?;
-    let startup_authority = select_startup_catalog_authority(
-        &catalog_path,
-        catalog_exists,
-        catalog_publication_preflight.as_ref(),
-        &lifecycle_preflight,
-    )?;
-    let registry = match startup_authority.recovery_catalog {
-        Some(catalog) => catalog,
-        None => locald_core::registry::Registry::load_for_lifecycle_recovery(
-            startup_authority.allow_legacy_bootstrap,
-        )
-        .await
-        .context("Failed to initialize project identity catalog")?,
-    };
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+            progress.stage("loading project attachments");
+            let attachments = locald_utils::startup::measure_async("catalog.attachments", async {
+                let mut attachment_store = locald_core::attachments::AttachmentStore::new(
+                    locald_core::attachments::AttachmentStore::path(),
+                );
+                load_attachment_store_for_lifecycle_recovery(
+                    &mut attachment_store,
+                    &lifecycle_preflight,
+                )
+                .await
+                .context("Failed to initialize lifecycle compatibility state")?;
+                Ok::<_, anyhow::Error>(std::sync::Arc::new(tokio::sync::Mutex::new(
+                    attachment_store,
+                )))
+            })
+            .await?;
 
-    let mut attachment_store = locald_core::attachments::AttachmentStore::new(
-        locald_core::attachments::AttachmentStore::path(),
-    );
-    load_attachment_store_for_lifecycle_recovery(&mut attachment_store, &lifecycle_preflight)
-        .await
-        .context("Failed to initialize lifecycle compatibility state")?;
-    let attachments = std::sync::Arc::new(tokio::sync::Mutex::new(attachment_store));
-
-    let mut manager = ProcessManager::new(
-        notify_path.clone(),
-        state_manager,
-        registry,
-        attachments,
-        Some(log_tx),
-    )?;
-    if config.server.is_sandbox() {
-        manager.use_sandbox_host_set_writer();
-    }
-    progress.stage("recovering catalog and host publication");
-    manager
-        .recover_catalog_publication_state()
-        .await
-        .context("Failed to recover catalog, domain, and hosts publication")?;
-    progress.stage("recovering lifecycle policy");
-    manager
-        .recover_and_migrate_lifecycle_state()
-        .await
-        .context("Failed to recover or migrate lifecycle authority")?;
-    manager
-        .migrate_catalog_schema_if_needed()
-        .await
-        .context("Failed to migrate the project catalog schema")?;
-    manager
-        .hydrate_publisher_availability_state()
-        .await
-        .context("Failed to hydrate published endpoint availability policy")?;
+            progress.stage("constructing service manager");
+            let mut manager = locald_utils::startup::measure("catalog.manager", || {
+                ProcessManager::new(
+                    notify_path.clone(),
+                    state_manager,
+                    registry,
+                    attachments,
+                    Some(log_tx),
+                )
+            })?;
+            if config.server.is_sandbox() {
+                manager.use_sandbox_host_set_writer();
+            }
+            progress.stage("recovering catalog and host publication");
+            locald_utils::startup::measure_async("catalog.publication_recovery", async {
+                manager
+                    .recover_catalog_publication_state()
+                    .await
+                    .context("Failed to recover catalog, domain, and hosts publication")
+            })
+            .await?;
+            progress.stage("recovering lifecycle policy");
+            Box::pin(locald_utils::startup::measure_async(
+                "catalog.lifecycle_migration",
+                async {
+                    manager
+                        .recover_and_migrate_lifecycle_state()
+                        .await
+                        .context("Failed to recover or migrate lifecycle authority")
+                },
+            ))
+            .await?;
+            progress.stage("migrating project registry schema");
+            locald_utils::startup::measure_async("catalog.schema_migration", async {
+                manager
+                    .migrate_catalog_schema_if_needed()
+                    .await
+                    .context("Failed to migrate the project catalog schema")
+            })
+            .await?;
+            progress.stage("loading published endpoint availability");
+            locald_utils::startup::measure_async("catalog.availability", async {
+                manager
+                    .hydrate_publisher_availability_state()
+                    .await
+                    .context("Failed to hydrate published endpoint availability policy")
+            })
+            .await?;
+            Ok::<_, anyhow::Error>((manager, notify_path))
+        },
+    ))
+    .await?;
     manager.spawn_metrics_collector();
 
     // Initialize ContainerManager
@@ -859,24 +958,35 @@ async fn async_main(
     // could launch new processes. Availability-policy convergence happens in
     // the background once IPC is online.
     progress.stage("reconciling previous runtime");
-    let restore_plan = manager
-        .reconcile_stale_runtime_state()
-        .await
-        .context("Failed to reconcile daemon runtime state")?;
-    // Renew still-live process-owned compatibility demands before the first
-    // availability sweep. Revalidation is passive and therefore preserves a
-    // user pause while preventing daemon downtime from expiring a live owner.
-    manager
-        .reconcile_legacy_attachment_owners()
-        .await
-        .context("Failed to reconcile legacy lifecycle owners")?;
+    let restore_plan = Box::pin(locald_utils::startup::measure_async(
+        "startup.runtime_recovery",
+        async {
+            let restore_plan = manager
+                .reconcile_stale_runtime_state()
+                .await
+                .context("Failed to reconcile daemon runtime state")?;
+            // Renew still-live process-owned compatibility demands before the first
+            // availability sweep. Revalidation is passive and therefore preserves a
+            // user pause while preventing daemon downtime from expiring a live owner.
+            manager
+                .reconcile_legacy_attachment_owners()
+                .await
+                .context("Failed to reconcile legacy lifecycle owners")?;
+            Ok::<_, anyhow::Error>(restore_plan)
+        },
+    ))
+    .await?;
 
     progress.stage("loading HTTPS certificates");
+
     // Initialize CertManager
     let certificate_domains = manager.domain_index();
-    let cert_manager = match locald_utils::cert::CertManager::new(move |server_name| {
-        tls::owned_server_name(&certificate_domains, server_name)
-    })
+    let cert_manager = match locald_utils::startup::measure_async(
+        "startup.certificates",
+        locald_utils::cert::CertManager::new(move |server_name| {
+            tls::owned_server_name(&certificate_domains, server_name)
+        }),
+    )
     .await
     {
         Ok(cm) => Some(std::sync::Arc::new(cm)),
@@ -905,7 +1015,8 @@ async fn async_main(
     // Bind HTTP
     let listener_http = if let Some(port) = http_port_override {
         info!("Binding HTTP to configured port: {}", port);
-        match proxy.bind_http(port).await {
+        match locald_utils::startup::measure_async("startup.bind_http", proxy.bind_http(port)).await
+        {
             Ok(l) => Some(l),
             Err(e) => {
                 error!("Failed to bind configured port {}: {}", port, e);
@@ -914,11 +1025,17 @@ async fn async_main(
         }
     } else if config.server.is_sandbox() {
         // Sandbox mode: use high ports, best-effort
-        match proxy.bind_http(8080).await {
+        match locald_utils::startup::measure_async("startup.bind_http", proxy.bind_http(8080)).await
+        {
             Ok(l) => Some(l),
             Err(e) => {
                 warn!("Failed to bind port 8080: {e}. Trying 8081...");
-                match proxy.bind_http(8081).await {
+                match locald_utils::startup::measure_async(
+                    "startup.bind_http",
+                    proxy.bind_http(8081),
+                )
+                .await
+                {
                     Ok(l) => Some(l),
                     Err(e) => {
                         error!("Failed to bind port 8081: {e}. Proxy disabled.");
@@ -931,7 +1048,7 @@ async fn async_main(
         // Standard mode: bind privileged port 80.
         // On macOS, the helper binds as root and passes the FD via XPC.
         // On Linux, the shim binds as root and passes the FD via SCM_RIGHTS.
-        match proxy.bind_http(80).await {
+        match locald_utils::startup::measure_async("startup.bind_http", proxy.bind_http(80)).await {
             Ok(l) => Some(l),
             Err(e) => {
                 error!(
@@ -958,7 +1075,9 @@ async fn async_main(
         None
     } else if let Some(port) = https_port_override {
         info!("Binding HTTPS to configured port: {}", port);
-        match proxy.bind_https(port).await {
+        match locald_utils::startup::measure_async("startup.bind_https", proxy.bind_https(port))
+            .await
+        {
             Ok(l) => Some(l),
             Err(e) => {
                 error!("Failed to bind configured port {}: {}", port, e);
@@ -967,7 +1086,9 @@ async fn async_main(
         }
     } else if config.server.is_sandbox() {
         // Sandbox mode: use high ports, best-effort
-        match proxy.bind_https(8443).await {
+        match locald_utils::startup::measure_async("startup.bind_https", proxy.bind_https(8443))
+            .await
+        {
             Ok(l) => Some(l),
             Err(e) => {
                 error!("Failed to bind port 8443: {e}. HTTPS disabled.");
@@ -976,7 +1097,9 @@ async fn async_main(
         }
     } else {
         // Standard mode: bind privileged port 443.
-        match proxy.bind_https(443).await {
+        match locald_utils::startup::measure_async("startup.bind_https", proxy.bind_https(443))
+            .await
+        {
             Ok(l) => Some(l),
             Err(e) => {
                 error!(
@@ -996,9 +1119,11 @@ async fn async_main(
             .map(|address| address.port())
             .unwrap_or(8443)
     });
-    manager
-        .validate_published_origins_for_https_listener(advertised_https_port)
-        .await?;
+    locald_utils::startup::measure_async(
+        "startup.validate_origins",
+        manager.validate_published_origins_for_https_listener(advertised_https_port),
+    )
+    .await?;
 
     // Publish listener identity only after every durable published origin has
     // been validated against the complete bound listener set.
@@ -1071,7 +1196,12 @@ async fn async_main(
                 let dispatcher = std::sync::Arc::new(publisher_dispatch::PublisherDispatcher::new(
                     manager.clone(),
                 ));
-                match publisher_transport::PublisherSocketServer::bind(config, dispatcher).await {
+                match locald_utils::startup::measure_async(
+                    "startup.bind_publisher",
+                    publisher_transport::PublisherSocketServer::bind(config, dispatcher),
+                )
+                .await
+                {
                     Ok(server) => {
                         let protocol_info =
                             publisher_authority.protocol_info(publisher_socket).await;
@@ -1208,6 +1338,9 @@ async fn async_main(
         ipc_handle.abort();
         let _ = ipc_handle.await;
     }
+    // An already-accepted connection can still be waiting to start its run.
+    // Close admission before draining; retained tasks must finish before exec.
+    container_manager.begin_shutdown();
     // Retire publisher authority before waiting for accepted publisher
     // connections. This wakes readiness/preparation waiters and prevents a
     // request already admitted by the socket from committing after shutdown.
@@ -1221,8 +1354,34 @@ async fn async_main(
     let _ = publisher_projection_handle.await;
 
     info!("Stopping all services...");
-    if let Err(e) = manager.shutdown().await {
-        warn!("Error shutting down services: {e}");
+    loop {
+        // Subscribe before attempting cleanup so an explicit retry cannot get
+        // lost between a failed attempt and the wait below. Retain the manager,
+        // catalog and lifecycle lease while any app's exit remains unconfirmed.
+        let retry = progress.next_stop_request();
+        let (services, containers) = tokio::join!(
+            locald_utils::startup::measure_async("shutdown.managed_services", manager.shutdown()),
+            locald_utils::startup::measure_async(
+                "shutdown.ad_hoc_containers",
+                container_manager.shutdown()
+            ),
+        );
+        let shutdown = match (services, containers) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(services), Err(containers)) => Err(services.context(format!(
+                "ad hoc container shutdown also incomplete: {containers:#}"
+            ))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+        match shutdown {
+            Ok(()) => break,
+            Err(error) => {
+                progress.shutdown_blocked();
+                error!(error = %error,
+                    "App shutdown is incomplete. locald is retaining ownership and will not restart. Resolve the reported error, then run `locald server shutdown` to retry.");
+                retry.await;
+            }
+        }
     }
 
     if let Ok(path) = locald_utils::ipc::socket_path() {
@@ -1256,16 +1415,26 @@ async fn async_main(
                 std::time::Instant::now() + std::time::Duration::from_secs(5),
             )?;
         progress.restart_unless_stopping(|| {
-        let lease_fd = control.prepare_exec()?;
-        let environment = match restart_environment(inherited_fd, lease_fd) {
+        let transfer = locald_utils::startup::measure(
+            "restart.return_to_supervisor", || control.exec_environment_with_catalog(std::os::fd::AsFd::as_fd(&catalog_writer_lock.file))
+        )?;
+        // A supervised replacement must regain catalog access only after it
+        // takes control. An older image that ignores the handoff cannot start
+        // apps while its supervisor still has raw termination authority.
+        let inherited_catalog = (!transfer.catalog_retained_by_supervisor).then_some(inherited_fd);
+        let environment = match restart_environment(inherited_catalog, &transfer.markers) {
             Ok(environment) => environment,
             Err(error) => {
-                control.cancel_exec()?;
+                if let Err(restore) = control.cancel_exec() {
+                    return Err(error.context(format!("also failed to restore launch descriptors: {restore:#}")));
+                }
                 return Err(error);
             }
         };
-        if let Err(error) = catalog_writer_lock.prepare_for_exec() {
-            control.cancel_exec()?;
+        if inherited_catalog.is_some() && let Err(error) = catalog_writer_lock.prepare_for_exec() {
+            if let Err(restore) = control.cancel_exec() {
+                return Err(error.context(format!("also failed to restore launch descriptors: {restore:#}")));
+            }
             return Err(error);
         }
         let err = execve(&exe, &argv, &environment)
@@ -1276,7 +1445,9 @@ async fn async_main(
                 "Failed to restore catalog writer lock descriptor after exec error: {restore_error}"
             );
         }
-        control.cancel_exec()?;
+        if let Err(restore) = control.cancel_exec() {
+            return Err(anyhow::Error::new(err).context(format!("also failed to restore launch descriptors: {restore:#}")));
+        }
         error!("Failed to exec: {}", err);
         Err(err.into())
         })?;
@@ -1620,7 +1791,12 @@ mod catalog_writer_lock_tests {
 
     #[test]
     fn restart_environment_contains_one_private_lock_marker() {
-        let environment = restart_environment(42, 43).expect("build restart environment");
+        let launch_markers = [
+            (locald_utils::daemon::LEASE_FD_ENV, "43".to_owned()),
+            ("LOCALD_INTERNAL_DAEMON_LAUNCH", "44:launch".to_owned()),
+        ];
+        let environment =
+            restart_environment(Some(42), &launch_markers).expect("build restart environment");
         let prefix = format!("{INHERITED_CATALOG_WRITER_LOCK_FD}=");
         let markers: Vec<_> = environment
             .iter()
@@ -1629,6 +1805,29 @@ mod catalog_writer_lock_tests {
             .collect();
 
         assert_eq!(markers, vec![format!("{prefix}42")]);
+        for (name, value) in launch_markers {
+            let prefix = format!("{name}=");
+            let markers: Vec<_> = environment
+                .iter()
+                .filter_map(|entry| entry.to_str().ok())
+                .filter(|entry| entry.starts_with(&prefix))
+                .collect();
+            assert_eq!(markers, vec![format!("{prefix}{value}")]);
+        }
+    }
+
+    #[test]
+    fn supervised_restart_does_not_grant_the_replacement_catalog_access() {
+        let launch_markers = [(locald_utils::daemon::LEASE_FD_ENV, "43".to_owned())];
+        let environment = restart_environment(None, &launch_markers).unwrap();
+        let prefix = format!("{INHERITED_CATALOG_WRITER_LOCK_FD}=");
+        assert!(
+            environment
+                .iter()
+                .all(|entry| !entry.to_bytes().starts_with(prefix.as_bytes()))
+        );
+        assert!(environment.iter().any(|entry| entry.to_bytes()
+            == format!("{}=43", locald_utils::daemon::LEASE_FD_ENV).as_bytes()));
     }
 }
 
@@ -2061,6 +2260,298 @@ mod native_startup_control_tests {
     use locald_utils::daemon::{self, Observation};
     use std::time::{Duration, Instant};
 
+    // Only an explicitly selected subprocess enters this fixture. It first
+    // reserves both locks, then really execs so the inherited flags match a
+    // daemon restart without changing descriptors in the parallel test runner.
+    #[test]
+    #[allow(unsafe_code, clippy::disallowed_methods)]
+    fn inherited_catalog_preflight_fixture() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let Ok(phase) = std::env::var("LOCALD_TEST_INHERITED_CATALOG") else {
+            return;
+        };
+        // Bound the fixture independently if the parent test is interrupted.
+        unsafe { nix::libc::alarm(30) };
+        if phase == "reserve" {
+            let data = locald_core::storage::data_dir();
+            let lease = daemon::Lease::reserve(&data).unwrap().unwrap();
+            let catalog =
+                super::CatalogWriterLock::acquire_at(&data.join("catalog.writer.lock")).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "native_startup_control_tests::inherited_catalog_preflight_fixture",
+                    "--nocapture",
+                ])
+                .env("LOCALD_TEST_INHERITED_CATALOG", "preflight");
+            let _descriptors = locald_utils::process_spawn::ProcessSpawnBarrier::global()
+                .enter_descriptor_acquisition_before(Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            command
+                .env(
+                    daemon::LEASE_FD_ENV,
+                    lease.prepare_exec().unwrap().to_string(),
+                )
+                .env(
+                    super::INHERITED_CATALOG_WRITER_LOCK_FD,
+                    catalog.prepare_for_exec().unwrap().to_string(),
+                );
+            let error = command.exec();
+            lease.cancel_exec().unwrap();
+            catalog.cancel_exec().unwrap();
+            panic!("exec inherited-catalog fixture: {error}");
+        }
+        assert_eq!(phase, "preflight");
+        super::run_with_preflight(true, "inherited-catalog-test".into(), || {
+            let path = std::env::var_os("LOCALD_TEST_HELPER_LIFETIME").unwrap();
+            let mut lifetime = UnixStream::connect(std::path::PathBuf::from(path))?;
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("8")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(OwnedFd::from(lifetime.try_clone()?)))
+                .stderr(Stdio::null())
+                .env_clear();
+            let mut helper = locald_utils::process_spawn::ProcessSpawnBarrier::global()
+                .spawn_std_command(&mut command)?;
+            drop(command);
+            lifetime.write_all(b"started\n")?;
+            drop(lifetime);
+            // Only the helper now owns the connection's write end. Its EOF
+            // proves normal helper exit without signalling a PID from a file.
+            let _ = helper.wait();
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn inherited_catalog_is_secured_before_preflight_spawns_a_child() {
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::net::UnixListener;
+
+        struct OwnedDaemon(std::process::Child);
+        impl Drop for OwnedDaemon {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while self.0.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+
+        let root = tempfile::Builder::new()
+            .prefix("ld-inherit-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let data_home = root.path().join("data");
+        let data = data_home.join("locald");
+        let socket = root.path().join("ipc.sock");
+        let lifetime_path = root.path().join("helper.sock");
+        let lifetime = UnixListener::bind(&lifetime_path).unwrap();
+        lifetime.set_nonblocking(true).unwrap();
+        let log = std::fs::File::create(root.path().join("startup.log")).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "native_startup_control_tests::inherited_catalog_preflight_fixture",
+                "--nocapture",
+            ])
+            .env("LOCALD_TEST_INHERITED_CATALOG", "reserve")
+            .env("LOCALD_TEST_HELPER_LIFETIME", &lifetime_path)
+            .env("LOCALD_SANDBOX_ACTIVE", "1")
+            .env("LOCALD_SOCKET", &socket)
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env_remove(daemon::LEASE_FD_ENV)
+            .env_remove("LOCALD_INTERNAL_DAEMON_LAUNCH")
+            .env_remove(super::INHERITED_CATALOG_WRITER_LOCK_FD)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let mut daemon = OwnedDaemon(
+            locald_utils::process_spawn::ProcessSpawnBarrier::global()
+                .spawn_std_command(&mut command)
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut helper_lifetime = loop {
+            match lifetime.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => panic!("accept helper lifetime: {error}"),
+            }
+            assert!(
+                daemon.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "fixture did not spawn its helper: {}",
+                std::fs::read_to_string(root.path().join("startup.log")).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // macOS can inherit O_NONBLOCK from the listener. A read timeout does
+        // not clear that flag; establish blocking mode before bounded reads.
+        helper_lifetime.set_nonblocking(false).unwrap();
+        helper_lifetime
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut started = [0; 8];
+        helper_lifetime.read_exact(&mut started).unwrap();
+        assert_eq!(&started, b"started\n");
+        let uid = nix::unistd::geteuid().as_raw();
+        let Observation::Present(observed) = daemon::observe(&data, uid).unwrap() else {
+            panic!("fixture does not own lifecycle control");
+        };
+        assert_eq!(observed.pid, daemon.0.id());
+        assert!(!observed.ready && !socket.exists());
+
+        // Keep results until the helper exits so even a regression leaves no
+        // deliberately orphaned long-running test process behind.
+        let stopped = daemon::stop(&data, uid, Duration::from_secs(3));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let daemon_exit = loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "fixture did not exit after Stop");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let catalog = super::CatalogWriterLock::acquire_at(&data.join("catalog.writer.lock"));
+        helper_lifetime
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let mut byte = [0];
+        let helper_before_exit = helper_lifetime.read(&mut byte);
+        let still_running = matches!(
+            &helper_before_exit,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        );
+        helper_lifetime
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let helper_exit = helper_lifetime.read(&mut byte);
+        assert!(
+            matches!(helper_exit, Ok(0)),
+            "helper must exit normally within the read deadline: {helper_exit:?}; \
+             earlier helper observation: {helper_before_exit:?}; Stop result: {stopped:?}"
+        );
+
+        assert!(
+            stopped.unwrap(),
+            "Stop confirms both ownership locks released"
+        );
+        assert!(daemon_exit.success());
+        assert!(
+            still_running,
+            "the helper must outlive the daemon and catalog acquisition: {helper_before_exit:?}"
+        );
+        drop(catalog.expect("preflight helper must not inherit the catalog writer lock"));
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn runtime_construction_fixture() {
+        if std::env::var_os("LOCALD_TEST_BLOCK_RUNTIME").is_none() {
+            return;
+        }
+        // A second, process-owned bound also ends the fixture if its test dies.
+        unsafe { nix::libc::alarm(30) };
+        super::run_with_runtime(
+            true,
+            "blocked-runtime-test".into(),
+            || Ok(()),
+            || {
+                let _timing = locald_utils::startup::Timing::begin("fixture.runtime_construction");
+                loop {
+                    std::thread::park();
+                }
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn supervisor_can_stop_a_launch_stuck_constructing_its_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::Builder::new()
+            .prefix("ld-runtime-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let data = root.path().join("data/locald");
+        let wrapper = root.path().join("candidate");
+        let quote = |path: &std::path::Path| {
+            format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+        };
+        std::fs::write(&wrapper, format!(
+            "#!/bin/sh\nexport LOCALD_TEST_BLOCK_RUNTIME=1 LOCALD_SANDBOX_ACTIVE=1\nexport XDG_DATA_HOME={} XDG_CONFIG_HOME={} LOCALD_SOCKET={}\nexec {} --exact native_startup_control_tests::runtime_construction_fixture --nocapture\n",
+            quote(&root.path().join("data")), quote(&root.path().join("config")),
+            quote(&root.path().join("ipc.sock")), quote(&std::env::current_exe().unwrap()),
+        )).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut attempt = daemon::launch(&data, &wrapper).unwrap().unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let observed = loop {
+            let log = std::fs::read_to_string(attempt.log()).unwrap_or_default();
+            if log.contains("fixture.runtime_construction")
+                && let Ok(Observation::Present(status)) = daemon::observe(&data, uid)
+            {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = daemon::stop(&data, uid, Duration::from_secs(3));
+                panic!("runtime fixture did not enter: {log}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(observed.supervisor.is_some());
+        assert!(!observed.ready);
+        assert_eq!(observed.instance, attempt.id());
+        assert!(daemon::launch(&data, &wrapper).unwrap().is_none());
+        assert!(daemon::stop(&data, uid, Duration::from_secs(3)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(outcome) = attempt.try_outcome().unwrap() {
+                assert_eq!(outcome, daemon::LaunchOutcome::Stopped);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "supervisor did not reap its candidate"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let retained = std::fs::read_to_string(attempt.log()).unwrap();
+        let operations: Vec<_> = retained
+            .lines()
+            .filter(|line| line.contains("fixture.runtime_construction"))
+            .collect();
+        assert_eq!(operations.len(), 1, "{retained}");
+        assert!(!operations[0].contains("return"));
+        assert!(!root.path().join("ipc.sock").exists());
+        assert!(matches!(
+            daemon::observe(&data, uid).unwrap(),
+            Observation::Absent
+        ));
+        let replacement = daemon::Lease::reserve(&data)
+            .unwrap()
+            .expect("reaped launch releases ownership");
+        drop(replacement);
+    }
+
     // Runs only in the explicitly isolated subprocess below. The permanently
     // blocked native worker models the XPC cleanup boundary, not an async sleep.
     #[test]
@@ -2115,6 +2606,9 @@ mod native_startup_control_tests {
         let observed = loop {
             if let Ok(Observation::Present(status)) = daemon::observe(&data, uid)
                 && status.stage == "checking installation"
+                && std::fs::read_to_string(root.path().join("startup.log"))
+                    .unwrap_or_default()
+                    .contains("startup.installation_preflight")
             {
                 break status;
             }
@@ -2166,5 +2660,17 @@ mod native_startup_control_tests {
             daemon::observe(&data, uid).unwrap(),
             Observation::Absent
         ));
+        let retained = std::fs::read_to_string(root.path().join("startup.log")).unwrap();
+        let preflight_records: Vec<_> = retained
+            .lines()
+            .filter(|line| line.contains("startup.installation_preflight"))
+            .collect();
+        assert_eq!(preflight_records.len(), 1, "{retained}");
+        assert!(preflight_records[0].contains("operation_id"), "{retained}");
+        assert!(preflight_records[0].contains("invocation_id"), "{retained}");
+        assert!(
+            !preflight_records[0].contains("return"),
+            "a terminated blocked worker must not claim its operation returned: {retained}"
+        );
     }
 }

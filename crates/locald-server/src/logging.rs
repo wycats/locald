@@ -16,6 +16,11 @@ where
     S: Subscriber,
 {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        // Startup diagnostics retain their structured fields in the launch log.
+        // Flattening them into app logs loses those fields and produces noise.
+        if event.metadata().target() == "locald_startup" {
+            return;
+        }
         let mut visitor = MessageVisitor::new();
         event.record(&mut visitor);
 
@@ -36,6 +41,27 @@ where
 
         // Ignore errors (no receivers)
         let _ = self.sender.send(entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn startup_diagnostics_do_not_replace_or_pollute_application_logs() {
+        let (sender, mut receiver) = tokio::sync::broadcast::channel(8);
+        let subscriber = tracing_subscriber::registry().with(BroadcastLayer { sender });
+        tracing::subscriber::with_default(subscriber, || {
+            let timing = locald_utils::startup::Timing::begin("fixture.operation");
+            tracing::info!("ordinary daemon message");
+            timing.complete();
+        });
+        let entry = receiver.try_recv().unwrap();
+        assert_eq!(entry.service, "locald");
+        assert_eq!(entry.message, "ordinary daemon message");
+        assert!(receiver.try_recv().is_err());
     }
 }
 

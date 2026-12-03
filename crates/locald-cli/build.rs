@@ -15,6 +15,10 @@ fn main() {
     println!("cargo:rerun-if-changed=../locald-server/src");
     println!("cargo:rerun-if-changed=../locald-builder/src");
     println!("cargo:rerun-if-changed=../locald-core/src");
+    // Embedded launchers also compile this code. Rebuild them when lifecycle
+    // control changes, even when the agent's own entry point is unchanged.
+    println!("cargo:rerun-if-changed=../locald-utils/src");
+    println!("cargo:rerun-if-changed=../locald-utils/Cargo.toml");
 
     // Build locald-shim only when targeting Linux
     // We use CARGO_CFG_TARGET_OS to check the target (not host) OS.

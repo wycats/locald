@@ -183,6 +183,54 @@ impl ExecController {
         }
     }
 
+    async fn cleanup_containment(&self) -> Result<()> {
+        if let Some(cgroup_path) = self.cgroup_path.as_deref() {
+            let shim_path = locald_utils::shim::find_privileged()
+                .context("could not locate privileged shim for cgroup cleanup")?
+                .context(
+                    "cgroup cleanup is unconfirmed: privileged locald-shim is not configured",
+                )?;
+            Self::cleanup_cgroup(&shim_path, cgroup_path)
+                .await
+                .with_context(|| format!("cgroup cleanup failed for service {}", self.id))?;
+        }
+        if let Some(container_id) = &self.container_id {
+            // Host processes also have a tracking ID. Their owned process and
+            // group were confirmed above. A bundle's shim exit, however, does
+            // not independently establish that its container is gone; the
+            // legacy stop_shim_container method only logs and returns Ok.
+            anyhow::ensure!(
+                self.bundle_dir.is_none(),
+                "container cleanup is unconfirmed for service {} ({}); retaining ownership because container-exit verification is unavailable",
+                self.id,
+                container_id
+            );
+        }
+        Ok(())
+    }
+
+    async fn cleanup_cgroup(shim_path: &std::path::Path, cgroup_path: &str) -> Result<()> {
+        let mut command = locald_utils::shim::tokio_command(shim_path);
+        command
+            .arg("admin")
+            .arg("cgroup")
+            .arg("kill")
+            .arg("--path")
+            .arg(cgroup_path);
+        let mut child = locald_utils::process_spawn::ProcessSpawnBarrier::global()
+            .spawn_tokio_command(&mut command)
+            .context("could not start cgroup cleanup")?;
+        let status = child
+            .wait()
+            .await
+            .context("could not confirm cgroup cleanup")?;
+        anyhow::ensure!(
+            status.success(),
+            "cgroup cleanup exited with status {status}"
+        );
+        Ok(())
+    }
+
     async fn adopt_spawned_process<F>(
         &mut self,
         spawned: SpawnedProcess,
@@ -497,62 +545,14 @@ impl ServiceController for ExecController {
                     }
                 }
             }
-            Ok(())
+            // The process group is gone, but containment cleanup can still
+            // fail. Keep every controller handle until that also succeeds.
+            self.cleanup_containment().await
         }
         .await;
         if let Err(error) = cleanup_result {
             self.child = child.map(StdMutex::new);
             return Err(error);
-        }
-
-        // Phase 99: after graceful termination, ensure no leaked subprocesses remain by
-        // killing the whole cgroup subtree.
-        if let Some(cgroup_path) = self.cgroup_path.as_deref() {
-            match locald_utils::shim::find_privileged() {
-                Ok(Some(shim_path)) => {
-                    let mut command = locald_utils::shim::tokio_command(&shim_path);
-                    command
-                        .arg("admin")
-                        .arg("cgroup")
-                        .arg("kill")
-                        .arg("--path")
-                        .arg(cgroup_path);
-                    let status = match locald_utils::process_spawn::ProcessSpawnBarrier::global()
-                        .spawn_tokio_command(&mut command)
-                    {
-                        Ok(mut child) => child.wait().await,
-                        Err(error) => Err(error),
-                    };
-
-                    match status {
-                        Ok(status) if status.success() => {}
-                        Ok(status) => {
-                            warn!(
-                                "Cgroup cleanup failed for {}: locald-shim exited with status {status}",
-                                self.id
-                            );
-                        }
-                        Err(e) => {
-                            warn!("Cgroup cleanup failed for {}: {e}", self.id);
-                        }
-                    }
-                }
-                Ok(None) => {
-                    warn!(
-                        "Skipping cgroup cleanup for {}: privileged locald-shim not configured. Run sudo locald admin setup",
-                        self.id
-                    );
-                }
-                Err(e) => {
-                    warn!("Skipping cgroup cleanup for {}: {e}", self.id);
-                }
-            }
-        }
-
-        if let Some(container_id) = &self.container_id {
-            if let Err(e) = self.runtime.stop_shim_container(container_id) {
-                warn!("Cleanup warning: {:#}", e);
-            }
         }
 
         self.pty_master = None;
@@ -765,6 +765,65 @@ mod tests {
             ExecController::escalation_signal_after_timeout(Signal::SIGTERM),
             Some(Signal::SIGKILL)
         );
+    }
+
+    #[tokio::test]
+    async fn cgroup_cleanup_reports_execution_and_exit_failures() {
+        let exit_error = ExecController::cleanup_cgroup(
+            std::path::Path::new("/usr/bin/false"),
+            "/unused-by-failing-cleanup-fixture",
+        )
+        .await
+        .expect_err("unsuccessful cleanup must not count as stopped");
+        assert!(exit_error.to_string().contains("exited with status"));
+
+        let dir = tempdir().expect("create absent-cleanup fixture directory");
+        let spawn_error = ExecController::cleanup_cgroup(
+            &dir.path().join("missing-cleanup-command"),
+            "/unused-by-failing-cleanup-fixture",
+        )
+        .await
+        .expect_err("unstarted cleanup must not count as stopped");
+        assert!(spawn_error.to_string().contains("could not start"));
+    }
+
+    #[tokio::test]
+    async fn unverified_container_cleanup_retains_controller_ownership() {
+        let dir = tempdir().expect("create unverified-container fixture directory");
+        let mut controller = ExecController::new(
+            "unverified-container:web".to_owned(),
+            ProcessRuntime::new(dir.path().join("notify.sock")),
+            ServiceConfig::Typed(TypedServiceConfig::Worker(WorkerServiceConfig {
+                command: "unused".to_owned(),
+                ..Default::default()
+            })),
+            dir.path().to_path_buf(),
+            None,
+            std::collections::HashMap::new(),
+        );
+        let ((child, master, writer, id, _logs, pty), _) =
+            pidless_spawned_process(PidlessChildBehavior::AlreadyExited);
+        controller.child = Some(StdMutex::new(child));
+        controller.pty_master = Some(StdMutex::new(master));
+        controller.pty_writer = Some(StdMutex::new(writer));
+        controller.pty_tx = Some(pty);
+        controller.container_id = Some(id);
+        controller.bundle_dir = Some(dir.path().join("unverified-bundle"));
+
+        let error = controller
+            .stop()
+            .await
+            .expect_err("shim exit alone cannot confirm container cleanup");
+        assert!(
+            error
+                .to_string()
+                .contains("container cleanup is unconfirmed")
+        );
+        assert!(controller.child.is_some());
+        assert!(controller.container_id.is_some());
+        assert!(controller.pty_master.is_some());
+        assert!(controller.pty_writer.is_some());
+        assert!(controller.pty_tx.is_some());
     }
 
     fn different_process_birth(birth: &PersistedProcessBirth) -> PersistedProcessBirth {

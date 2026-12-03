@@ -849,17 +849,23 @@ pub(crate) fn ssl_trust_probe_pems(
     ca_path: &Path,
     ca_key_path: &Path,
 ) -> Result<(String, Vec<u8>)> {
-    let ca_pem = read_regular_file_no_follow(ca_path, ROOT_CA_MAX_BYTES)?;
-    let ca_key_pem =
-        String::from_utf8(read_regular_file_no_follow(ca_key_path, ROOT_CA_MAX_BYTES)?)
+    let (ca_pem, ca_key_pem) = crate::startup::measure("trust.read_ca_material", || {
+        let ca_pem = read_regular_file_no_follow(ca_path, ROOT_CA_MAX_BYTES)?;
+        let key = String::from_utf8(read_regular_file_no_follow(ca_key_path, ROOT_CA_MAX_BYTES)?)
             .context("rootCA-key.pem is not UTF-8 PEM data")?;
-    let ca_key = KeyPair::from_pem(&ca_key_pem).context("Failed to parse rootCA-key.pem")?;
-    let issuer = CertifiedIssuer::self_signed(root_ca_params(), ca_key)
-        .context("Failed to construct Root CA issuer")?;
-    let leaf_key = KeyPair::generate()?;
-    let leaf =
-        CertificateParams::new(vec!["localhost".to_owned()])?.signed_by(&leaf_key, &issuer)?;
-    Ok((leaf.pem(), ca_pem))
+        Ok::<_, anyhow::Error>((ca_pem, key))
+    })?;
+    let ca_key = crate::startup::measure("trust.parse_ca_key", || {
+        KeyPair::from_pem(&ca_key_pem).context("Failed to parse rootCA-key.pem")
+    })?;
+    crate::startup::measure("trust.generate_probe_leaf", || {
+        let issuer = CertifiedIssuer::self_signed(root_ca_params(), ca_key)
+            .context("Failed to construct Root CA issuer")?;
+        let leaf_key = KeyPair::generate()?;
+        let leaf =
+            CertificateParams::new(vec!["localhost".to_owned()])?.signed_by(&leaf_key, &issuer)?;
+        Ok((leaf.pem(), ca_pem))
+    })
 }
 
 #[cfg(target_os = "macos")]

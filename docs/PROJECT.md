@@ -79,11 +79,24 @@ connection closure independently of whether Rust has consumed the event. Normal
 reply cleanup worked; the original startup delay remains unexplained. The
 correction now has bounded explicit close, nonblocking Drop, owned incoming
 descriptors and isolated native regressions. No helper fix is installed.
-[Draft PR #159](https://github.com/wycats/locald/pull/159) carries the correction
-and its Linux qualification; the successful PR #158 run only
-covers the base. Retained system logs narrow the historical gap to cleanup or
+[PR #159](https://github.com/wycats/locald/pull/159) merged at
+`1955266f48373b9c753c8ffa4753b71570d9e1e8`. Its full post-merge Linux and macOS
+workflow [passed](https://github.com/wycats/locald/actions/runs/47194314097),
+including stable and all-feature test lanes. The retained Mac artifact has not
+been installed. Retained system logs narrow the historical gap to cleanup or
 later trust/catalogue work, without identifying the cause. See the lifecycle
 design's dated investigation and qualification notes.
+
+The isolated source correction now retains a launch supervisor before candidate
+exec and through in-place restart, and records separate startup operation timings.
+Its 1,024 targeted tests and disposable full-daemon rehearsal passed. The final
+injected-stall recovery took 4,958 ms, including exact Stop/reap and HTTP recovery
+of both saved and unsaved apps; a paused draft stayed paused. Failed cleanup
+retains ownership, and an older replacement cannot acquire the catalog before
+taking lifecycle control. This source is not installed. New Linux qualification
+and the full standard-Mac upgrade/rollback transaction remain before another
+switch. The historical delay remains unexplained. This does not change the
+colleague direction; macOS distribution remains a decision for invitation preparation.
 
 ## Next increment: managed `try`
 

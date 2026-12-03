@@ -8,19 +8,27 @@ daemon because ordinary IPC had not started.
 
 ## Ownership and control
 
-Launchers reserve a process lifetime lease before spawning. They pass the open
-lease to the child, which adopts it before installation checks, helper requests,
-trust checks or catalog recovery. Launchers retain their child handle; a held
-lease suppresses another launch even when neither control endpoint nor ordinary
-IPC responds. A busy legacy catalog lock also suppresses a launch. Missing or
-stale socket files do not establish ownership. If the child has not yet entered
-its own control boundary (for example, OS executable validation is delayed),
-ownership still suppresses a duplicate, but a separate Stop caller reports
-unavailable control after its deadline. It does not guess a PID to terminate.
-The original launcher retains its actual child handle.
+CLI and menu-bar launchers reserve a lifetime lease and a control listener before
+forking a launch supervisor. The supervisor stays in the existing executable
+image, forks the candidate itself, and owns that exact child before its exec.
+It keeps answering lifecycle requests if the initiating CLI times out or exits.
+A held lease suppresses another launch even when ordinary IPC cannot respond.
+A busy legacy catalog lock also suppresses a launch. Neither missing socket
+files nor observed PIDs grant permission to start or terminate a process.
 
-The daemon binds an authenticated, same-user local control socket before slow
-startup work. It reports the process identity, initialization stage, time spent
+Before daemon control takes over, Stop terminates only the supervisor's own
+child, escalates if necessary, and waits for that child to be reaped. A process
+whose exit the operating system has not completed stays visibly owned; a timeout
+does not become a successful stop. A candidate that took the legacy catalog lock
+without the control handoff is not safe to terminate this way: it might already
+have apps running. Its authenticated legacy shutdown must do the cleanup.
+
+The daemon constructs its runtime while the supervisor still controls it, then
+binds an authenticated, same-user local control socket before installation checks,
+helper requests, trust checks or catalog recovery. The daemon first proves its
+control worker can answer on a private socket. Only then does handoff replace
+the public endpoint and acknowledge the transfer of termination
+authority before any app can start. It reports the process identity, initialization stage, time spent
 there and retained launch-log path. `locald debug identity` can inspect startup
 without running installation checks. `locald server shutdown` can request Stop
 without the project API. Root setup may also use that authenticated control
@@ -34,17 +42,76 @@ as well as ordinary IPC and project restoration. After activation, Stop uses
 managed service shutdown. A blocked native startup worker cannot indefinitely
 hold up pre-activation process exit.
 
-In-place exec preserves lifetime ownership and the launch log. Descriptor
-inheritance is protected against concurrent service spawns, and an accepted
-Stop overrides a pending restart. A failed exec restores close-on-exec flags.
+In-place exec preserves the launch identity, lifetime ownership and launch log.
+After managed shutdown, the daemon gives control back to the retained supervisor
+before replacing its image. The supervisor also retains the catalog writer lock;
+the replacement does not inherit that descriptor. Catalog access becomes
+available only after the replacement takes lifecycle control. An older image
+that does not understand this handoff cannot restore apps while the supervisor
+still has authority to terminate it. Downgrading to that image requires a full
+Stop and a fresh launch rather than an in-place restart.
+
+The supervisor can therefore stop a replacement
+stuck before its own control endpoint, just as on first launch. Diagnostic
+invocation IDs distinguish images within that launch. Descriptor inheritance is
+protected against concurrent service spawns, and an accepted Stop overrides a
+pending restart. A failed exec restores close-on-exec flags.
 Legacy shutdown acknowledgements are followed by a bounded wait for catalog
 ownership and ordinary IPC to end before reporting completed shutdown or
 replacing the executable.
+
+Shutdown closes admission for ad hoc container commands, including requests
+accepted before the IPC listener stopped, and drains admitted work alongside
+managed services. Failed or unconfirmed cleanup retains daemon and catalog
+ownership. Another explicit Stop retries cleanup; an acknowledgement alone
+never permits restart. The current container runtime cannot establish container
+exit after every error or cancelled wait, so those cases remain blocked rather
+than being treated as successful cleanup. This is a conservative limit, not a
+complete container recovery interface.
+
+Publisher startup also retains a file lock and records its socket identity.
+On macOS, a full Unix-socket backlog produces the same connection refusal as a
+dead listener. Refusal alone therefore cannot authorize removing its socket.
+A new daemon can recover its own recorded endpoint after ownership releases;
+an unknown leftover endpoint from an older build is preserved for inspection.
+A normal graceful upgrade removes that older endpoint through its owner.
 
 Launch logs live at `<locald data directory>/daemon/launch-<id>.log`. A retry
 creates a new file rather than truncating the previous attempt. The log and
 lifecycle status record startup stages independently of application readiness.
 A bound ordinary IPC listener is not a claim that every app has recovered.
+
+### Locating an unfinished startup operation
+
+Startup timing records pair an entry with its return using an invocation ID and
+operation ID. An in-place exec has a new invocation ID even though it retains
+the same PID and launch log. Each invocation records a wall-clock anchor;
+durations use a monotonic clock. A return distinguishes success, an error, and
+leaving a measured scope early. A permanently blocked operation leaves only its
+entry, including after an external owner terminates the process. That absence
+does not by itself distinguish blocking from process death; use it with the
+owner's exit record and a bounded process sample.
+
+Pre-tracing supervisor records use explicit milestones where an entry/return
+pair would be misleading: `launch.reserve` reports completed reservation once
+its log exists, and `launch.candidate_exec` reports an attempt. A successful exec
+does not return; the replacement image's `daemon.entry` is its acknowledgement.
+The supervisor separately records the candidate's exit and reap.
+
+The trust path separates CA reads and parsing, probe-leaf generation, temporary
+inputs, the descriptor guard, operating-system process creation, child wait and
+cleanup. Full installation trust inspection is distinct from the effective
+HTTPS check. Catalogue records distinguish journals, registry/attachment loads,
+manager construction, publication recovery, migration and availability loading.
+Operation names are static and records omit certificate material, command
+arguments and error payloads. Timings add observations; they do not extend a
+deadline or make synchronous OS work cancellable.
+
+Diagnostic events remain structured in the retained launch log; they are not
+flattened into dashboard log messages. Fallible operations record returned
+errors separately from dropped futures or unwinding. Listener binding is
+separate from app recovery, and successful timing records establish only the
+completion of their named operations.
 
 ## Startup delay investigation
 
@@ -53,6 +120,17 @@ build took unusually long to start. The candidate's held catalog lock proves
 it had entered daemon code; it was not solely a delay before process entry.
 Ad-hoc signing warnings also occurred during successful recovery and do not
 establish a cause or justify changing trust settings.
+
+The `startup-trust-probe` server example exercises only effective HTTPS
+verification against an explicitly supplied existing CA. It does not run setup,
+contact the locald helper, or repair trust. On December 3, two externally bounded
+read-only runs completed in 516 ms and 43 ms including process launch, with paired
+successful records through CA reads, leaf preparation, OS spawn and verifier
+completion. Effective verification itself took about 27 ms in each run; the
+first-run difference occurred outside that measured operation. Certificate files
+were unchanged. These are the first and second
+runs of that experiment, not a cache-cleared cold-start comparison. They did
+not reproduce the historical delay or measure the full installation preflight.
 
 A concrete defect was found in the original native helper dependency: the ten-second
 response timeout is followed by an unbounded cancellation wait in `XpcClient`
@@ -208,8 +286,8 @@ Docker was unavailable, Lima had no instances, and the saved SSH host did not
 answer within the connection deadline. The earlier successful full Linux run
 for PR #158 covers the base, not this correction.
 
-[Draft PR #159](https://github.com/wycats/locald/pull/159) now carries this change
-and its CI results. Its first Linux run passed workspace doctests and 753 server
+[PR #159](https://github.com/wycats/locald/pull/159) merged the helper-cleanup
+correction and the earlier daemon lifecycle work. Its first Linux run passed workspace doctests and 753 server
 tests, then exposed a portability error in the accept-backlog fixture: Linux
 could admit more than its assumed 1024 clients. The fixture now explicitly sets
 a backlog of one, requires a successful initial connection and a bounded
@@ -228,10 +306,54 @@ the process-ownership checks; it does not make missing identity a successful
 adoption. This reproduced race is distinct from the historical startup delay,
 and the Mac CI failure's exact terminal remains unavailable.
 
-The PR lane covers all-feature workspace tests and the daemon-lifecycle e2e
-suite; use the PR's exact-head checks for the latest outcome. Full qualification also
-needs the stable/default lane, workspace doctests and the complete privileged
-e2e invocation from the main lane, on a disposable Linux runner. Do not run
-privileged setup against a shared Linux development environment merely to
-obtain that result. No passing result is inferred from macOS tests or from the
-absence of a runner.
+The merged main-branch [run 47194314097](https://github.com/wycats/locald/actions/runs/47194314097)
+at `1955266f48373b9c753c8ffa4753b71570d9e1e8` passed the complete Linux stable
+and all-feature lanes, including privileged e2e and workspace doctests. Both
+Mac lanes passed 767 server tests and nine native XPC regressions; packaging
+and artifact upload also passed. These results cover merged #159. They do not
+cover the later persistent-supervisor, catalog handoff and timing changes in
+this worktree, which need their own Linux qualification before rollout.
+
+### Persistent launch-control qualification — December 3, 2026
+
+The later source passed 100 utility tests (one existing ignored), 788 server
+tests with all features, 119 CLI tests, and 17 menu-bar agent tests. These include
+living stalls before exec, before control-worker readiness and during runtime
+construction; caller exit; simultaneous launchers; exact Stop and escalation;
+catalog retention across exec into an uncooperative older image; and explicit
+retry after incomplete cleanup. Utility/server all-feature library Clippy and
+default CLI/agent Clippy passed with warnings denied. Formatting and the Mac
+development build passed. A broader all-feature CLI lint attempt still reports
+12 existing warnings in unchanged code; it is not a passing check.
+
+The disposable full-daemon rehearsal used the development artifact, private
+state and ports, and three real Node apps: an unsaved running setup, a saved
+running setup, and a paused draft. Save preserved its live process. A successful
+in-place exec preserved launch identity and log while recovering both running
+apps and retaining Pause. A replacement whose constructor deliberately ignored
+TERM and never reached main was then stopped through the retained supervisor.
+The supervisor escalated to KILL and recorded the exact child's reap.
+
+In the final run, Stop and reap took 1,301 ms; restoring the test executable
+took 275 ms; relaunch and both apps' HTTP recovery took 3,382 ms: 4,958 ms total.
+Final managed Stop exited the trial daemon and apps in 546 ms. An earlier run
+completed the same recovery checks in 20,228 ms, then its wrapper incorrectly
+reported a redundant Stop after confirmed shutdown as a cleanup failure. A
+second wrapper run checked the second app before background recovery finished.
+Both records are preserved; the corrected wrapper waits for both actual app
+responses within a deadline and exits successfully. These measured runs are
+not a bound on this host's security-service or filesystem latency.
+
+The installed binary, CA, project configuration, policies and service PIDs
+matched before and after the final rehearsal. The frozen timing-only artifact
+was preserved. No helper, installation, trust or everyday process change was
+made. This tests restoration of the development artifact after an injected
+failure, not installation or downgrade to the older everyday release. The full
+standard-Mac old/candidate/old transaction still requires its own isolated OS
+or a separately agreed maintenance window; no such environment is qualified.
+
+Fable's exact completed implementation and Neon's initial design review informed
+this work. Neon's separate follow-up ended with an interruption marker and no
+substantive verdict, so it is not counted as review acceptance. Original review
+receipts and all failed/partial verification records remain in the local
+`startup-control-20261203` evidence directory.

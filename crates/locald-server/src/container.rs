@@ -6,20 +6,51 @@ use locald_oci::oci_layout::{get_image_config, pull_image_to_layout, unpack_imag
 use locald_oci::runtime::run;
 use locald_oci::runtime_spec::generate_from_service;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::info;
 
 #[derive(Debug)]
 pub struct ContainerManager {
     layout_dir: PathBuf,
     bundles_dir: PathBuf,
-    active_count: AtomicUsize,
+    runs: Mutex<RunState>,
+    runs_changed: Notify,
 }
 
-struct CountGuard<'a>(&'a AtomicUsize);
-impl Drop for CountGuard<'_> {
+#[derive(Debug, Default)]
+struct RunState {
+    closing: bool,
+    active: usize,
+    unconfirmed: usize,
+}
+
+struct RunPermit<'a> {
+    manager: &'a ContainerManager,
+    // Preparation cannot leave a running container. Once execution begins,
+    // cancellation or a runtime error cannot establish that its child exited.
+    execution_unconfirmed: bool,
+}
+
+impl RunPermit<'_> {
+    async fn execute(&mut self, execution: impl Future<Output = Result<()>>) -> Result<()> {
+        self.execution_unconfirmed = true;
+        execution.await?;
+        self.execution_unconfirmed = false;
+        Ok(())
+    }
+}
+
+impl Drop for RunPermit<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut runs = self.manager.run_state();
+        runs.active -= 1;
+        if self.execution_unconfirmed {
+            runs.unconfirmed += 1;
+        }
+        drop(runs);
+        self.manager.runs_changed.notify_waiters();
     }
 }
 
@@ -29,12 +60,80 @@ impl ContainerManager {
         Self {
             layout_dir: data_dir.join("oci-layout"),
             bundles_dir: data_dir.join("bundles"),
-            active_count: AtomicUsize::new(0),
+            runs: Mutex::new(RunState::default()),
+            runs_changed: Notify::new(),
         }
     }
 
     pub fn active_count(&self) -> usize {
-        self.active_count.load(Ordering::Relaxed)
+        let runs = self.run_state();
+        runs.active + runs.unconfirmed
+    }
+
+    fn run_state(&self) -> MutexGuard<'_, RunState> {
+        self.runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn admit_run(&self) -> Result<RunPermit<'_>> {
+        let mut runs = self.run_state();
+        anyhow::ensure!(
+            !runs.closing,
+            "locald is shutting down; a new ad hoc container run cannot start"
+        );
+        runs.active += 1;
+        Ok(RunPermit {
+            manager: self,
+            execution_unconfirmed: false,
+        })
+    }
+
+    /// Close admission atomically against registration, including requests
+    /// accepted by IPC before its listener stopped.
+    pub fn begin_shutdown(&self) {
+        self.run_state().closing = true;
+    }
+
+    /// Wait for admitted runs without terminating their processes. Incomplete
+    /// or unconfirmed work keeps the daemon's ownership and blocks restart.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.shutdown_with_timeout(Duration::from_secs(5)).await
+    }
+
+    async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<()> {
+        self.begin_shutdown();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // Register before reading the count so completion cannot be lost
+            // between observing active work and awaiting its notification.
+            let changed = self.runs_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (active, unconfirmed) = {
+                let runs = self.run_state();
+                (runs.active, runs.unconfirmed)
+            };
+            anyhow::ensure!(
+                unconfirmed == 0,
+                "shutdown cannot confirm exit of {unconfirmed} ad hoc container run(s); retaining ownership because runtime exit verification is unavailable"
+            );
+            if active == 0 {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                let runs = self.run_state();
+                // Completion can race the deadline. The locked observation
+                // decides whether cleanup actually remains outstanding.
+                anyhow::ensure!(
+                    runs.active == 0 && runs.unconfirmed == 0,
+                    "shutdown is waiting for {} active ad hoc container run(s), with {} unconfirmed exit(s); retaining ownership; let them finish before retrying Stop",
+                    runs.active,
+                    runs.unconfirmed
+                );
+                return Ok(());
+            }
+        }
     }
 
     pub async fn run(
@@ -45,9 +144,7 @@ impl ContainerManager {
         _detached: bool,
         log_tx: Option<tokio::sync::mpsc::Sender<(String, bool)>>,
     ) -> Result<()> {
-        self.active_count.fetch_add(1, Ordering::Relaxed);
-        // Use a guard to ensure we decrement even if we panic or return early
-        let _guard = CountGuard(&self.active_count);
+        let mut permit = self.admit_run()?;
 
         // 1. Pull Image
         info!("Pulling image {}...", image);
@@ -101,7 +198,9 @@ impl ContainerManager {
         info!("Running container {}...", container_id);
         // For now, we run in foreground (blocking).
         // TODO: Handle detached/interactive
-        run(&bundle_path, &container_id, log_tx).await?;
+        permit
+            .execute(run(&bundle_path, &container_id, log_tx))
+            .await?;
 
         // 5. Cleanup
         info!("Cleaning up container {}...", container_id);
@@ -117,5 +216,127 @@ impl ContainerManager {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn shutdown_closes_admission_and_waits_for_an_already_admitted_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(ContainerManager::new(dir.path()));
+        let running = manager.admit_run().unwrap();
+        let shutdown = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.shutdown().await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !manager.run_state().closing {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown closes admission");
+        assert!(
+            manager.admit_run().is_err(),
+            "late IPC work must be rejected"
+        );
+        assert_eq!(manager.active_count(), 1);
+        assert!(!shutdown.is_finished());
+        drop(running);
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .expect("completion wakes shutdown")
+            .expect("shutdown task completes")
+            .expect("admitted run is drained");
+        assert_eq!(manager.active_count(), 0);
+        assert!(
+            manager.admit_run().is_err(),
+            "shutdown never reopens admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_timeout_retains_active_work_for_an_explicit_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ContainerManager::new(dir.path());
+        let running = manager.admit_run().unwrap();
+        let error = manager
+            .shutdown_with_timeout(Duration::from_millis(1))
+            .await
+            .expect_err("running work cannot count as drained");
+        assert!(error.to_string().contains("1 active ad hoc container"));
+        assert_eq!(manager.active_count(), 1);
+        drop(running);
+        manager
+            .shutdown()
+            .await
+            .expect("later Stop confirms completion");
+        assert_eq!(manager.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_execution_keeps_shutdown_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(ContainerManager::new(dir.path()));
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                let mut permit = manager.admit_run().unwrap();
+                permit
+                    .execute(async {
+                        entered.send(()).unwrap();
+                        std::future::pending::<Result<()>>().await
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), started)
+            .await
+            .expect("execution begins")
+            .expect("execution signals entry");
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_eq!(manager.active_count(), 1);
+        let error = manager
+            .shutdown()
+            .await
+            .expect_err("lost runtime wait is not exit proof");
+        assert!(error.to_string().contains("cannot confirm exit of 1"));
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.admit_run().is_err());
+    }
+
+    #[tokio::test]
+    async fn confirmed_execution_and_preparation_failure_release_their_admissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ContainerManager::new(dir.path());
+        let preparation = manager.admit_run().unwrap();
+        drop(preparation);
+        assert_eq!(manager.active_count(), 0);
+        let mut execution = manager.admit_run().unwrap();
+        execution.execute(async { Ok(()) }).await.unwrap();
+        drop(execution);
+        manager.shutdown().await.expect("confirmed exit is drained");
+        assert_eq!(manager.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn runtime_error_does_not_claim_that_a_container_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ContainerManager::new(dir.path());
+        let mut permit = manager.admit_run().unwrap();
+        let error = permit
+            .execute(async { anyhow::bail!("injected runtime wait failure") })
+            .await
+            .expect_err("runtime error surfaces");
+        assert!(error.to_string().contains("injected runtime wait failure"));
+        drop(permit);
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.shutdown().await.is_err());
     }
 }

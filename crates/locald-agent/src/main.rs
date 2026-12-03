@@ -274,19 +274,30 @@ mod macos {
     fn spawn_poll_thread(update_tx: mpsc::Sender<PollUpdate>) {
         thread::spawn(move || {
             let mut last_start_attempt: Option<std::time::Instant> = None;
-            let mut child: Option<std::process::Child> = None;
+            // The launch itself is owned by its supervisor, not by this
+            // handle: any same-user Stop reaches it whether or not the agent
+            // is still running. The handle only reports how that ended.
+            let mut launch: Option<locald_utils::daemon::Launch> = None;
             loop {
-                if let Some(owned) = child.as_mut() {
-                    match owned.try_wait() {
-                        Ok(Some(_)) => child = None,
+                if let Some(owned) = launch.as_mut() {
+                    match owned.try_outcome() {
                         Ok(None) => {}
+                        Ok(Some(outcome)) => {
+                            if outcome != locald_utils::daemon::LaunchOutcome::DaemonInControl {
+                                log_agent_message(&format!(
+                                    "locald-agent: {outcome}; log: {}",
+                                    owned.log().display()
+                                ));
+                            }
+                            launch = None;
+                        }
                         Err(error) => log_agent_message(&format!(
-                            "locald-agent: child observation failed: {error}"
+                            "locald-agent: launch observation failed: {error}"
                         )),
                     }
                 }
                 let mut daemon = poll_daemon_status();
-                if daemon == DaemonStatus::NotRunning && child.is_some() {
+                if daemon == DaemonStatus::NotRunning && launch.is_some() {
                     daemon = DaemonStatus::Starting("launching process".into());
                 }
 
@@ -295,7 +306,7 @@ mod macos {
                         last_start_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
                     if should_start {
                         last_start_attempt = Some(std::time::Instant::now());
-                        child = start_daemon();
+                        launch = start_daemon();
                     }
                 }
 
@@ -435,9 +446,9 @@ mod macos {
         out
     }
 
-    /// Spawn the daemon if it isn't running. Errors are intentionally
+    /// Launch the daemon if it isn't running. Errors are intentionally
     /// swallowed — the poll loop will retry on the next cycle.
-    fn start_daemon() -> Option<std::process::Child> {
+    fn start_daemon() -> Option<locald_utils::daemon::Launch> {
         let exe_path = match locald_path_for_daemon_start() {
             Ok(path) => path,
             Err(message) => {
@@ -449,7 +460,7 @@ mod macos {
             &locald_core::storage::data_dir(),
             std::path::Path::new(&exe_path),
         ) {
-            Ok(child) => child,
+            Ok(launch) => launch,
             Err(error) => {
                 log_agent_message(&format!("locald-agent: launch failed: {error}"));
                 None
