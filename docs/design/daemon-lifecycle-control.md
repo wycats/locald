@@ -54,7 +54,7 @@ it had entered daemon code; it was not solely a delay before process entry.
 Ad-hoc signing warnings also occurred during successful recovery and do not
 establish a cause or justify changing trust settings.
 
-A concrete defect exists in the native helper dependency: the ten-second
+A concrete defect was found in the original native helper dependency: the ten-second
 response timeout is followed by an unbounded cancellation wait in `XpcClient`
 destruction. Connection creation and sending also precede that response timeout.
 An outer async timeout does not stop a blocked native worker. Replacing the
@@ -65,8 +65,9 @@ Helper diagnostics now distinguish connection, send, response-runtime creation,
 response wait and client cleanup, with elapsed times and request identity. They
 log neither request payloads nor domain lists. Installation preflight uses this
 same helper code and now runs after lifecycle control and logging are established.
-These changes make another delay observable and stoppable; they do not repair
-the dependency's cancellation protocol or identify the original stalled phase.
+The lifecycle change makes another delay observable and stoppable without
+identifying the original stalled phase. The separate cleanup correction below
+repairs the reproduced dependency defect.
 
 ### Helper cleanup investigation — December 3, 2026
 
@@ -100,8 +101,8 @@ waiting must also be bounded without abandoning an unlimited number of worker
 threads or freeing callback state prematurely. Notifications must not panic if
 the caller has stopped waiting. The shared listener cleanup needs the same
 audit; successful bind replies must retain ownership of their file descriptors
-even if later cleanup reports an error. These are requirements for the next
-dependency correction, not claims that a production fix has shipped.
+even if later cleanup reports an error. These requirements guided the separate
+dependency correction below; no production rollout has occurred.
 
 No installed helper was contacted by these fixtures. They used only anonymous
 XPC connections and nonexistent test-specific service names. The dependency
@@ -109,6 +110,61 @@ cache, helper registration, signing, trust and everyday daemon were unchanged.
 Raw fixture sources, logs, timing, process samples and result manifests are
 retained locally under `.local/helper-cleanup-20261203/` in the investigation
 worktree.
+
+### Cleanup correction
+
+The reviewed wrapper is vendored under `vendor/xpc-connection`, with its original
+license and pinned-source provenance. The generated native bindings remain at
+the original locked revision. Both client and listener retain one native handler
+and record actual final invalidation independently of Rust stream polling.
+`close(Duration)` waits for that recorded event within the caller's budget;
+Drop cancels and releases the activated, unsuspended connection without waiting.
+The native runtime retains the heap-copied callback, whose captures own their
+sender and completion state. A callback can therefore finish after Rust drops
+the client, without borrowing freed state or spawning a detached cleanup worker.
+Close success records invalidation, not proof that the callback block has already
+been deallocated; native finalization is tested separately.
+
+Incoming duplicated descriptors are now owned values. Unread messages, failed
+channel sends and discarded responses close them. Parsing a bind reply obtains
+an owned duplicate before dropping the response, so a later cleanup failure also
+releases the listener. Borrowed outbound descriptors keep their existing helper
+transfer contract.
+
+Locald allows two seconds for cleanup after its existing ten-second reply wait.
+An incomplete close is logged and reported explicitly, preserving any original
+request error. A privileged request is never silently retried because cleanup
+timed out. This bounds the cleanup wait, not synchronous connection creation,
+sending, file work or OS process creation; early daemon control remains necessary.
+
+Nine isolated native regressions cover invalidation before/after polling, no
+reply, normal response, interruption, held callbacks completing after timeout
+and owner Drop, native finalization and unread/late descriptor disposal. Twelve
+helper-client tests cover protocol responses and descriptor ownership, including
+release after cleanup failure. No test contacts the installed helper.
+
+### Separate historical-delay evidence
+
+A later scoped read of retained macOS logs recovered both daemons' two initial
+helper connections. Each second connection began native cancellation within
+milliseconds of activation (3.277 ms for the candidate, 5.055 ms for rollback).
+That cancellation occurs after the old response-wait/parse path, excluding that
+reply wait from the subsequent long gap. Native invalidation logging does not
+prove that the replacement handler ran or that Rust Drop returned.
+
+The rollback process then had a 110.558-second gap before its next helper
+connection. Its later port binds including cleanup completed in 5.919 and
+4.387 ms; IPC followed the surviving startup checkpoint by 49.585 ms. The gap
+therefore remains between second-request cleanup and later trust/catalogue work.
+It does not match a configured timeout in that startup phase. The effective
+trust probe has a ten-second post-spawn deadline, while its file preparation
+and synchronous process creation precede that timer. The source-order mapping
+of those first two requests is an inference, not captured request payloads.
+
+These findings narrow the investigation without establishing its cause. A future
+disposable standard-macOS rehearsal should retain timing for trust preparation,
+process creation and completion alongside helper cleanup and catalogue phases.
+No signing/trust repair or new everyday switch is justified by the evidence.
 
 ## Acceptance and remaining gate
 

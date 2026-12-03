@@ -661,7 +661,7 @@ pub fn run(cli: Cli) -> CliResult<()> {
             monitor::run()?;
         }
         Commands::Ping => {
-            let response = client::send_request(&IpcRequest::Ping)?;
+            let response = client::probe(&IpcRequest::Ping)?;
             println!("Received: {response:?}");
         }
         Commands::Trust => {

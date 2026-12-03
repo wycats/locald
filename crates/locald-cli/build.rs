@@ -137,6 +137,8 @@ fn main() {
         println!("cargo:rerun-if-changed=../locald-helper/Cargo.toml");
         println!("cargo:rerun-if-changed=../locald-helper-protocol/src");
         println!("cargo:rerun-if-changed=../locald-helper-protocol/Cargo.toml");
+        println!("cargo:rerun-if-changed=../../vendor/xpc-connection/src");
+        println!("cargo:rerun-if-changed=../../vendor/xpc-connection/Cargo.toml");
 
         let helper_dir = PathBuf::from("../locald-helper");
 

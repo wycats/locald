@@ -1,0 +1,21 @@
+[package]
+authors = ["Dylan Frankland <github@frankland.io>"]
+name = "xpc-connection"
+version = "0.2.3"
+edition = "2018"
+license = "MIT"
+description = "XPC connection bindings with locald's bounded connection cleanup"
+repository = "https://github.com/dfrankland/xpc-connection-rs"
+
+[features]
+audit_token = []
+default = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block = "0.1.6"
+core-foundation = { version = "0.9", optional = true }
+futures = "0.3.4"
+xpc-connection-sys = { git = "https://github.com/dfrankland/xpc-connection-rs.git", branch = "master" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"

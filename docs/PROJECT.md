@@ -76,10 +76,13 @@ rollback; the first everyday managed-try walkthrough remains pending.
 The December 3 isolated helper investigation reproduced a lost-invalidation
 cleanup hang in the exact pinned XPC dependency. It supports tracking native
 connection closure independently of whether Rust has consumed the event. Normal
-reply cleanup worked; the original startup delay remains unexplained. No helper
-fix is installed. Linux qualification of the lifecycle correction is pending an
-available isolated runner or draft-PR CI; the successful PR #158 run only covers
-the base. See the lifecycle design's dated investigation and qualification notes.
+reply cleanup worked; the original startup delay remains unexplained. The
+correction now has bounded explicit close, nonblocking Drop, owned incoming
+descriptors and isolated native regressions. No helper fix is installed. Yehuda
+authorized draft-PR CI for Linux qualification; the successful PR #158 run only
+covers the base. Retained system logs narrow the historical gap to cleanup or
+later trust/catalogue work, without identifying the cause. See the lifecycle
+design's dated investigation and qualification notes.
 
 ## Next increment: managed `try`
 

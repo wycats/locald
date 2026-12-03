@@ -7,9 +7,9 @@ use locald_helper_protocol::{
 };
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::info;
 use xpc_connection::Message;
 
@@ -25,15 +25,8 @@ pub async fn bind_privileged_port(port: u16) -> Result<std::net::TcpListener> {
         .context("XPC helper task panicked")??
         .context("helper bind response did not include a listener")?;
 
-    // SAFETY: xpc-connection duplicated this descriptor from the authenticated helper response.
-    #[allow(unsafe_code)]
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_cloexec(&fd).context("Failed to set FD_CLOEXEC on helper listener")?;
-    let fd = fd.into_raw_fd();
-
-    // SAFETY: ownership transfers from OwnedFd into TcpListener exactly once.
-    #[allow(unsafe_code)]
-    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    let listener = std::net::TcpListener::from(fd);
     info!("Acquired port {port} from helper");
     Ok(listener)
 }
@@ -90,7 +83,7 @@ fn set_cloexec(fd: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
-fn xpc_request(request: &HelperRequest) -> Result<Option<RawFd>> {
+fn xpc_request(request: &HelperRequest) -> Result<Option<OwnedFd>> {
     use futures::stream::StreamExt;
     use xpc_connection::XpcClient;
 
@@ -151,13 +144,39 @@ fn xpc_request(request: &HelperRequest) -> Result<Option<RawFd>> {
         parse_response(command, &response?)
     })();
 
-    // The dependency's Drop waits for native cancellation separately from the
-    // response timeout. Keep both sides visible, including on request errors.
+    // Observe native cancellation within a separate, explicit budget. Drop is
+    // nonblocking even if the native callback has not yet finished. Its captured
+    // state remains owned by XPC, and any received descriptors are owned values.
     let cleanup_started = Instant::now();
     progress("client_cleanup_start", cleanup_started);
+    let cleanup = client.close(Duration::from_secs(2));
     drop(client);
-    progress("client_cleanup_complete", cleanup_started);
-    result
+    progress(
+        if cleanup.is_ok() {
+            "client_cleanup_complete"
+        } else {
+            "client_cleanup_incomplete"
+        },
+        cleanup_started,
+    );
+    finish_request(result, cleanup)
+}
+
+fn finish_request(
+    result: Result<Option<OwnedFd>>,
+    cleanup: std::io::Result<()>,
+) -> Result<Option<OwnedFd>> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_owned_reply), Err(error)) => Err(anyhow::anyhow!(
+            "helper replied, but connection cleanup did not complete: {error}; \
+             the request was not retried"
+        )),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "helper connection cleanup also did not complete: {cleanup_error}; \
+             the request was not retried"
+        ))),
+    }
 }
 
 fn request_message(request: &HelperRequest) -> Message {
@@ -174,7 +193,7 @@ fn request_message(request: &HelperRequest) -> Message {
     Message::Dictionary(dict)
 }
 
-fn parse_response(command: HelperCommand, response: &Message) -> Result<Option<RawFd>> {
+fn parse_response(command: HelperCommand, response: &Message) -> Result<Option<OwnedFd>> {
     let Message::Dictionary(dict) = response else {
         return Err(setup_required("helper returned an unexpected XPC response"));
     };
@@ -205,6 +224,7 @@ fn parse_response(command: HelperCommand, response: &Message) -> Result<Option<R
     match command {
         HelperCommand::Probe | HelperCommand::SyncHosts => Ok(None),
         HelperCommand::Bind => response_fd(dict, "fd")
+            .context("Failed to take ownership of helper listener")?
             .map(Some)
             .ok_or_else(|| setup_required("helper bind response omitted fd")),
     }
@@ -303,11 +323,13 @@ fn response_int(dict: &HashMap<CString, Message>, field: &str) -> Option<i64> {
     }
 }
 
-fn response_fd(dict: &HashMap<CString, Message>, field: &str) -> Option<RawFd> {
-    let key = CString::new(field).ok()?;
+fn response_fd(dict: &HashMap<CString, Message>, field: &str) -> std::io::Result<Option<OwnedFd>> {
+    let Ok(key) = CString::new(field) else {
+        return Ok(None);
+    };
     match dict.get(&key) {
-        Some(Message::Fd(fd)) => Some(*fd),
-        _ => None,
+        Some(Message::ReceivedFd(fd)) => fd.as_fd().try_clone_to_owned().map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -361,14 +383,83 @@ mod tests {
     #[test]
     fn probe_accepts_current_success_response_without_fd() {
         let message = Message::Dictionary(response(HelperStatus::Success));
-        assert_eq!(
-            parse_response(HelperCommand::Probe, &message).expect("probe success"),
-            None
+        assert!(
+            parse_response(HelperCommand::Probe, &message)
+                .expect("probe success")
+                .is_none()
         );
-        assert_eq!(
-            parse_response(HelperCommand::SyncHosts, &message).expect("host sync success"),
-            None
+        assert!(
+            parse_response(HelperCommand::SyncHosts, &message)
+                .expect("host sync success")
+                .is_none()
         );
+    }
+
+    fn bind_reply() -> (Message, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("disposable listener");
+        let address = listener.local_addr().expect("listener address");
+        let mut dict = response(HelperStatus::Success);
+        dict.insert(
+            CString::new("fd").expect("static"),
+            Message::ReceivedFd(xpc_connection::ReceivedFd::from(OwnedFd::from(listener))),
+        );
+        (Message::Dictionary(dict), address)
+    }
+
+    #[test]
+    fn bind_reply_remains_owned_after_response_is_dropped() {
+        let (message, address) = bind_reply();
+        let fd = parse_response(HelperCommand::Bind, &message)
+            .expect("valid response")
+            .expect("owned listener");
+        drop(message);
+        let listener = std::net::TcpListener::from(fd);
+        assert_eq!(listener.local_addr().expect("still open"), address);
+    }
+
+    #[test]
+    fn cleanup_failure_releases_successful_bind_reply() {
+        let (message, address) = bind_reply();
+        let result = parse_response(HelperCommand::Bind, &message);
+        drop(message);
+        let error = finish_request(
+            result,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "late cancellation",
+            )),
+        )
+        .expect_err("incomplete cleanup must be visible");
+        assert!(error.to_string().contains("request was not retried"));
+        let _rebound = std::net::TcpListener::bind(address).expect("reply descriptor was closed");
+    }
+
+    #[test]
+    fn rejected_response_does_not_leak_received_descriptor() {
+        let (mut message, address) = bind_reply();
+        let Message::Dictionary(ref mut dict) = message else {
+            unreachable!()
+        };
+        insert_int(dict, "protocol_version", i64::from(PROTOCOL_VERSION + 1));
+        assert!(parse_response(HelperCommand::Bind, &message).is_err());
+        drop(message);
+        let _rebound =
+            std::net::TcpListener::bind(address).expect("rejected descriptor was closed");
+    }
+
+    #[test]
+    fn response_and_cleanup_failures_are_both_retained() {
+        let error = finish_request(
+            Err(anyhow::anyhow!("original helper rejection")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "late cancellation",
+            )),
+        )
+        .expect_err("both errors");
+        let chain = format!("{error:#}");
+        assert!(chain.contains("original helper rejection"));
+        assert!(chain.contains("late cancellation"));
     }
 
     #[test]

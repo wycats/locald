@@ -1228,7 +1228,15 @@ async fn async_main(
     if let Ok(path) = locald_utils::ipc::socket_path() {
         let _ = tokio::fs::remove_file(path).await;
     }
-    let _ = tokio::fs::remove_file("/tmp/locald.pid").await;
+    // A disposable sandbox must never remove the everyday daemon's legacy
+    // record. Foreground daemons likewise do not own another process's record.
+    if !sandbox
+        && tokio::fs::read_to_string("/tmp/locald.pid")
+            .await
+            .is_ok_and(|pid| pid.trim() == std::process::id().to_string())
+    {
+        let _ = tokio::fs::remove_file("/tmp/locald.pid").await;
+    }
 
     if matches!(reason, ShutdownReason::Restart) {
         info!("Restarting process...");
