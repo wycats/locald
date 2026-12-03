@@ -54,7 +54,9 @@ pub fn setup_sandbox(name: &str, no_host_suspend: bool) -> CliResult<()> {
     Ok(())
 }
 
-pub fn spawn_daemon() -> CliResult<Option<std::process::Child>> {
+/// Launch the daemon under a supervisor that outlives this command.
+/// `None` means a launch is already owned.
+pub fn spawn_daemon() -> CliResult<Option<locald_utils::daemon::Launch>> {
     locald_utils::daemon::launch(&locald_core::storage::data_dir(), &std::env::current_exe()?)
         .map_err(CliError::from)
 }
@@ -116,21 +118,20 @@ pub fn ensure_daemon_running() -> CliResult<()> {
         }
     }
 
-    let mut child = spawn_daemon()?;
-    if child.is_some() {
+    let mut launch = spawn_daemon()?;
+    if launch.is_some() {
         write_daemon_starting(std::io::stderr().lock(), sandbox_active)?;
     } else if !sandbox_active {
         eprintln!("locald already owns a daemon process; waiting for readiness...");
     }
 
-    // Wait for it to be ready
+    // Wait for it to be ready. Returning from here, in success or failure,
+    // gives up nothing: the launch supervisor and then the daemon keep
+    // answering lifecycle control, so `locald server shutdown` can stop this
+    // exact attempt.
     for _ in 0..50 {
-        if let Some(child) = child.as_mut()
-            && let Some(status) = child.try_wait()?
-        {
-            return Err(CliError::message(format!(
-                "locald exited during startup ({status}); inspect the retained daemon launch log"
-            )));
+        if let Some(launch) = launch.as_mut() {
+            daemon_still_starting(launch)?;
         }
         if crate::client::probe(&IpcRequest::Ping).is_ok() {
             return Ok(());
@@ -143,6 +144,16 @@ pub fn ensure_daemon_running() -> CliResult<()> {
         nix::unistd::geteuid().as_raw(),
     )?;
     let detail = match observed {
+        locald_utils::daemon::Observation::Present(status) if status.supervisor.is_some() => {
+            format!(
+                "{} ({} ms), before the daemon took lifecycle control; log: {}",
+                status.stage,
+                status.stage_elapsed_ms,
+                status
+                    .log
+                    .map_or_else(|| "foreground output".into(), |p| p.display().to_string())
+            )
+        }
         locald_utils::daemon::Observation::Present(status) => format!(
             "{} ({} ms); log: {}",
             status.stage,
@@ -158,6 +169,33 @@ pub fn ensure_daemon_running() -> CliResult<()> {
     };
     Err(CliError::message(format!(
         "locald is not ready: {detail}. No duplicate was launched; use locald server shutdown to stop this attempt."
+    )))
+}
+
+/// Fail once the launch this command started can no longer become ready.
+fn daemon_still_starting(launch: &mut locald_utils::daemon::Launch) -> CliResult<()> {
+    use locald_utils::daemon::{LaunchOutcome, Observation};
+    let ended = match launch.try_outcome()? {
+        // Its supervisor still owns it, or lost track of it: readiness or
+        // the lifetime lease will tell.
+        None | Some(LaunchOutcome::SupervisorLost) => return Ok(()),
+        // The daemon owns itself now. It is this launch for as long as its
+        // lease is held; an early exit releases it.
+        Some(LaunchOutcome::DaemonInControl) => {
+            let observed = locald_utils::daemon::observe(
+                &locald_core::storage::data_dir(),
+                nix::unistd::geteuid().as_raw(),
+            )?;
+            if !matches!(observed, Observation::Absent) {
+                return Ok(());
+            }
+            "locald exited during startup".to_owned()
+        }
+        Some(outcome) => outcome.to_string(),
+    };
+    Err(CliError::message(format!(
+        "{ended}; inspect the retained launch log: {}",
+        launch.log().display()
     )))
 }
 
@@ -211,7 +249,7 @@ const fn is_probably_container() -> bool {
 /// Offer interactive first-run setup when no shim is installed.
 /// Returns true if setup was completed successfully.
 #[cfg(target_os = "linux")]
-fn offer_first_run_setup() -> bool {
+fn offer_first_run_setup() -> CliResult<bool> {
     use dialoguer::Confirm;
     use std::io::IsTerminal;
 
@@ -229,7 +267,9 @@ fn offer_first_run_setup() -> bool {
         eprintln!(
             "  curl -fsSL https://raw.githubusercontent.com/wycats/locald/main/install.sh | sh"
         );
-        std::process::exit(1);
+        return Err(CliError::expected(
+            "locald privileged setup did not complete",
+        ));
     }
 
     eprintln!();
@@ -261,14 +301,16 @@ fn offer_first_run_setup() -> bool {
         .unwrap_or(false);
 
     if !run_setup {
-        return false;
+        return Ok(false);
     }
 
     let exe_path = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Failed to get executable path: {}", e);
-            std::process::exit(1);
+            return Err(CliError::expected(
+                "locald privileged setup did not complete",
+            ));
         }
     };
 
@@ -317,22 +359,26 @@ fn offer_first_run_setup() -> bool {
                 style::CHECK
             );
             eprintln!();
-            true // Continue with original command
+            Ok(true) // Continue with original command
         }
         Ok(s) => {
             eprintln!("Setup failed with exit code: {:?}", s.code());
-            std::process::exit(1);
+            Err(CliError::expected(
+                "locald privileged setup did not complete",
+            ))
         }
         Err(e) => {
             eprintln!("Failed to run setup: {}", e);
-            std::process::exit(1);
+            Err(CliError::expected(
+                "locald privileged setup did not complete",
+            ))
         }
     }
 }
 
 /// Show error that locald cannot run inside containers.
 #[cfg(target_os = "linux")]
-fn show_container_unsupported_error() -> ! {
+fn show_container_unsupported_error() -> CliError {
     eprintln!();
     eprintln!(
         "{} locald does not support running inside containers.",
@@ -345,22 +391,31 @@ fn show_container_unsupported_error() -> ! {
         "If you need the CLI inside a container, expose the host binary into the container using your tooling."
     );
     eprintln!();
-    std::process::exit(1);
+    CliError::expected("locald must run on the host OS")
 }
 
 #[allow(clippy::missing_const_for_fn)]
 pub fn verify_shim() {
+    if let Err(error) = check_installation() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+/// The server uses the fallible check so startup errors unwind lifecycle
+/// control and produce a returned-error timing before the CLI exits.
+pub fn check_installation() -> CliResult<()> {
     #[cfg(target_os = "macos")]
     {
         // Skip setup verification in sandbox mode (used for testing)
         if std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok() {
-            return;
+            return Ok(());
         }
 
         // Skip readiness check in sandbox mode.
         let config = crate::global_config::load();
         if config.server.is_sandbox() {
-            return;
+            return Ok(());
         }
 
         let report = match crate::macos_setup::collect_report(false) {
@@ -371,11 +426,11 @@ pub fn verify_shim() {
                     style::CROSS,
                     e
                 );
-                std::process::exit(1);
+                return Err(CliError::expected("locald installation is not ready"));
             }
         };
         if !report.has_critical_failures() {
-            return;
+            return Ok(());
         }
 
         let failed = report
@@ -392,25 +447,25 @@ pub fn verify_shim() {
             "{} locald's privileged installation is not ready ({failed}). Run `sudo locald admin setup`.",
             style::CROSS
         );
-        std::process::exit(1);
+        Err(CliError::expected("locald installation is not ready"))
     }
 
     #[cfg(target_os = "linux")]
     {
         // Skip shim verification in sandbox mode (used for testing)
         if std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok() {
-            return;
+            return Ok(());
         }
 
         // Skip shim verification when explicitly disabled (for testing)
         if std::env::var("LOCALD_SKIP_SHIM_CHECK").is_ok() {
-            return;
+            return Ok(());
         }
 
         // Only check if we are NOT already running under the shim
         if std::env::var("LOCALD_SHIM_ACTIVE").is_err() {
             if is_probably_container() {
-                show_container_unsupported_error();
+                return Err(show_container_unsupported_error());
             }
 
             // Non-container path: check for setuid shim
@@ -426,33 +481,37 @@ pub fn verify_shim() {
                             eprintln!("{} locald-shim is outdated or modified.", style::CROSS);
 
                             if try_auto_fix_shim() {
-                                return;
+                                return Ok(());
                             }
 
                             eprintln!(
                                 "Run: `{}`",
                                 crate::hints::admin_setup_command_for_current_exe()
                             );
-                            std::process::exit(1);
+                            return Err(CliError::expected("locald installation is not ready"));
                         }
                         Err(e) => {
                             eprintln!("{} Failed to verify locald-shim: {}", style::CROSS, e);
-                            std::process::exit(1);
+                            return Err(CliError::expected("locald installation is not ready"));
                         }
                     }
                 }
                 Ok(None) => {
                     // No privileged shim found on non-container host.
                     // This is first run. Offer interactive setup if in a TTY.
-                    offer_first_run_setup();
-                    // If offer_first_run_setup returns, setup was successful.
+                    if !offer_first_run_setup()? {
+                        return Err(CliError::expected(
+                            "privileged setup is required before locald can start",
+                        ));
+                    }
                 }
                 Err(e) => {
                     eprintln!("{} Failed to check for locald-shim: {}", style::CROSS, e);
-                    std::process::exit(1);
+                    return Err(CliError::expected("locald installation is not ready"));
                 }
             }
         }
+        Ok(())
     }
 }
 

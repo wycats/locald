@@ -24,13 +24,15 @@ use nix::sys::socket::{MsgFlags, SockType, getsockopt, sockopt::SockType as Sock
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::mem::{size_of, zeroed};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsFd as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,6 +56,8 @@ const MAX_CONCURRENT_PUBLISHER_CONNECTIONS: usize = 64;
 const ACCEPT_FAILURE_BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 const ACCEPT_FAILURE_BACKOFF_MAXIMUM: Duration = Duration::from_secs(1);
 const MAX_RECEIVED_DESCRIPTORS: usize = 16;
+#[cfg(target_os = "macos")]
+const STARTUP_DESCRIPTOR_WAIT: Duration = Duration::from_millis(500);
 const RECEIVE_CONTROL_WORDS: usize = (size_of::<libc::cmsghdr>()
     + MAX_RECEIVED_DESCRIPTORS * size_of::<RawFd>())
 .div_ceil(size_of::<usize>());
@@ -410,6 +414,13 @@ pub(crate) struct PublisherSocketServer {
     task: Option<JoinHandle<()>>,
 }
 
+/// Field order ensures cancellation closes the listener before releasing its
+/// file lock, even when the accept task never reaches its normal cleanup.
+struct OwnedPublisherListener<T> {
+    listener: T,
+    _ownership: SocketOwnership,
+}
+
 impl PublisherSocketServer {
     /// Securely bind the dedicated socket and begin serving connections.
     pub(crate) async fn bind(
@@ -417,12 +428,16 @@ impl PublisherSocketServer {
         handler: Arc<dyn PublisherRequestHandler>,
     ) -> Result<Self, PublisherSocketError> {
         ensure_supported_platform()?;
-        let (listener, socket_identity) = bind_socket(&config).await?;
+        let (listener, socket_identity, socket_ownership) = bind_socket(&config).await?;
         let socket_path = config.socket_path.clone();
         #[cfg(target_os = "macos")]
         let listener = AsyncFd::new(listener).map_err(PublisherSocketError::Bind)?;
         #[cfg(not(target_os = "macos"))]
         let listener = UnixListener::from_std(listener).map_err(PublisherSocketError::Bind)?;
+        let listener = OwnedPublisherListener {
+            listener,
+            _ownership: socket_ownership,
+        };
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let cleanup_path = socket_path.clone();
         let config = Arc::new(config);
@@ -444,7 +459,7 @@ impl PublisherSocketServer {
                     () = &mut accept_retry, if accept_delayed => {
                         accept_delayed = false;
                     }
-                    accepted = accept_publisher_connection(&listener, &config),
+                    accepted = accept_publisher_connection(&listener.listener, &config),
                         if !accept_delayed && connections.len() < config.max_connections => {
                         match accepted {
                             Ok(stream) => {
@@ -479,6 +494,9 @@ impl PublisherSocketServer {
                 }
             }
             remove_owned_socket(&cleanup_path, socket_identity);
+            // Keep ownership until the listener and all admitted connections
+            // have gone. Dropping the public server handle only requests this.
+            drop(listener);
         });
         Ok(Self {
             socket_path,
@@ -722,10 +740,113 @@ impl PublisherSocketError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SocketFileIdentity {
     device: u64,
     inode: u64,
+    changed: i64,
+    changed_ns: i64,
+}
+
+impl SocketFileIdentity {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: metadata.ctime(),
+            changed_ns: metadata.ctime_nsec(),
+        }
+    }
+}
+
+/// The file lock lasts as long as the publisher listener. Its record lets the
+/// next owner distinguish our crashed listener from an unrelated refused one.
+/// Never unlink this file: all generations must contend on the same lock.
+#[derive(Debug)]
+struct SocketOwnership {
+    file: fs::File,
+    previous: Option<SocketFileIdentity>,
+}
+
+impl SocketOwnership {
+    fn acquire(path: &Path, expected_uid: u32) -> Result<Self, PublisherSocketError> {
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".owner");
+        let lock_path = PathBuf::from(lock_path);
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(PUBLISHER_SOCKET_MODE)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&lock_path)
+            .map_err(|error| {
+                PublisherSocketError::UnsafeSocketOccupant(format!(
+                    "cannot open ownership record for {}: {error}",
+                    path.display()
+                ))
+            })?;
+        let metadata = file.metadata().map_err(PublisherSocketError::Io)?;
+        if !metadata.is_file()
+            || metadata.uid() != expected_uid
+            || metadata.mode() & 0o777 != PUBLISHER_SOCKET_MODE
+            || metadata.nlink() != 1
+        {
+            return Err(PublisherSocketError::UnsafeSocketOccupant(format!(
+                "{} has an unsafe ownership record",
+                path.display()
+            )));
+        }
+        file.try_lock().map_err(|error| {
+            PublisherSocketError::UnsafeSocketOccupant(format!(
+                "{} is still owned, or its ownership cannot be established: {error}",
+                path.display()
+            ))
+        })?;
+        let current = fs::symlink_metadata(&lock_path).map_err(PublisherSocketError::Io)?;
+        if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+            return Err(PublisherSocketError::UnsafeSocketOccupant(format!(
+                "ownership record for {} was replaced",
+                path.display()
+            )));
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(PublisherSocketError::Io)?;
+        if bytes.len() > 4096 {
+            return Err(PublisherSocketError::UnsafeSocketOccupant(format!(
+                "{} has an oversized ownership record",
+                path.display()
+            )));
+        }
+        let previous = if bytes.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_slice(&bytes).map_err(|error| {
+                PublisherSocketError::UnsafeSocketOccupant(format!(
+                    "{} has an unreadable ownership record; preserve the socket for inspection: {error}", path.display()
+                ))
+            })?)
+        };
+        Ok(Self { file, previous })
+    }
+
+    fn record(&mut self, identity: SocketFileIdentity) -> Result<(), PublisherSocketError> {
+        let bytes = serde_json::to_vec(&identity)
+            .map_err(|error| PublisherSocketError::Io(io::Error::other(error)))?;
+        self.file.rewind().map_err(PublisherSocketError::Io)?;
+        self.file.set_len(0).map_err(PublisherSocketError::Io)?;
+        self.file
+            .write_all(&bytes)
+            .map_err(PublisherSocketError::Io)?;
+        self.file.sync_data().map_err(PublisherSocketError::Io)?;
+        self.previous = Some(identity);
+        Ok(())
+    }
 }
 
 enum ReceivedRequest {
@@ -1857,19 +1978,21 @@ fn platform_listener_identity(
 
 async fn bind_socket(
     config: &PublisherSocketConfig,
-) -> Result<(StdUnixListener, SocketFileIdentity), PublisherSocketError> {
+) -> Result<(StdUnixListener, SocketFileIdentity, SocketOwnership), PublisherSocketError> {
     let parent = config
         .socket_path
         .parent()
         .filter(|parent| parent.is_absolute())
         .ok_or(PublisherSocketError::InvalidSocketPath)?;
     prepare_run_directory(parent, config.expected_uid)?;
-    remove_safe_stale_socket(
+    let mut ownership = remove_safe_stale_socket(
         &config.socket_path,
         config.expected_uid,
         config.spawn_barrier.as_ref(),
     )
     .await?;
+    #[cfg(target_os = "macos")]
+    let descriptor_deadline = Instant::now() + STARTUP_DESCRIPTOR_WAIT;
     #[cfg(target_os = "macos")]
     let listener = loop {
         let barrier = config
@@ -1884,6 +2007,9 @@ async fn bind_socket(
                 break listener;
             }
             Err(PublisherSocketError::SpawnBarrierBusy) => {
+                if Instant::now() >= descriptor_deadline {
+                    return Err(PublisherSocketError::SpawnBarrierBusy);
+                }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             Err(error) => return Err(error),
@@ -1909,13 +2035,12 @@ async fn bind_socket(
     listener
         .set_nonblocking(true)
         .map_err(PublisherSocketError::Bind)?;
-    Ok((
-        listener,
-        SocketFileIdentity {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        },
-    ))
+    let identity = SocketFileIdentity::of(&metadata);
+    if let Err(error) = ownership.record(identity) {
+        remove_owned_socket(&config.socket_path, identity);
+        return Err(error);
+    }
+    Ok((listener, identity, ownership))
 }
 
 fn prepare_run_directory(path: &Path, expected_uid: u32) -> Result<(), PublisherSocketError> {
@@ -1964,10 +2089,11 @@ async fn remove_safe_stale_socket(
     path: &Path,
     expected_uid: u32,
     spawn_barrier: Option<&Arc<dyn PublisherSpawnBarrier>>,
-) -> Result<(), PublisherSocketError> {
+) -> Result<SocketOwnership, PublisherSocketError> {
+    let ownership = SocketOwnership::acquire(path, expected_uid)?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ownership),
         Err(error) => {
             return Err(PublisherSocketError::UnsafeSocketOccupant(format!(
                 "{}: {error}",
@@ -1987,11 +2113,20 @@ async fn remove_safe_stale_socket(
                 path.display()
             )));
         }
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ownership),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            // Darwin also refuses a connection when a live listener's backlog
+            // is full. Only our released ownership plus this exact recorded
+            // socket can distinguish a crash from that busy listener.
+            if cfg!(target_os = "macos")
+                && ownership.previous != Some(SocketFileIdentity::of(&metadata))
+            {
+                return Err(PublisherSocketError::UnsafeSocketOccupant(format!(
+                    "cannot prove {} is stale: connection refused without matching released ownership. Stop its owner normally; inspect an older leftover socket before removing it",
+                    path.display()
+                )));
+            }
+        }
         Err(error) => {
             return Err(PublisherSocketError::UnsafeSocketOccupant(format!(
                 "cannot prove {} is stale: {error}",
@@ -1999,27 +2134,37 @@ async fn remove_safe_stale_socket(
             )));
         }
     }
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| {
-            PublisherSocketError::UnsafeSocketOccupant(format!(
-                "cannot remove stale {}: {error}",
+    match fs::symlink_metadata(path) {
+        Ok(current)
+            if current.file_type().is_socket()
+                && SocketFileIdentity::of(&current) == SocketFileIdentity::of(&metadata) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ownership),
+        _ => {
+            return Err(PublisherSocketError::UnsafeSocketOccupant(format!(
+                "{} changed during stale-socket inspection",
                 path.display()
-            ))
-        })?;
+            )));
+        }
     }
-    Ok(())
+    fs::remove_file(path).map_err(|error| {
+        PublisherSocketError::UnsafeSocketOccupant(format!(
+            "cannot remove stale {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(ownership)
 }
 
 #[cfg(not(target_os = "macos"))]
 #[allow(
     clippy::unused_async,
-    reason = "the shared platform call site awaits the macOS spawn barrier while non-macOS deliberately performs the same blocking connect inline"
+    reason = "the shared platform call site awaits the macOS spawn barrier"
 )]
 async fn connect_for_stale_check(
     path: &Path,
     _spawn_barrier: Option<&Arc<dyn PublisherSpawnBarrier>>,
 ) -> Result<io::Result<UnixStream>, PublisherSocketError> {
-    Ok(UnixStream::connect(path))
+    Ok(nonblocking_stale_connection(path))
 }
 
 #[cfg(target_os = "macos")]
@@ -2028,14 +2173,18 @@ async fn connect_for_stale_check(
     spawn_barrier: Option<&Arc<dyn PublisherSpawnBarrier>>,
 ) -> Result<io::Result<UnixStream>, PublisherSocketError> {
     let barrier = spawn_barrier.ok_or(PublisherSocketError::SpawnBarrierUnavailable)?;
+    let deadline = Instant::now() + STARTUP_DESCRIPTOR_WAIT;
     loop {
         match barrier.enter_descriptor_receipt() {
             Ok(guard) => {
-                let connection = UnixStream::connect(path);
+                let connection = nonblocking_stale_connection(path);
                 drop(guard);
                 return Ok(connection);
             }
             Err(PublisherSocketError::SpawnBarrierBusy) => {
+                if Instant::now() >= deadline {
+                    return Err(PublisherSocketError::SpawnBarrierBusy);
+                }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             Err(error) => return Err(error),
@@ -2043,11 +2192,27 @@ async fn connect_for_stale_check(
     }
 }
 
+/// A full listener backlog is evidence of an occupant, never a reason to wait
+/// before reaching managed shutdown. Connection refusal alone does not prove
+/// staleness on macOS; the caller also checks released recorded ownership.
+/// macOS callers hold the spawn barrier until close-on-exec is set.
+fn nonblocking_stale_connection(path: &Path) -> io::Result<UnixStream> {
+    use nix::sys::socket::{AddressFamily, SockFlag, UnixAddr, connect, socket};
+    #[cfg(target_os = "macos")]
+    let flags = SockFlag::empty();
+    #[cfg(not(target_os = "macos"))]
+    let flags = SockFlag::SOCK_CLOEXEC;
+    let descriptor = socket(AddressFamily::Unix, SockType::Stream, flags, None)?;
+    fcntl(&descriptor, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    let stream = UnixStream::from(descriptor);
+    stream.set_nonblocking(true)?;
+    connect(stream.as_raw_fd(), &UnixAddr::new(path)?)?;
+    Ok(stream)
+}
+
 fn remove_owned_socket(path: &Path, identity: SocketFileIdentity) {
     let owned = fs::symlink_metadata(path).is_ok_and(|metadata| {
-        metadata.file_type().is_socket()
-            && metadata.dev() == identity.device
-            && metadata.ino() == identity.inode
+        metadata.file_type().is_socket() && SocketFileIdentity::of(&metadata) == identity
     });
     if owned {
         if let Err(error) = fs::remove_file(path) {
@@ -2130,7 +2295,7 @@ mod tests {
         ReleaseArguments, encode_request_frame,
     };
     use nix::sys::socket::{ControlMessage, sendmsg};
-    use std::io::{IoSlice, Read as _};
+    use std::io::IoSlice;
     #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3162,6 +3327,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_check_preserves_a_listener_with_a_full_backlog_without_waiting() {
+        let temporary = tempfile::tempdir().unwrap();
+        let run = temporary.path().join("run");
+        let path = run.join("busy.sock");
+        let barrier = publisher_spawn_barrier();
+        // No ownership record: this must not be mistaken for a dead legacy
+        // publisher just because Darwin refuses its full backlog.
+        prepare_run_directory(&run, nix::unistd::geteuid().as_raw()).unwrap();
+        let listener = StdUnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let identity = SocketFileIdentity::of(&fs::symlink_metadata(&path).unwrap());
+        nix::sys::socket::listen(&listener, nix::sys::socket::Backlog::new(1).unwrap()).unwrap();
+        let mut connections = Vec::new();
+        let mut saturation_error = None;
+        for _ in 0..16 {
+            match connect_for_stale_check(&path, barrier.as_ref())
+                .await
+                .unwrap()
+            {
+                Ok(connection) => connections.push(connection),
+                Err(error) => {
+                    saturation_error = Some(error);
+                    break;
+                }
+            }
+        }
+        let saturation_error =
+            saturation_error.expect("fixture must actually fill its listener backlog");
+        let started = Instant::now();
+        let removal =
+            remove_safe_stale_socket(&path, nix::unistd::geteuid().as_raw(), barrier.as_ref())
+                .await;
+        let after = fs::symlink_metadata(&path);
+        assert!(
+            matches!(&removal, Err(PublisherSocketError::UnsafeSocketOccupant(_))),
+            "occupied backlog must not authorize stale-socket removal: \
+             saturation={saturation_error:?}, removal={removal:?}, after={after:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let metadata = after.expect("occupied socket must remain present");
+        assert_eq!(
+            (metadata.dev(), metadata.ino()),
+            (identity.device, identity.inode)
+        );
+        drop(connections);
+        drop(listener);
+        remove_owned_socket(&path, identity);
+    }
+
+    #[tokio::test]
     async fn stale_socket_cleanup_rejects_active_and_removes_inactive_occupants() {
         let temporary = tempfile::tempdir().expect("temporary directory");
         let run = temporary.path().join("run");
@@ -3174,7 +3389,8 @@ mod tests {
             [],
             spawn_barrier.clone(),
         );
-        let (listener, identity) = bind_socket(&active_config).await.expect("active socket");
+        let (listener, identity, ownership) =
+            bind_socket(&active_config).await.expect("active socket");
         assert!(matches!(
             remove_safe_stale_socket(
                 &active_socket,
@@ -3187,6 +3403,7 @@ mod tests {
         assert!(active_socket.exists());
         drop(listener);
         remove_owned_socket(&active_socket, identity);
+        drop(ownership);
 
         // A bound stream socket that was never placed into listening state is
         // the same refused-connect stale occupant left by a dead listener, but
@@ -3203,7 +3420,16 @@ mod tests {
             .expect("create stale socket address");
         nix::sys::socket::bind(stale_descriptor.as_raw_fd(), &stale_address)
             .expect("bind stale socket fixture");
+        let mut ownership =
+            SocketOwnership::acquire(&stale_socket, nix::unistd::geteuid().as_raw())
+                .expect("own the fixture socket");
+        ownership
+            .record(SocketFileIdentity::of(
+                &fs::symlink_metadata(&stale_socket).unwrap(),
+            ))
+            .expect("record the fixture socket before abandoning it");
         drop(stale_descriptor);
+        drop(ownership);
         remove_safe_stale_socket(
             &stale_socket,
             nix::unistd::geteuid().as_raw(),
@@ -3212,6 +3438,70 @@ mod tests {
         .await
         .expect("stale socket removed");
         assert!(!stale_socket.exists());
+    }
+
+    #[tokio::test]
+    async fn publisher_listener_keeps_exclusive_ownership_until_it_closes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("run/publisher.sock");
+        let config =
+            PublisherSocketConfig::for_current_user(path.clone(), [], publisher_spawn_barrier());
+        let (listener, identity, ownership) = bind_socket(&config).await.unwrap();
+        let competing = bind_socket(&config).await;
+        assert!(matches!(
+            competing,
+            Err(PublisherSocketError::UnsafeSocketOccupant(_))
+        ));
+        assert_eq!(
+            SocketFileIdentity::of(&fs::symlink_metadata(&path).unwrap()),
+            identity
+        );
+        let held_flags = fcntl(&ownership.file, FcntlArg::F_GETFD).unwrap();
+        assert!(FdFlag::from_bits_truncate(held_flags).contains(FdFlag::FD_CLOEXEC));
+        drop(listener);
+        remove_owned_socket(&path, identity);
+        drop(ownership);
+        let (next, next_identity, next_ownership) = bind_socket(&config).await.unwrap();
+        drop(next);
+        remove_owned_socket(&path, next_identity);
+        drop(next_ownership);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_unrecorded_refused_socket_is_preserved_for_inspection() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("legacy.sock");
+        let descriptor = nix::sys::socket::socket(
+            nix::sys::socket::AddressFamily::Unix,
+            SockType::Stream,
+            nix::sys::socket::SockFlag::empty(),
+            None::<nix::sys::socket::SockProtocol>,
+        )
+        .unwrap();
+        make_close_on_exec(&descriptor).unwrap();
+        nix::sys::socket::bind(
+            descriptor.as_raw_fd(),
+            &nix::sys::socket::UnixAddr::new(path.as_path()).unwrap(),
+        )
+        .unwrap();
+        let identity = SocketFileIdentity::of(&fs::symlink_metadata(&path).unwrap());
+        drop(descriptor);
+        let refused = remove_safe_stale_socket(
+            &path,
+            nix::unistd::geteuid().as_raw(),
+            publisher_spawn_barrier().as_ref(),
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(PublisherSocketError::UnsafeSocketOccupant(_))
+        ));
+        assert_eq!(
+            SocketFileIdentity::of(&fs::symlink_metadata(&path).unwrap()),
+            identity
+        );
+        remove_owned_socket(&path, identity);
     }
 
     #[test]

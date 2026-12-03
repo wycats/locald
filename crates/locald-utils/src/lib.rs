@@ -41,3 +41,5 @@ pub mod process_spawn;
 pub mod project;
 /// Shim management utilities.
 pub mod shim;
+/// Paired diagnostics for potentially blocking startup operations.
+pub mod startup;

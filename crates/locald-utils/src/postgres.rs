@@ -290,32 +290,54 @@ impl PostgresRunner {
     ///
     /// # Errors
     ///
-    /// Returns an error if the process cannot be killed.
+    /// Returns an error if termination or exit cannot be confirmed. The child
+    /// remains owned for a later cleanup attempt.
     pub async fn stop(&self) -> Result<()> {
-        let child_opt = {
-            let mut process_guard = self.process.lock().await;
-            process_guard.take()
-        };
-
-        if let Some(mut child) = child_opt {
-            info!("Stopping Postgres service {}", self.name);
-
+        self.stop_with_signal(|child| {
             if let Some(pid) = child.id() {
-                let pid = nix::unistd::Pid::from_raw(pid as i32);
-                if let Err(e) = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM) {
-                    warn!("Failed to send SIGTERM to postgres: {}", e);
+                let pid = nix::unistd::Pid::from_raw(i32::try_from(pid)?);
+                match nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM) {
+                    Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                    Err(error) => return Err(error).context("Failed to terminate Postgres"),
                 }
             }
+            Ok(())
+        })
+        .await
+    }
 
-            match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
-                Ok(_) => info!("Postgres service {} stopped", self.name),
-                Err(_) => {
-                    warn!("Postgres service {} did not stop, killing", self.name);
-                    if let Err(e) = child.kill().await {
-                        warn!("Failed to kill postgres: {}", e);
+    async fn stop_with_signal(
+        &self,
+        signal: impl FnOnce(&mut tokio::process::Child) -> Result<()> + Send,
+    ) -> Result<()> {
+        // Borrow the child in place: an error or cancelled future must not
+        // drop our only cleanup handle or make a subsequent start appear safe.
+        let mut process = self.process.lock().await;
+        if let Some(child) = process.as_mut() {
+            info!("Stopping Postgres service {}", self.name);
+            if child
+                .try_wait()
+                .context("Failed to inspect Postgres")?
+                .is_none()
+            {
+                signal(child)?;
+                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                    Ok(result) => {
+                        result.context("Failed to confirm Postgres exit")?;
+                    }
+                    Err(_) => {
+                        warn!("Postgres service {} did not stop, killing", self.name);
+                        child.start_kill().context("Failed to kill Postgres")?;
+                        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+                            .await
+                            .context("Postgres did not exit after kill; child retained")?
+                            .context("Failed to confirm Postgres exit after kill")?;
                     }
                 }
             }
+            *process = None;
+            drop(process);
+            info!("Postgres service {} stopped", self.name);
         }
         Ok(())
     }
@@ -344,6 +366,37 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_stop_keeps_the_child_for_confirmed_retry() {
+        let runner = PostgresRunner::new(
+            "stop-retry".to_owned(),
+            "15".to_owned(),
+            5432,
+            PathBuf::from("unused-by-stop-test"),
+        );
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60").kill_on_drop(true);
+        let child = crate::process_spawn::ProcessSpawnBarrier::global()
+            .spawn_tokio_command(&mut command)
+            .expect("spawn owned stop fixture");
+        let pid = child.id().expect("fixture PID");
+        *runner.process.lock().await = Some(child);
+
+        let error = runner
+            .stop_with_signal(|_| anyhow::bail!("injected termination failure"))
+            .await
+            .expect_err("failed termination must not count as stopped");
+        assert!(error.to_string().contains("injected termination failure"));
+        {
+            let mut process = runner.process.lock().await;
+            let child = process.as_mut().expect("failed stop retains the child");
+            assert_eq!(child.id(), Some(pid));
+            assert!(child.try_wait().expect("observe owned fixture").is_none());
+        }
+        runner.stop().await.expect("retry confirms exit");
+        assert!(runner.process.lock().await.is_none());
+    }
 
     #[test]
     fn setup_command_contains_only_the_bounded_setup_request() {

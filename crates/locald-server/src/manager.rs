@@ -9318,37 +9318,73 @@ impl ProcessManager {
             availability_guards.push(coordinator.runtime.lock().await);
         }
         let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
-        let mut controllers_to_stop = Vec::new();
+        let controllers_to_stop = {
+            let services = self.services.lock().await;
+            services
+                .iter()
+                .filter_map(|(key, service)| match &service.runtime_state {
+                    ServiceRuntime::Controller(controller) => Some((
+                        key.clone(),
+                        Self::service_display_name(key, service),
+                        controller.clone(),
+                    )),
+                    ServiceRuntime::None => None,
+                })
+                .collect::<Vec<_>>()
+        };
 
-        {
+        // Keep ownership in the manager until cleanup confirms success. A
+        // failed or cancelled shutdown must leave the same controller available
+        // for inspection and a later explicit cleanup attempt.
+        let results = futures_util::future::join_all(controllers_to_stop.into_iter().map(
+            |(key, name, controller)| async move {
+                let result = controller.lock().await.stop().await;
+                (key, name, controller, result)
+            },
+        ))
+        .await;
+        let mut failures = Vec::new();
+        let retained = {
             let mut services = self.services.lock().await;
-            for (key, service) in services.iter_mut() {
-                let runtime_state =
-                    std::mem::replace(&mut service.runtime_state, ServiceRuntime::None);
-                service.pending_port_guard = None;
-
-                match runtime_state {
-                    ServiceRuntime::Controller(c) => {
-                        controllers_to_stop.push((Self::service_display_name(key, service), c));
-                    }
-                    ServiceRuntime::None => {}
+            for (key, name, controller, result) in results {
+                if let Err(error) = result {
+                    warn!("Failed to stop service {name}: {error:#}");
+                    failures.push(format!("{name}: {error:#}"));
+                } else if let Some(service) = services.get_mut(&key)
+                    && matches!(
+                        &service.runtime_state,
+                        ServiceRuntime::Controller(current) if Arc::ptr_eq(current, &controller)
+                    )
+                {
+                    service.runtime_state = ServiceRuntime::None;
                 }
             }
-        }
-
-        // Parallel shutdown for Controllers
-        let mut futures = Vec::new();
-        for (name, controller) in controllers_to_stop {
-            futures.push(async move {
-                if let Err(e) = controller.lock().await.stop().await {
-                    warn!("Failed to stop service {}: {}", name, e);
+            let mut retained = HashSet::new();
+            for (key, service) in services.iter_mut() {
+                if matches!(service.runtime_state, ServiceRuntime::Controller(_)) {
+                    retained.insert(key.clone());
+                } else {
+                    service.pending_port_guard = None;
                 }
-            });
-        }
-        futures_util::future::join_all(futures).await;
-        self.listener_runtimes.lock().await.clear();
+            }
+            retained
+        };
+        self.listener_runtimes
+            .lock()
+            .await
+            .retain(|key, _| retained.contains(key));
         drop(availability_guards);
-
+        failures.sort();
+        anyhow::ensure!(
+            failures.is_empty() && retained.is_empty(),
+            "service shutdown is incomplete; retained ownership for {} service(s): {}",
+            retained.len(),
+            if failures.is_empty() {
+                "runtime ownership changed before cleanup was confirmed".to_owned()
+            } else {
+                failures.join("; ")
+            }
+        );
         Ok(())
     }
 
@@ -31608,6 +31644,101 @@ PATH = "/usr/bin:/bin"
     }
 
     #[tokio::test]
+    async fn shutdown_retains_failed_controllers_and_listener_ownership_until_retry() {
+        let dir = tempdir().expect("create shutdown retry directory");
+        let project_path = dir.path().join("shutdown-retry-project");
+        let (manager, instance_id, _availability_data_dir) =
+            availability_manager(dir.path(), &project_path, "shutdown-retry").await;
+        let mut failed = Vec::new();
+        for name in ["web", "worker"] {
+            let display = format!("shutdown-retry:{name}");
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let controller: Arc<Mutex<dyn ServiceController>> =
+                Arc::new(Mutex::new(BlockingFailOnceStopController {
+                    id: display.clone(),
+                    state: RuntimeState {
+                        pid: Some(42),
+                        port: None,
+                        status: ServiceState::Running,
+                        health_status: HealthStatus::Healthy,
+                    },
+                    stop_attempts: attempts.clone(),
+                    first_stop_entered: entered.clone(),
+                    release_first_stop: release.clone(),
+                }));
+            let mut service =
+                availability_test_service(instance_id, "shutdown-retry", &project_path, false);
+            service.runtime_state = ServiceRuntime::Controller(controller.clone());
+            let key = ServiceKey::new(instance_id, name);
+            manager.services.lock().await.insert(key.clone(), service);
+            manager.listener_runtimes.lock().await.insert(
+                key,
+                ServiceListenerRuntime {
+                    bindings: ServiceRuntimeBindings::default(),
+                    guards: Vec::new(),
+                },
+            );
+            failed.push((display, controller, attempts, entered, release));
+        }
+        let completed =
+            availability_test_service(instance_id, "shutdown-retry", &project_path, false);
+        manager
+            .services
+            .lock()
+            .await
+            .insert_display("shutdown-retry:completed", completed);
+
+        let shutdown = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.shutdown().await }
+        });
+        for (display, controller, _, entered, _) in &failed {
+            tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, entered.notified())
+                .await
+                .expect("shutdown enters every controller concurrently");
+            let retained = manager
+                .get_service_controller(display)
+                .await
+                .expect("pending stop retains ownership");
+            assert!(Arc::ptr_eq(controller, &retained));
+        }
+        for (_, _, _, _, release) in &failed {
+            release.notify_one();
+        }
+        let error = shutdown
+            .await
+            .expect("join failed shutdown")
+            .expect_err("all cleanup failures must be reported");
+        let message = format!("{error:#}");
+        assert!(manager.is_shutting_down());
+        for (display, controller, attempts, _, _) in &failed {
+            assert!(message.contains(display));
+            let retained = manager
+                .get_service_controller(display)
+                .await
+                .expect("failed stop retains ownership");
+            assert!(Arc::ptr_eq(controller, &retained));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(manager.listener_runtimes.lock().await.len(), 2);
+        assert!(
+            manager
+                .get_service_controller("shutdown-retry:completed")
+                .await
+                .is_none()
+        );
+
+        manager.shutdown().await.expect("retry finishes cleanup");
+        for (display, _, attempts, _, _) in &failed {
+            assert!(manager.get_service_controller(display).await.is_none());
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        }
+        assert!(manager.listener_runtimes.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn shutdown_gate_rejects_a_start_already_queued_on_runtime_projection() {
         let dir = tempdir().expect("create temporary directory");
         let project_path = dir.path().join("shutdown-gate-project");
@@ -31773,7 +31904,7 @@ PATH = "/usr/bin:/bin"
         let mut service =
             availability_test_service(instance_id, "shutdown-convergence", &project_path, false);
         service.runtime_state =
-            ServiceRuntime::Controller(Arc::new(Mutex::new(BlockingFailStopController {
+            ServiceRuntime::Controller(Arc::new(Mutex::new(BlockingFailOnceStopController {
                 id: "shutdown-convergence:web".to_owned(),
                 state: RuntimeState {
                     pid: Some(44),
@@ -31831,7 +31962,7 @@ PATH = "/usr/bin:/bin"
             .await
             .expect("join availability pause")
             .expect_err("injected availability stop failure surfaces");
-        assert!(format!("{pause_error:#}").contains("injected stop failure"));
+        assert!(format!("{pause_error:#}").contains("injected first stop failure"));
         shutdown_task
             .await
             .expect("join shutdown")

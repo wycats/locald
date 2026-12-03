@@ -62,12 +62,16 @@ impl SystemSecurity {
             .stderr(Stdio::piped());
         // The spawn permit must end before waiting or authorization can block
         // unrelated descriptor acquisition for the entire authorization window.
-        let mut child = crate::process_spawn::ProcessSpawnBarrier::global()
-            .spawn_std_command(command)
-            .context("could not spawn macOS security")?;
-        let mut stdout_pipe = child.stdout.take().context("missing security stdout")?;
-        let mut stderr_pipe = child.stderr.take().context("missing security stderr")?;
-        let setup = (|| -> Result<()> {
+        let barrier = crate::process_spawn::ProcessSpawnBarrier::global();
+        let barrier_wait = crate::startup::Timing::begin("trust.spawn_barrier");
+        let permit = barrier.enter_spawn();
+        barrier_wait.complete();
+        let child = crate::startup::measure("trust.os_spawn", || command.spawn());
+        drop(permit);
+        let mut child = child.context("could not spawn macOS security")?;
+        let pipes = crate::startup::measure("trust.pipe_setup", || {
+            let stdout_pipe = child.stdout.take().context("missing security stdout")?;
+            let stderr_pipe = child.stderr.take().context("missing security stderr")?;
             for descriptor in [
                 &stdout_pipe as &dyn std::os::fd::AsFd,
                 &stderr_pipe as &dyn std::os::fd::AsFd,
@@ -81,31 +85,54 @@ impl SystemSecurity {
                     ),
                 )?;
             }
-            spawned(child.id())
-        })();
+            spawned(child.id())?;
+            Ok::<_, anyhow::Error>((stdout_pipe, stderr_pipe))
+        });
+        let (mut stdout_pipe, mut stderr_pipe) = match pipes {
+            Ok(pipes) => pipes,
+            Err(cause) => {
+                crate::startup::measure("trust.child_cleanup", || cleanup_owned_child(&mut child))
+                    .with_context(|| format!("macOS security pipe setup failed ({cause:#}); owned-child cleanup failed"))?;
+                return Err(cause);
+            }
+        };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let deadline = Instant::now() + timeout;
-        let status = setup.and_then(|()| loop {
-            if let Err(error) = drain(&mut stdout_pipe, &mut stdout).and_then(|()| drain(&mut stderr_pipe, &mut stderr)) { break Err(error); }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Err(error) => break Err(anyhow::Error::new(error).context("could not wait for macOS security")),
-                Ok(None) if Instant::now() >= deadline => break Err(anyhow::anyhow!(
-                    "macOS security timed out after {} seconds; authorization may have been interrupted; inspect trust before retrying", timeout.as_secs()
-                )),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        let status = crate::startup::measure("trust.child_wait", || {
+            loop {
+                if let Err(error) = drain(&mut stdout_pipe, &mut stdout)
+                    .and_then(|()| drain(&mut stderr_pipe, &mut stderr))
+                {
+                    break Err(error);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Err(error) => {
+                        break Err(
+                            anyhow::Error::new(error).context("could not wait for macOS security")
+                        );
+                    }
+                    Ok(None) if Instant::now() >= deadline => {
+                        break Err(anyhow::anyhow!(
+                            "macOS security timed out after {} seconds; authorization may have been interrupted; inspect trust before retrying",
+                            timeout.as_secs()
+                        ));
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                }
             }
         });
         if let Err(cause) = &status {
             // Only our direct child is owned here. Never signal securityd or an
             // authorization UI process shared with other applications.
-            cleanup_owned_child(&mut child).with_context(|| {
-                format!(
-                    "macOS security failed ({cause:#}); cleanup failed for owned PID {}",
-                    child.id()
-                )
-            })?;
+            crate::startup::measure("trust.child_cleanup", || cleanup_owned_child(&mut child))
+                .with_context(|| {
+                    format!(
+                        "macOS security failed ({cause:#}); cleanup failed for owned PID {}",
+                        child.id()
+                    )
+                })?;
         }
         let status = status?;
         drain(&mut stdout_pipe, &mut stdout)?;
@@ -199,10 +226,12 @@ pub(crate) fn verify_https(certificate: &Path) -> Result<()> {
 }
 
 fn verify_https_with(certificate: &Path, runner: &impl SecurityRunner) -> Result<()> {
-    let directory = certificate.parent().context("CA path has no parent")?;
-    let (leaf, ca) =
-        crate::cert::ssl_trust_probe_pems(certificate, &directory.join("rootCA-key.pem"))?;
-    verify_https_pems(&leaf, &ca, None, runner)
+    crate::startup::measure("trust.effective_https", || {
+        let directory = certificate.parent().context("CA path has no parent")?;
+        let (leaf, ca) =
+            crate::cert::ssl_trust_probe_pems(certificate, &directory.join("rootCA-key.pem"))?;
+        verify_https_pems(&leaf, &ca, None, runner)
+    })
 }
 
 fn probe_with(
@@ -210,48 +239,61 @@ fn probe_with(
     owner: Option<(u32, u32)>,
     runner: &impl SecurityRunner,
 ) -> Result<TrustReadiness> {
-    let directory = certificate.parent().context("CA path has no parent")?;
-    crate::cert::validate_root_ca_material_in_dir(directory)?;
-    let (leaf, ca) =
-        crate::cert::ssl_trust_probe_pems(certificate, &directory.join("rootCA-key.pem"))?;
-    let pem = pem::parse(&ca).context("invalid CA PEM")?;
-    let mut command = security();
-    command.args(["find-certificate", "-a", "-p", SYSTEM_KEYCHAIN]);
-    let certificates = successful(
-        runner.run(&mut command, PROBE_TIMEOUT)?,
-        "System keychain inspection",
-    )?;
-    let system_member = system_contains(&certificates, pem.contents())?;
-    let export = crate::cert::TemporarySecurityFile::new("trust-settings", b"")?;
-    let mut command = security();
-    command
-        .args(["trust-settings-export", "-d"])
-        .arg(&export.path);
-    let export_output = runner.run(&mut command, PROBE_TIMEOUT)?;
-    let mut settings = Vec::new();
-    std::fs::File::open(&export.path)?
-        .take((OUTPUT_LIMIT + 1) as u64)
-        .read_to_end(&mut settings)?;
-    if settings.len() > OUTPUT_LIMIT {
-        bail!("administrative trust export exceeds safety limit");
-    }
-    // Administrative policy survives keychain certificate removal. Inspect it
-    // before treating missing membership as permission to repair: retained
-    // denials, constraints, or inspection failures must still stop setup.
-    let policy = if empty_administrative_domain(&export_output, &settings) {
-        TrustReadiness::MissingAdministrativeTrust
-    } else {
-        successful(export_output, "administrative trust export")?;
-        administrative_policy(&settings, pem.contents())?
-    };
-    if !system_member {
-        return Ok(TrustReadiness::MissingSystemCertificate);
-    }
-    if policy != TrustReadiness::Ready {
-        return Ok(policy);
-    }
-    verify_https_pems(&leaf, &ca, owner, runner)?;
-    Ok(TrustReadiness::Ready)
+    crate::startup::measure("trust.full_inspection", || {
+        let directory = certificate.parent().context("CA path has no parent")?;
+        crate::startup::measure("trust.validate_ca_material", || {
+            crate::cert::validate_root_ca_material_in_dir(directory)
+        })?;
+        let (leaf, ca) =
+            crate::cert::ssl_trust_probe_pems(certificate, &directory.join("rootCA-key.pem"))?;
+        let pem = pem::parse(&ca).context("invalid CA PEM")?;
+        let mut command = security();
+        command.args(["find-certificate", "-a", "-p", SYSTEM_KEYCHAIN]);
+        let certificates = crate::startup::measure("trust.system_keychain_find", || {
+            successful(
+                runner.run(&mut command, PROBE_TIMEOUT)?,
+                "System keychain inspection",
+            )
+        })?;
+        let system_member = system_contains(&certificates, pem.contents())?;
+        let export = crate::startup::measure("trust.admin_policy_input", || {
+            crate::cert::TemporarySecurityFile::new("trust-settings", b"")
+        })?;
+        let mut command = security();
+        command
+            .args(["trust-settings-export", "-d"])
+            .arg(&export.path);
+        let export_output = crate::startup::measure("trust.admin_policy_export", || {
+            runner.run(&mut command, PROBE_TIMEOUT)
+        })?;
+        let settings = crate::startup::measure("trust.admin_policy_read", || {
+            let mut settings = Vec::new();
+            std::fs::File::open(&export.path)?
+                .take((OUTPUT_LIMIT + 1) as u64)
+                .read_to_end(&mut settings)?;
+            if settings.len() > OUTPUT_LIMIT {
+                bail!("administrative trust export exceeds safety limit");
+            }
+            Ok(settings)
+        })?;
+        // Administrative policy survives keychain certificate removal. Inspect it
+        // before treating missing membership as permission to repair: retained
+        // denials, constraints, or inspection failures must still stop setup.
+        let policy = if empty_administrative_domain(&export_output, &settings) {
+            TrustReadiness::MissingAdministrativeTrust
+        } else {
+            successful(export_output, "administrative trust export")?;
+            administrative_policy(&settings, pem.contents())?
+        };
+        if !system_member {
+            return Ok(TrustReadiness::MissingSystemCertificate);
+        }
+        if policy != TrustReadiness::Ready {
+            return Ok(policy);
+        }
+        verify_https_pems(&leaf, &ca, owner, runner)?;
+        Ok(TrustReadiness::Ready)
+    })
 }
 
 fn verify_https_pems(
@@ -260,12 +302,15 @@ fn verify_https_pems(
     owner: Option<(u32, u32)>,
     runner: &impl SecurityRunner,
 ) -> Result<()> {
-    let leaf = crate::cert::TemporarySecurityFile::new_for_owner(
-        "ssl-trust-leaf",
-        leaf.as_bytes(),
-        owner,
-    )?;
-    let ca = crate::cert::TemporarySecurityFile::new_for_owner("ssl-trust-root", ca, owner)?;
+    let (leaf, ca) = crate::startup::measure("trust.temporary_inputs", || {
+        let leaf = crate::cert::TemporarySecurityFile::new_for_owner(
+            "ssl-trust-leaf",
+            leaf.as_bytes(),
+            owner,
+        )?;
+        let ca = crate::cert::TemporarySecurityFile::new_for_owner("ssl-trust-root", ca, owner)?;
+        Ok::<_, anyhow::Error>((leaf, ca))
+    })?;
     let mut command = security();
     command
         .arg("verify-cert")
@@ -277,10 +322,12 @@ fn verify_https_pems(
     if let Some((uid, gid)) = owner {
         command.gid(gid).uid(uid);
     }
-    successful(
-        runner.run(&mut command, PROBE_TIMEOUT)?,
-        "intended-user HTTPS verification (trust was not changed)",
-    )?;
+    crate::startup::measure("trust.verify_cert", || {
+        successful(
+            runner.run(&mut command, PROBE_TIMEOUT)?,
+            "intended-user HTTPS verification (trust was not changed)",
+        )
+    })?;
     Ok(())
 }
 
@@ -654,11 +701,14 @@ mod tests {
         let mut command = Command::new("/bin/sleep");
         command.arg("60");
         let pid = Cell::new(0);
-        let error = SystemSecurity::run_observed(&mut command, Duration::ZERO, |child| {
-            pid.set(child);
-            let _guard = crate::process_spawn::ProcessSpawnBarrier::global()
-                .enter_descriptor_acquisition_before(Instant::now() + Duration::from_secs(2))?;
-            Ok(())
+        let timings = crate::startup::tests::Recorder::default();
+        let error = tracing::subscriber::with_default(timings.clone(), || {
+            SystemSecurity::run_observed(&mut command, Duration::ZERO, |child| {
+                pid.set(child);
+                let _guard = crate::process_spawn::ProcessSpawnBarrier::global()
+                    .enter_descriptor_acquisition_before(Instant::now() + Duration::from_secs(2))?;
+                Ok(())
+            })
         })
         .unwrap_err();
         assert!(error.to_string().contains("timed out"));
@@ -668,6 +718,65 @@ mod tests {
                 Some(nix::sys::wait::WaitPidFlag::WNOHANG)
             ),
             Err(nix::errno::Errno::ECHILD)
+        );
+        let events = timings.events();
+        for (operation, outcome) in [
+            ("trust.spawn_barrier", "ok"),
+            ("trust.os_spawn", "ok"),
+            ("trust.pipe_setup", "ok"),
+            ("trust.child_wait", "error"),
+            ("trust.child_cleanup", "ok"),
+        ] {
+            let pair: Vec<_> = events
+                .iter()
+                .filter(|event| event.get("operation") == Some(&format!("{operation:?}")))
+                .collect();
+            assert_eq!(pair.len(), 2, "{events:?}");
+            assert_eq!(pair[0]["operation_id"], pair[1]["operation_id"]);
+            assert_eq!(pair[0]["invocation_id"], pair[1]["invocation_id"]);
+            assert_eq!(pair[1]["outcome"], format!("{outcome:?}"));
+        }
+        assert!(!format!("{events:?}").contains("/bin/sleep"));
+    }
+
+    #[test]
+    fn pipe_setup_failure_is_reaped_without_a_child_wait_record() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        let pid = Cell::new(0);
+        let timings = crate::startup::tests::Recorder::default();
+        let error = tracing::subscriber::with_default(timings.clone(), || {
+            SystemSecurity::run_observed(&mut command, Duration::from_secs(1), |child| {
+                pid.set(child);
+                anyhow::bail!("injected setup failure")
+            })
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected setup failure"));
+        assert_eq!(
+            nix::sys::wait::waitpid(
+                nix::unistd::Pid::from_raw(i32::try_from(pid.get()).unwrap()),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+            ),
+            Err(nix::errno::Errno::ECHILD)
+        );
+        let events = timings.events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["operation"] == "\"trust.child_wait\"")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["operation"] == "\"trust.pipe_setup\""
+                    && e.get("outcome").is_some_and(|v| v == "\"error\""))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["operation"] == "\"trust.child_cleanup\""
+                    && e.get("outcome").is_some_and(|v| v == "\"ok\""))
         );
     }
 

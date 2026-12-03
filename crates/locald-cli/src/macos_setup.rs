@@ -2061,14 +2061,33 @@ mod tests {
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
     }
 
+    fn crash_stale_socket(path: &std::path::Path) {
+        use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, bind, socket};
+        use std::os::fd::AsRawFd;
+        // A fork in another parallel test can briefly inherit an open listener.
+        // Never listen: this leaves the same refused-connect file without a
+        // temporary accept queue that would contradict the stale fixture.
+        let descriptor = socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+        nix::fcntl::fcntl(
+            &descriptor,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        )
+        .unwrap();
+        bind(descriptor.as_raw_fd(), &UnixAddr::new(path).unwrap()).unwrap();
+    }
+
     #[test]
     fn teardown_removes_a_stale_publisher_socket_before_the_installation_record() {
         let (root, owner, paths, _authority) = fixture();
         install_publisher_record(&owner, &paths.publisher_installation).unwrap();
         let socket = publisher_socket_fixture(&paths);
-        let listener =
-            std::os::unix::net::UnixListener::bind(&socket).expect("bind publisher socket fixture");
-        drop(listener);
+        crash_stale_socket(&socket);
 
         teardown_transaction(&root, &owner)
             .remove_publisher_record()
@@ -2083,9 +2102,7 @@ mod tests {
         let (_root, owner, paths, _authority) = fixture();
         install_publisher_record(&owner, &paths.publisher_installation).unwrap();
         let command_socket = owner.home.join("locald.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&command_socket)
-            .expect("bind command socket fixture");
-        drop(listener);
+        crash_stale_socket(&command_socket);
         let daemon_quiescence = stop_user_daemon_at(
             owner.uid,
             owner.gid,

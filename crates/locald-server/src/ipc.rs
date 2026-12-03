@@ -38,21 +38,25 @@ pub(crate) async fn run_ipc_server(
     publisher_transport: PublisherTransportDiscovery,
     progress: locald_utils::daemon::Handle,
 ) -> Result<()> {
-    let socket_path = locald_utils::ipc::socket_path()?;
+    let (socket_path, listener) = locald_utils::startup::measure_async("startup.bind_ipc", async {
+        let socket_path = locald_utils::ipc::socket_path()?;
 
-    if tokio::fs::metadata(&socket_path).await.is_ok() {
-        // Try to connect to see if it's alive
-        if UnixStream::connect(&socket_path).await.is_ok() {
-            anyhow::bail!(
-                "Socket {} is already in use. Is locald-server already running?",
-                socket_path.display()
-            );
+        if tokio::fs::metadata(&socket_path).await.is_ok() {
+            // Try to connect to see if it's alive
+            if UnixStream::connect(&socket_path).await.is_ok() {
+                anyhow::bail!(
+                    "Socket {} is already in use. Is locald-server already running?",
+                    socket_path.display()
+                );
+            }
+            // If we can't connect, it's likely a stale socket
+            tokio::fs::remove_file(&socket_path).await?;
         }
-        // If we can't connect, it's likely a stale socket
-        tokio::fs::remove_file(&socket_path).await?;
-    }
 
-    let listener = UnixListener::bind(&socket_path)?;
+        let listener = UnixListener::bind(&socket_path)?;
+        Ok::<_, anyhow::Error>((socket_path, listener))
+    })
+    .await?;
     progress.ready();
     info!("IPC server listening on {:?}", socket_path);
 

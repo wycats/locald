@@ -4,23 +4,30 @@
 //! file description to its child. A failed Ping is therefore never evidence
 //! that another launch is safe. The daemon exposes a small control endpoint
 //! before initialization; stopping it does not require the project API.
+//!
+//! Whenever the daemon has no endpoint of its own, a launch supervisor answers
+//! in its place (see `launch`). The supervisor owns the candidate process from
+//! before its exec and outlives the launcher, so a launch can be stopped at
+//! any point from reservation onward by the same request that later stops the
+//! daemon.
 
 use anyhow::{Context, Result, bail, ensure};
 use nix::libc;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+mod launch;
+pub use launch::{Launch, LaunchOutcome, launch};
 
 /// Private descriptor transferred only by locald launch/restart paths.
 pub const LEASE_FD_ENV: &str = "LOCALD_INTERNAL_DAEMON_LEASE_FD";
@@ -30,9 +37,17 @@ const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 /// The process can exist before its application API or any project is ready.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Status {
+    /// The daemon process, or the candidate that has yet to become it.
     /// Informational identity; callers never use it as signal authority.
     pub pid: u32,
-    /// Unique for this process image's control endpoint.
+    /// Present while a launch supervisor, not the daemon, is answering: the
+    /// supervisor's own PID. `pid` is then the candidate it owns, which may
+    /// not have completed exec.
+    #[serde(default)]
+    pub supervisor: Option<u32>,
+    /// What a Stop must name. A launched daemon and its supervisor answer to
+    /// the launch identity; a daemon started directly, or a later image that
+    /// parted from its supervisor, has an identity of its own.
     pub instance: String,
     /// Current initialization or shutdown step.
     pub stage: String,
@@ -105,8 +120,13 @@ fn lock(file: &File) -> Result<bool> {
 // leave the probe lock held by a concurrent fork until that child execs.
 #[allow(unsafe_code)]
 fn busy(file: &File) -> Result<bool> {
-    if !lock(file)? {
-        return Ok(true);
+    // Shared probes do not mistake another observer for the exclusive owner.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(true);
+        }
+        return Err(error.into());
     }
     ensure!(
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0,
@@ -137,6 +157,8 @@ fn inheritable(fd: RawFd, value: bool) -> std::io::Result<()> {
 pub struct Lease {
     file: File,
     dir: PathBuf,
+    /// The supervisor this daemon was launched under, until control is bound.
+    handoff: Option<launch::Handoff>,
 }
 
 impl Lease {
@@ -161,8 +183,19 @@ impl Lease {
         // another owner still holds either lock.
         let deadline = Instant::now() + Duration::from_millis(100);
         loop {
-            if lock(&file)? && !legacy_catalog_owned(data, uid)? {
-                return Ok(Some(Self { file, dir }));
+            if lock(&file)? {
+                if !legacy_catalog_owned(data, uid)? {
+                    return Ok(Some(Self {
+                        file,
+                        dir,
+                        handoff: None,
+                    }));
+                }
+                // This reservation cannot own a legacy daemon. Do not leave
+                // a transient lifetime owner visible while waiting to retry.
+                #[allow(unsafe_code)]
+                let released = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0;
+                ensure!(released, "could not release declined launch reservation");
             }
             if Instant::now() >= deadline {
                 return Ok(None);
@@ -173,15 +206,24 @@ impl Lease {
 
     /// Enter the daemon, adopting only the descriptor for its exact lease file.
     /// Called before starting any threads.
-    #[allow(unsafe_code)]
     ///
     /// # Errors
     /// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
     pub fn enter(data: &Path) -> Result<Self> {
+        launch::recorded("daemon.entry", Self::launch, || Self::adopt(data))
+    }
+
+    #[allow(unsafe_code)]
+    fn adopt(data: &Path) -> Result<Self> {
         let marker = std::env::var_os(LEASE_FD_ENV);
         // SAFETY: the daemon calls this before its runtime/control threads exist.
         unsafe { std::env::remove_var(LEASE_FD_ENV) };
+        let handoff = launch::Handoff::adopt()?;
         let Some(marker) = marker else {
+            ensure!(
+                handoff.is_none(),
+                "launch handoff without an inherited daemon lease"
+            );
             return Self::reserve(data)?.context("locald already owns a daemon launch; inspect its startup status instead of launching another copy");
         };
         let fd: RawFd = marker
@@ -209,7 +251,7 @@ impl Lease {
         // SAFETY: private launch/restart contract transfers this validated FD.
         let file = unsafe { File::from_raw_fd(fd) };
         inheritable(fd, false)?;
-        Ok(Self { file, dir })
+        Ok(Self { file, dir, handoff })
     }
 
     /// Preserve lifetime ownership across an in-place daemon exec.
@@ -228,49 +270,13 @@ impl Lease {
     pub fn cancel_exec(&self) -> Result<()> {
         Ok(inheritable(self.file.as_raw_fd(), false)?)
     }
+
+    fn launch(&self) -> Option<&str> {
+        self.handoff.as_ref().map(launch::Handoff::launch)
+    }
 }
 
 use std::os::unix::fs::DirBuilderExt;
-
-/// Reserve and launch once, retaining output independently for each attempt.
-/// The caller should retain/reap the returned child; `None` is an existing owner.
-#[allow(unsafe_code, clippy::disallowed_methods)]
-///
-/// # Errors
-/// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
-pub fn launch(data: &Path, executable: &Path) -> Result<Option<Child>> {
-    let Some(lease) = Lease::reserve(data)? else {
-        return Ok(None);
-    };
-    let log = lease
-        .dir
-        .join(format!("launch-{}.log", uuid::Uuid::new_v4()));
-    let output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&log)?;
-    let fd = lease.file.as_raw_fd();
-    let mut command = Command::new(executable);
-    command
-        .args(["server", "start"])
-        .env(LEASE_FD_ENV, fd.to_string())
-        .env(LOG_ENV, &log)
-        .stdout(output.try_clone()?)
-        .stderr(output);
-    // SAFETY: only async-signal-safe fcntl/setsid run between fork and exec.
-    unsafe {
-        command.pre_exec(move || {
-            inheritable(fd, true)?;
-            nix::unistd::setsid().map_err(std::io::Error::other)?;
-            Ok(())
-        });
-    }
-    let child =
-        crate::process_spawn::ProcessSpawnBarrier::global().spawn_std_command(&mut command)?;
-    // Closing our copy does not unlock the child's inherited open description.
-    Ok(Some(child))
-}
 
 // Older installed releases have no lifetime lease. Their existing catalog lock
 // still prevents a new launcher from treating failed IPC as absence. This is
@@ -340,7 +346,16 @@ fn request(dir: &Path, uid: u32, command: &str) -> Result<Status> {
 }
 
 fn request_before(dir: &Path, uid: u32, command: &str, deadline: Instant) -> Result<Status> {
-    let mut stream = crate::ipc::connect_before(&dir.join("control.sock"), deadline)?;
+    request_socket_before(&dir.join("control.sock"), uid, command, deadline)
+}
+
+fn request_socket_before(
+    socket: &Path,
+    uid: u32,
+    command: &str,
+    deadline: Instant,
+) -> Result<Status> {
+    let mut stream = crate::ipc::connect_before(socket, deadline)?;
     ensure!(
         peer_uid(&stream)? == uid,
         "daemon control belongs to another user"
@@ -391,41 +406,85 @@ pub fn wait_for_release(data: &Path, uid: u32, deadline: Instant) -> Result<()> 
 
 /// Request shutdown through lifecycle control and wait for ownership release.
 ///
-/// Returns false only when there is no lifetime owner (e.g. a legacy daemon).
+/// The request goes to whichever process answers for the observed launch: its
+/// supervisor, which terminates and reaps the candidate it owns, or the daemon
+/// itself. Success means the lifetime lease was released, so nothing of that
+/// launch is left alive holding it.
+///
+/// Returns false when lifecycle control cannot stop the owner and the caller
+/// should use authenticated legacy IPC: there is no lifetime owner, or the
+/// launch's supervisor declined because its candidate is an older daemon that
+/// took the project catalog without ever taking control.
 /// Never signals a PID read from disk or scans for processes by name.
 #[allow(clippy::disallowed_methods)]
 ///
 /// # Errors
 /// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
 pub fn stop(data: &Path, uid: u32, timeout: Duration) -> Result<bool> {
-    let dir = directory(data);
-    if !owned(&dir, uid)? {
+    if !owned(&directory(data), uid)? {
         return Ok(false);
     }
+    stop_matching(data, uid, None, timeout)
+}
+
+/// Stop only an already observed launch. A successor with a different identity
+/// is an error, never a replacement target or permission to use legacy shutdown.
+///
+/// # Errors
+/// Returns identity, transport, or deadline errors without signalling a guessed PID.
+pub fn stop_instance(data: &Path, uid: u32, expected: &str, timeout: Duration) -> Result<bool> {
+    stop_matching(data, uid, Some(expected), timeout)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn stop_matching(data: &Path, uid: u32, expected: Option<&str>, timeout: Duration) -> Result<bool> {
+    let dir = directory(data);
     let deadline = Instant::now() + timeout;
     let mut last = String::new();
-    let mut instance = None;
+    let mut instance = expected.map(str::to_owned);
+    let mut sent = false;
     loop {
-        if !owned(&dir, uid)? {
+        if !owned(&dir, uid)? && !legacy_catalog_owned(data, uid)? {
             return Ok(true);
         }
         if Instant::now() >= deadline {
-            bail!("daemon still owns its lifetime lease after Stop; {last}");
+            bail!("daemon still owns its process or catalog after Stop; {last}");
         }
-        let result = (|| -> Result<()> {
-            let status = request_before(&dir, uid, "status", deadline)?;
-            let expected = instance.get_or_insert_with(|| status.instance.clone());
-            ensure!(
-                *expected == status.instance,
-                "daemon was replaced during Stop; replacement was not stopped"
-            );
-            if !status.stopping {
-                request_before(&dir, uid, &format!("stop {expected}"), deadline)?;
+        match request_before(&dir, uid, "status", deadline) {
+            Ok(status) => {
+                let target = instance.get_or_insert_with(|| status.instance.clone());
+                // Do not swallow this as a retryable connection error.
+                ensure!(
+                    *target == status.instance,
+                    "daemon was replaced during Stop; replacement was not stopped"
+                );
+                last = format!("last observed: {}", status.stage);
+                // One request per invocation also permits an explicit retry
+                // after cleanup failed, when stopping was already latched.
+                if !sent {
+                    // Dispatch may be accepted even if its reply is lost. Do
+                    // not turn one invocation into another cleanup attempt.
+                    sent = true;
+                    match request_before(&dir, uid, &format!("stop {target}"), deadline) {
+                        Ok(answer) => {
+                            ensure!(
+                                answer.instance == *target,
+                                "daemon was replaced during Stop; replacement was not stopped"
+                            );
+                            if !answer.stopping && answer.supervisor.is_some() {
+                                ensure!(
+                                    expected.is_none(),
+                                    "target launch declined Stop; legacy shutdown needs separate authority"
+                                );
+                                return Ok(false);
+                            }
+                            last = format!("last observed: {}", answer.stage);
+                        }
+                        Err(error) => last = error.to_string(),
+                    }
+                }
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            last = error.to_string();
+            Err(error) => last = error.to_string(),
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -538,6 +597,27 @@ impl Handle {
         drop(p);
         self.0.stop.send_replace(true);
     }
+    /// Retain ownership after incomplete app cleanup, with an actionable status.
+    /// This does not synthesize another request or permit a pending restart.
+    pub fn shutdown_blocked(&self) {
+        let mut progress = self
+            .0
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.stopping = true;
+        progress.ready = false;
+        progress.stage = "shutdown needs attention; see retained logs".into();
+        progress.since = Instant::now();
+    }
+    /// Subscribe now to the next explicit Stop, even when Stop is already
+    /// latched. Used to retry failed cleanup without an automatic retry loop.
+    pub fn next_stop_request(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut receiver = self.0.stop.subscribe();
+        async move {
+            drop(receiver.changed().await);
+        }
+    }
     /// Wait for an explicit stop without depending on application IPC.
     pub async fn stopped(&self) {
         let mut rx = self.0.stop.subscribe();
@@ -555,6 +635,7 @@ impl Handle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Status {
             pid: std::process::id(),
+            supervisor: None,
             instance: self.0.instance.clone(),
             stage: p.stage.clone(),
             stage_elapsed_ms: p.since.elapsed().as_millis(),
@@ -565,6 +646,63 @@ impl Handle {
     }
 }
 
+/// Where a listener is bound before it becomes the control endpoint.
+fn next_control_socket(dir: &Path) -> PathBuf {
+    dir.join("control.next")
+}
+
+/// Prepare a private listener without displacing the current control endpoint.
+///
+/// The daemon publishes it only after its worker answers. The launcher can
+/// publish immediately because its prepared supervisor serves that listener.
+/// Only a holder of the exclusive lease may prepare or publish a replacement.
+fn prepare_control_socket(dir: &Path) -> Result<PreparedControlSocket> {
+    let next = next_control_socket(dir);
+    match std::fs::remove_file(&next) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let listener = UnixListener::bind(&next)?;
+    std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let identity = std::fs::symlink_metadata(&next)?;
+    Ok(PreparedControlSocket {
+        listener,
+        path: next,
+        identity,
+    })
+}
+
+struct PreparedControlSocket {
+    listener: UnixListener,
+    path: PathBuf,
+    identity: std::fs::Metadata,
+}
+
+impl PreparedControlSocket {
+    fn publish(&self, dir: &Path) -> Result<()> {
+        Ok(std::fs::rename(&self.path, dir.join("control.sock"))?)
+    }
+}
+
+impl Drop for PreparedControlSocket {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|current| {
+            current.dev() == self.identity.dev() && current.ino() == self.identity.ino()
+        }) {
+            drop(std::fs::remove_file(&self.path));
+        }
+    }
+}
+
+fn bind_control_socket(dir: &Path) -> Result<UnixListener> {
+    let prepared = prepare_control_socket(dir)?;
+    let listener = prepared.listener.try_clone()?;
+    prepared.publish(dir)?;
+    Ok(listener)
+}
+
 /// Early lifecycle control, independent of the Tokio startup task and project IPC.
 #[derive(Debug)]
 pub struct Control {
@@ -572,23 +710,71 @@ pub struct Control {
     handle: Handle,
     done: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The supervisor of this daemon's launch, which can take it back.
+    handoff: Option<launch::Handoff>,
+}
+
+/// Ownership established before replacing a daemon image.
+#[derive(Debug)]
+pub struct ExecEnvironment {
+    /// Private launch markers required by the next image.
+    pub markers: Vec<(&'static str, String)>,
+    /// The supervisor holds the catalog until the next image takes control.
+    /// Keep the caller's descriptor close-on-exec and omit its inheritance
+    /// marker when this is true. Otherwise preserve it through the legacy path.
+    pub catalog_retained_by_supervisor: bool,
 }
 impl Control {
     /// Bind before any slow startup work. The exclusive lease permits stale-socket removal.
-    #[allow(clippy::disallowed_methods)]
+    ///
+    /// A launched daemon takes the endpoint from its launch supervisor, under
+    /// the same launch identity, and returns only once that supervisor has
+    /// given up its authority to terminate this process.
     ///
     /// # Errors
     /// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
+    /// A launch that was stopped before this point is also an error.
     pub fn bind(lease: Lease) -> Result<Self> {
+        Self::bind_with_worker(lease, || {})
+    }
+
+    fn bind_with_worker(
+        mut lease: Lease,
+        before_serve: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
+        let handoff = lease.handoff.take();
+        launch::recorded("daemon.control_bind", Self::launch, || {
+            let control = Self::serve(lease, handoff, before_serve)?;
+            // The endpoint is answering. A supervisor that accepted a Stop
+            // before this moment refuses, and dropping the control retires it.
+            if let Some(handoff) = &control.handoff {
+                handoff.take_control()?;
+            }
+            Ok(control)
+        })
+    }
+
+    fn launch(&self) -> Option<&str> {
+        self.handoff.as_ref().map(launch::Handoff::launch)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn serve(
+        lease: Lease,
+        handoff: Option<launch::Handoff>,
+        before_serve: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
         let socket = lease.dir.join("control.sock");
-        match std::fs::remove_file(&socket) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let listener = UnixListener::bind(&socket)?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
+        let prepared = prepare_control_socket(&lease.dir)?;
+        let listener = prepared.listener.try_clone()?;
+        let socket_identity = prepared.identity.clone();
+        // Only the supervisor can safely retire a supervised endpoint: a late
+        // handback can replace it even after this daemon's request timed out.
+        let retire_endpoint = handoff.is_none();
+        let instance = handoff.as_ref().map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |handoff| handoff.launch().to_owned(),
+        );
         let uid = nix::unistd::geteuid().as_raw();
         let (stop, _) = watch::channel(false);
         let handle = Handle(Arc::new(Shared {
@@ -600,7 +786,7 @@ impl Control {
                 activated: false,
             }),
             stop,
-            instance: uuid::Uuid::new_v4().to_string(),
+            instance,
             log: std::env::var_os(LOG_ENV).map(PathBuf::from),
         }));
         let done = Arc::new(AtomicBool::new(false));
@@ -609,6 +795,7 @@ impl Control {
         let thread = std::thread::Builder::new()
             .name("locald-control".into())
             .spawn(move || {
+                before_serve();
                 while !worker_done.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
@@ -648,14 +835,39 @@ impl Control {
                         Err(_) => break,
                     }
                 }
-                drop(std::fs::remove_file(socket));
+                // A restart may already have replaced this endpoint with the
+                // supervisor's. Retire only the socket this thread created.
+                if retire_endpoint
+                    && std::fs::symlink_metadata(&socket).is_ok_and(|current| {
+                        current.dev() == socket_identity.dev()
+                            && current.ino() == socket_identity.ino()
+                    })
+                {
+                    drop(std::fs::remove_file(socket));
+                }
             })?;
-        Ok(Self {
+        let control = Self {
             lease,
             handle,
             done,
             thread: Some(thread),
-        })
+            handoff,
+        };
+        // Do not replace the supervisor's endpoint merely because bind or
+        // thread creation returned. Prove the worker can answer first. If
+        // worker startup stalls, the supervisor still owns and stops us.
+        let answering = request_socket_before(
+            &prepared.path,
+            uid,
+            "status",
+            Instant::now() + CONTROL_TIMEOUT,
+        )?;
+        ensure!(
+            answering.instance == control.handle.0.instance,
+            "unexpected prepared control endpoint"
+        );
+        prepared.publish(&control.lease.dir)?;
+        Ok(control)
     }
     /// Progress/cancellation handle for initialization and managed shutdown.
     #[must_use]
@@ -664,17 +876,89 @@ impl Control {
     }
     /// Preserve the launch lease across daemon exec; endpoint itself closes.
     ///
+    /// Nothing answers for the daemon from the exec until the new image binds
+    /// control, and a supervised launch parts from its supervisor. Prefer
+    /// [`Self::exec_environment`], which leaves no such gap.
+    ///
     /// # Errors
     /// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
     pub fn prepare_exec(&self) -> Result<RawFd> {
         self.lease.prepare_exec()
     }
-    /// Restore close-on-exec if replacement failed.
+    /// Preserve the launch across daemon exec, giving it back to its
+    /// supervisor until the new image takes control.
+    ///
+    /// Returns the private environment markers the new image must be given.
+    /// Call only after this daemon's services have stopped: from here until the
+    /// new image binds control, the supervisor answers for the launch and a
+    /// Stop terminates this process outright. Unlike [`Self::prepare_exec`],
+    /// this leaves no part of the restart without an owner that can stop it.
+    ///
+    /// # Errors
+    /// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
+    pub fn exec_environment(&self) -> Result<Vec<(&'static str, String)>> {
+        Ok(self.prepare_restart(None)?.markers)
+    }
+
+    /// Retain the catalog in the supervisor until the next image takes control.
+    ///
+    /// This prevents an older replacement from using an inherited catalog lock
+    /// to start apps while the supervisor still has raw termination authority.
+    /// The supplied descriptor is made close-on-exec before transfer. Only an
+    /// explicit supervisor acknowledgement establishes retention; callers must
+    /// preserve legacy inheritance when the returned flag is false.
+    /// Call with the process-spawn descriptor guard held, after apps stop.
+    ///
+    /// # Errors
+    /// Returns descriptor or handoff errors without permitting replacement.
+    pub fn exec_environment_with_catalog(
+        &self,
+        catalog: BorrowedFd<'_>,
+    ) -> Result<ExecEnvironment> {
+        inheritable(catalog.as_raw_fd(), false)?;
+        self.prepare_restart(Some(catalog))
+    }
+
+    fn prepare_restart(&self, catalog: Option<BorrowedFd<'_>>) -> Result<ExecEnvironment> {
+        let mut markers = vec![(LEASE_FD_ENV, self.lease.prepare_exec()?.to_string())];
+        let mut catalog_retained_by_supervisor = false;
+        if let Some(handoff) = &self.handoff {
+            match handoff.return_launch(catalog) {
+                Ok(Some(marker)) => {
+                    markers.push((launch::HANDOFF_ENV, marker));
+                    catalog_retained_by_supervisor = catalog.is_some();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Err(restore) = self.lease.cancel_exec() {
+                        return Err(error.context(format!(
+                            "also failed to restore lease descriptor: {restore:#}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(ExecEnvironment {
+            markers,
+            catalog_retained_by_supervisor,
+        })
+    }
+    /// Restore close-on-exec if replacement failed. A launch already given
+    /// back stays with its supervisor; this daemon should exit.
     ///
     /// # Errors
     /// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
     pub fn cancel_exec(&self) -> Result<()> {
-        self.lease.cancel_exec()
+        let handoff = self.handoff.as_ref().map(launch::Handoff::keep).transpose();
+        let lease = self.lease.cancel_exec();
+        match (handoff, lease) {
+            (Err(error), Err(restore)) => Err(error.context(format!(
+                "also failed to restore lease descriptor: {restore:#}"
+            ))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            _ => Ok(()),
+        }
     }
 }
 impl Drop for Control {
@@ -686,9 +970,201 @@ impl Drop for Control {
     }
 }
 
+/// Wait, within a bound, for a released lease to be observable as absence.
+///
+/// Release is exact but not instantaneous inside one test process: a child
+/// that another test is forking holds a copy of every descriptor, this lease
+/// included, until its exec or its own cleanup. A lease that stays held past
+/// the bound is a real owner, and still fails the test.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+fn assert_released(data: &Path, uid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let observed = observe(data, uid).unwrap();
+        if matches!(observed, Observation::Absent) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon ownership was not released: {observed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_lost_stop_response_does_not_dispatch_another_cleanup_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = Lease::reserve(dir.path()).unwrap().unwrap();
+        let listener = bind_control_socket(&directory(dir.path())).unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let exchange = Instant::now() + Duration::from_millis(200);
+                let request = crate::ipc::read_before(&mut stream, exchange, 128, true).unwrap();
+                if request.starts_with(b"stop ") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    // Accepted, but close the connection without a reply.
+                    continue;
+                }
+                let status = serde_json::json!({
+                    "pid": std::process::id(), "instance": "lost-reply",
+                    "stage": "shutdown needs attention", "stage_elapsed_ms": 0,
+                    "ready": false, "stopping": seen.load(Ordering::SeqCst) > 0,
+                    "supervisor": null, "log": null,
+                });
+                let response = format!("{status}\n");
+                let _ = crate::ipc::write_before(&mut stream, response.as_bytes(), exchange);
+            }
+            drop(lease);
+        });
+        let result = stop_instance(
+            dir.path(),
+            nix::unistd::geteuid().as_raw(),
+            "lost-reply",
+            Duration::from_millis(200),
+        );
+        done.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert!(
+            result.is_err(),
+            "lost reply does not establish successful cleanup"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn targeted_stop_rejects_a_successor_without_waiting_or_stopping_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control::bind(Lease::reserve(dir.path()).unwrap().unwrap()).unwrap();
+        let started = Instant::now();
+        let error = stop_instance(
+            dir.path(),
+            nix::unistd::geteuid().as_raw(),
+            "old-launch",
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("replacement was not stopped"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!control.handle.status().stopping);
+    }
+
+    #[test]
+    fn retiring_control_preserves_a_replacement_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control::bind(Lease::reserve(dir.path()).unwrap().unwrap()).unwrap();
+        let socket = directory(dir.path()).join("control.sock");
+        let replacement = bind_control_socket(&directory(dir.path())).unwrap();
+        let identity = std::fs::symlink_metadata(&socket).unwrap();
+        drop(control);
+        let current = std::fs::symlink_metadata(&socket).unwrap();
+        assert_eq!(
+            (identity.dev(), identity.ino()),
+            (current.dev(), current.ino())
+        );
+        drop(replacement);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn concurrent_read_only_probe_is_not_a_daemon_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Lease::reserve(dir.path()).unwrap().unwrap());
+        let uid = nix::unistd::geteuid().as_raw();
+        let observer = open_lease(&directory(dir.path()), uid, false).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(observer.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+            0
+        );
+        assert!(matches!(
+            observe(dir.path(), uid).unwrap(),
+            Observation::Absent
+        ));
+        assert!(!stop(dir.path(), uid, Duration::from_millis(100)).unwrap());
+        assert_eq!(
+            unsafe { libc::flock(observer.as_raw_fd(), libc::LOCK_UN) },
+            0
+        );
+    }
+
+    #[test]
+    fn stop_does_not_report_success_while_catalog_ownership_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control::bind(Lease::reserve(dir.path()).unwrap().unwrap()).unwrap();
+        let id = control.handle.status().instance;
+        let catalog = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join("catalog.writer.lock"))
+            .unwrap();
+        assert!(lock(&catalog).unwrap());
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(control.handle().stopped());
+            drop(control);
+            std::thread::sleep(Duration::from_millis(200));
+            drop(catalog);
+        });
+        let error = stop_instance(
+            dir.path(),
+            nix::unistd::geteuid().as_raw(),
+            &id,
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("process or catalog"));
+        worker.join().unwrap();
+        assert_released(dir.path(), nix::unistd::geteuid().as_raw());
+    }
+
+    #[test]
+    fn explicit_stop_retries_failed_cleanup_without_an_automatic_retry_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control::bind(Lease::reserve(dir.path()).unwrap().unwrap()).unwrap();
+        let id = control.handle.status().instance;
+        let uid = nix::unistd::geteuid().as_raw();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let handle = control.handle();
+                handle.stopped().await;
+                let retry = handle.next_stop_request();
+                handle.shutdown_blocked();
+                tokio::time::timeout(Duration::from_secs(3), retry)
+                    .await
+                    .unwrap();
+            });
+            drop(control);
+        });
+        assert!(stop_instance(dir.path(), uid, &id, Duration::from_millis(200)).is_err());
+        let Observation::Present(status) = observe(dir.path(), uid).unwrap() else {
+            panic!("failed cleanup must retain ownership")
+        };
+        assert!(status.stage.contains("needs attention"));
+        assert!(status.stopping && !status.ready);
+        assert!(stop_instance(dir.path(), uid, &id, Duration::from_secs(3)).unwrap());
+        worker.join().unwrap();
+        assert_released(dir.path(), uid);
+    }
     #[test]
     fn lease_distinguishes_unreachable_owner_from_absence() {
         let dir = tempfile::tempdir().unwrap();
@@ -704,12 +1180,7 @@ mod tests {
         ));
         assert!(Lease::reserve(dir.path()).unwrap().is_none());
         drop(lease);
-        // A concurrent fork can briefly retain a CLOEXEC descriptor until exec.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !matches!(observe(dir.path(), uid).unwrap(), Observation::Absent) {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_released(dir.path(), uid);
     }
     #[tokio::test]
     async fn control_can_stop_before_application_ipc_and_blocks_activation() {
@@ -738,10 +1209,7 @@ mod tests {
             .restart_unless_stopping(|| panic!("accepted Stop must veto restart"))
             .unwrap();
         drop(control);
-        assert!(matches!(
-            observe(dir.path(), uid).unwrap(),
-            Observation::Absent
-        ));
+        assert_released(dir.path(), uid);
     }
     #[test]
     fn a_stale_control_socket_never_counts_as_a_live_owner() {
@@ -752,45 +1220,13 @@ mod tests {
         let stale = UnixListener::bind(&path).unwrap();
         drop(stale);
         drop(lease);
-        assert!(matches!(
-            observe(dir.path(), uid).unwrap(),
-            Observation::Absent
-        ));
+        assert_released(dir.path(), uid);
         let control = Control::bind(Lease::reserve(dir.path()).unwrap().unwrap()).unwrap();
         assert!(matches!(
             observe(dir.path(), uid).unwrap(),
             Observation::Present(_)
         ));
         drop(control);
-    }
-
-    #[test]
-    fn launch_reservation_survives_parent_close_and_keeps_each_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("slow-entry");
-        std::fs::write(
-            &program,
-            "#!/bin/sh\necho retained-output\nexec /bin/sleep 0.2\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut first = launch(dir.path(), &program).unwrap().unwrap();
-        assert!(launch(dir.path(), &program).unwrap().is_none());
-        first.wait().unwrap();
-        let mut second = launch(dir.path(), &program).unwrap().unwrap();
-        second.wait().unwrap();
-        let logs: Vec<_> = std::fs::read_dir(directory(dir.path()))
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|e| e.file_name().to_string_lossy().starts_with("launch-"))
-            .collect();
-        assert_eq!(logs.len(), 2);
-        for log in logs {
-            assert_eq!(
-                std::fs::read_to_string(log.path()).unwrap(),
-                "retained-output\n"
-            );
-        }
     }
 
     #[test]
