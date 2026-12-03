@@ -68,6 +68,48 @@ same helper code and now runs after lifecycle control and logging are establishe
 These changes make another delay observable and stoppable; they do not repair
 the dependency's cancellation protocol or identify the original stalled phase.
 
+### Helper cleanup investigation — December 3, 2026
+
+An isolated reproduction now establishes a specific lost-notification defect
+in the pinned `xpc-connection` revision
+`cd4fb3d05edb4292ccb9566ae27cdeb874222d2a`. A nonexistent test-specific Mach
+service causes the native handler to receive final connection invalidation.
+When Rust consumes that event, client destruction finishes. When the event
+remains unread, the client's `event_handler_is_running` flag remains true.
+Destruction replaces the handler, cancels an already-invalid connection, and
+waits for a second notification that does not arrive. The externally bounded
+Rust fixture was sampled in `XpcClient::drop` →
+`cancel_and_wait_for_event_handler` → `Receiver::recv`. Its owner then terminated
+and reaped only that disposable process. Both adjacent consumed-event controls
+completed normally.
+
+Independent native fixtures confirm the ordering. Ordinary response followed
+by cancellation completes; deliberately holding an executing handler delays
+cleanup until the handler returns. Cancelling the anonymous peer or listener
+after a response produces `CONNECTION_INTERRUPTED`, after which client
+cancellation completes. It does not reproduce final `CONNECTION_INVALID` after
+a successful reply. The real helper's normal request loop stays open after
+replies. Therefore this defect is established, but it is **not established as
+the cause of the December 2 startup delay**. The lost incident prefix prevents assigning
+that delay to client cleanup.
+
+The correction should keep one native event handler and record final invalidation
+independently of Rust stream polling. A native prototype of that arrangement
+passes the already-invalid, ordinary-response and held-handler cases. Caller
+waiting must also be bounded without abandoning an unlimited number of worker
+threads or freeing callback state prematurely. Notifications must not panic if
+the caller has stopped waiting. The shared listener cleanup needs the same
+audit; successful bind replies must retain ownership of their file descriptors
+even if later cleanup reports an error. These are requirements for the next
+dependency correction, not claims that a production fix has shipped.
+
+No installed helper was contacted by these fixtures. They used only anonymous
+XPC connections and nonexistent test-specific service names. The dependency
+cache, helper registration, signing, trust and everyday daemon were unchanged.
+Raw fixture sources, logs, timing, process samples and result manifests are
+retained locally under `.local/helper-cleanup-20261203/` in the investigation
+worktree.
+
 ## Acceptance and remaining gate
 
 Qualification uses separate daemon state, test ports and disposable apps. It
@@ -102,3 +144,21 @@ Before/after snapshots matched the installed binary, CA, project configurations,
 registrations/policies and service PIDs. The whiteboard's trusted HTTPS URL was
 rechecked successfully. No Linux run or standard-mode installation/rollback was
 performed for this correction.
+
+### Linux qualification status — December 3, 2026
+
+Linux tests have **not run on the lifecycle correction**. The successful full
+Linux run for merged PR #158 covers its base, not this change. The configured
+Docker endpoint is unavailable, Lima has no instances, and the saved Linux SSH
+host did not answer within the connection deadline. The existing GitHub CI
+workflow runs on PRs, main pushes and its nightly schedule; it has no manual
+dispatch entry point. This branch remains unpublished.
+
+The next Linux run needs an available isolated Linux runner or publication of
+the reviewed branch as a draft PR. The existing PR lane covers all-feature
+workspace tests and the daemon-lifecycle e2e suite. Full qualification also
+needs the stable/default lane, workspace doctests and the complete privileged
+e2e invocation from the main lane, on a disposable Linux runner. Do not run
+privileged setup against a shared Linux development environment merely to
+obtain that result. No passing result is inferred from macOS tests or from the
+absence of a runner.

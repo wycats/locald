@@ -73,6 +73,14 @@ binary, project policies and running apps remain the baseline. A future switch
 requires qualification of the standard macOS installation path and bounded
 rollback; the first everyday managed-try walkthrough remains pending.
 
+The December 3 isolated helper investigation reproduced a lost-invalidation
+cleanup hang in the exact pinned XPC dependency. It supports tracking native
+connection closure independently of whether Rust has consumed the event. Normal
+reply cleanup worked; the original startup delay remains unexplained. No helper
+fix is installed. Linux qualification of the lifecycle correction is pending an
+available isolated runner or draft-PR CI; the successful PR #158 run only covers
+the base. See the lifecycle design's dated investigation and qualification notes.
+
 ## Next increment: managed `try`
 
 The user has selected managed `locald try` as the next work. The
