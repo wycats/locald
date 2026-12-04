@@ -316,7 +316,7 @@ def main():
         directory.mkdir()
         fixtures[name] = directory
         (directory / "server.py").write_text(
-            "import http.server,os,time,faulthandler\n"
+            "import http.server,socketserver,os,time,faulthandler\n"
             "faulthandler.dump_traceback_later(10, repeat=False)\n"
             "print('fixture entered; pid='+str(os.getpid()),flush=True)\n"
             f"time.sleep({delay})\n"
@@ -324,8 +324,12 @@ def main():
             " def do_GET(self):\n"
             "  self.send_response(200);self.end_headers();"
             f"self.wfile.write({('fixture:' + name + chr(10)).encode()!r})\n"
-            "print('constructing HTTPServer',flush=True)\n"
-            "server=http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),Handler)\n"
+            # HTTPServer performs reverse DNS between bind and listen. The
+            # preserved Python3.15 failure is separate from lifecycle timing.
+            # This fixture needs only a literal loopback socket and HTTP body.
+            "class FixtureServer(socketserver.TCPServer):\n allow_reuse_address=True\n"
+            "print('constructing literal-loopback server',flush=True)\n"
+            "server=FixtureServer(('127.0.0.1',int(os.environ['PORT'])),Handler)\n"
             "faulthandler.cancel_dump_traceback_later()\n"
             "print('server listening',flush=True)\nserver.serve_forever()\n")
         command = f"{sys.executable} server.py"
