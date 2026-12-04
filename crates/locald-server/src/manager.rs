@@ -1,6 +1,8 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::option_if_let_else)]
 mod drafts;
+mod project_verification;
+mod runtime_recovery;
 
 enum EnsureProjectIntent {
     Demand(DemandKey),
@@ -36,7 +38,7 @@ use crate::publication::{
 use crate::runtime::Runtime;
 use crate::state::StateManager;
 use anyhow::{Context, Result};
-use futures_util::{StreamExt, future::BoxFuture};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use locald_core::attachments::{
     Attachment, AttachmentCompatibilityEvidence, AttachmentSource, AttachmentStore,
     AttachmentStoreSnapshot, EditorSession, ManualCliSession, ProjectFilter, ProjectListEntry,
@@ -53,9 +55,10 @@ use locald_core::service::{
     ListenerName, ServiceContext, ServiceController, ServiceFactory, ServiceKey, ServiceName,
     ServiceRuntimeBindings,
 };
+#[cfg(test)]
+use locald_core::state::PersistedProcessIdentity;
 use locald_core::state::{
-    HealthSource, HealthStatus, PersistedProcessIdentity, PersistedServiceState, ServerState,
-    ServiceState,
+    HealthSource, HealthStatus, PersistedServiceState, ServerState, ServiceState,
 };
 use locald_core::{
     AgentConversationKey, AgentProjectRegistration, AgentProjectStatus, AgentServiceStatus,
@@ -71,6 +74,7 @@ use locald_core::{
 };
 use locald_hosts::HostSet;
 use locald_publisher_protocol as publisher_protocol;
+#[cfg(test)]
 use nix::sys::signal::Signal;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1262,6 +1266,8 @@ pub(crate) enum RuntimeSnapshot {
         port: Option<u16>,
     },
     Controller(Arc<tokio::sync::Mutex<dyn ServiceController>>),
+    /// Dashboard reads cannot queue behind prepare/start/stop in another project.
+    ControllerReadOnly(Arc<tokio::sync::Mutex<dyn ServiceController>>),
 }
 
 #[derive(Clone, Debug)]
@@ -1311,13 +1317,20 @@ pub struct ProcessManager {
     deferred_generated_file_cleanups: Arc<Mutex<Vec<DeferredGeneratedFileCleanup>>>,
     generated_file_cleanup_retry_lock: Arc<Mutex<()>>,
     drafts: crate::drafts::DraftStore,
-    draft_operations: Arc<Mutex<()>>,
+    draft_operations: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     availability_data_dir: PathBuf,
     availability_clock: SharedAvailabilityClock,
     lifecycle_journal: LifecycleJournal,
     catalog_publication_journal: CatalogPublicationJournal,
-    runtime_projection_lock: Arc<Mutex<()>>,
+    runtime_projection_lock: Arc<RwLock<()>>,
+    project_verification: Arc<project_verification::ProjectVerification>,
+    checkout_inspection_slots: Arc<tokio::sync::Semaphore>,
+    checkout_inspection_stop: Arc<Notify>,
     state_persistence_lock: Arc<Mutex<()>>,
+    // Exact observations of controller ownership, keyed by generation. A busy
+    // project retains this evidence while another project persists its state.
+    runtime_recovery_snapshots: Arc<StdMutex<HashMap<ServiceKey, (u64, PersistedServiceState)>>>,
+    previous_runtime: Arc<StdMutex<runtime_recovery::PreviousRuntimeRecovery>>,
     next_controller_generation: Arc<AtomicU64>,
     shutting_down: Arc<AtomicBool>,
     #[cfg(test)]
@@ -2326,13 +2339,20 @@ impl ProcessManager {
             deferred_generated_file_cleanups: Arc::new(Mutex::new(Vec::new())),
             generated_file_cleanup_retry_lock: Arc::new(Mutex::new(())),
             drafts: crate::drafts::DraftStore::new(&availability_data_dir),
-            draft_operations: Arc::new(Mutex::new(())),
+            draft_operations: Arc::new(Mutex::new(HashMap::new())),
             availability_data_dir,
             availability_clock,
             lifecycle_journal,
             catalog_publication_journal,
-            runtime_projection_lock: Arc::new(Mutex::new(())),
+            runtime_projection_lock: Arc::new(RwLock::new(())),
+            project_verification: Arc::new(project_verification::ProjectVerification::default()),
+            checkout_inspection_slots: project_verification::inspection_slots(),
+            checkout_inspection_stop: Arc::new(Notify::new()),
             state_persistence_lock: Arc::new(Mutex::new(())),
+            runtime_recovery_snapshots: Arc::new(StdMutex::new(HashMap::new())),
+            previous_runtime: Arc::new(StdMutex::new(
+                runtime_recovery::PreviousRuntimeRecovery::default(),
+            )),
             next_controller_generation: Arc::new(AtomicU64::new(1)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -2532,13 +2552,13 @@ impl ProcessManager {
         domain: Option<String>,
         path: Option<PathBuf>,
         proxy_ports: (Option<u16>, Option<u16>),
-        health_status: HealthStatus,
+        mut health_status: HealthStatus,
         health_source: HealthSource,
         snapshot: RuntimeSnapshot,
         service_config: Option<&ServiceConfig>,
         workspace: Option<String>,
         constellation: Option<String>,
-        warnings: Vec<String>,
+        mut warnings: Vec<String>,
     ) -> ServiceStatus {
         use locald_core::ipc::ServiceType;
 
@@ -2559,6 +2579,22 @@ impl ProcessManager {
             RuntimeSnapshot::Controller(c) => {
                 let state = c.lock().await.read_state().await;
                 (state.status, state.pid, state.port)
+            }
+            RuntimeSnapshot::ControllerReadOnly(c) => {
+                let state = c.try_lock().ok().and_then(|controller| {
+                    futures_util::FutureExt::now_or_never(controller.read_state())
+                });
+                match state {
+                    Some(state) => (state.status, state.pid, state.port),
+                    None => {
+                        health_status = HealthStatus::Starting;
+                        warnings.push(
+                            "Service status is waiting for the current operation to finish."
+                                .to_owned(),
+                        );
+                        (ServiceState::Building, None, None)
+                    }
+                }
             }
         };
 
@@ -2647,9 +2683,23 @@ impl ProcessManager {
     ) -> ServiceStatus {
         use locald_core::ipc::ServiceType;
 
-        let (publication_state, explanation, next_step) = if record.presence
-            == CatalogPresence::Missing
+        let (publication_state, explanation, next_step) = if self
+            .project_verification_pending(record.id)
         {
+            let error = self.project_verification_error(record.id);
+            (
+                PublicationState::WaitingForPublisher,
+                error.as_ref().map_or_else(
+                    || "locald is checking this project's checkout, availability setting, and previous processes before allowing traffic.".to_owned(),
+                    |error| format!("locald could not finish this project's startup checks: {error}"),
+                ),
+                Some(if error.is_some() {
+                    "Inspect this project's status for the failed check. Other projects remain available."
+                } else {
+                    "Wait for this project's startup checks to finish. Other projects remain available."
+                }.to_owned()),
+            )
+        } else if record.presence == CatalogPresence::Missing {
             Self::published_state_guidance(PublicationState::InstanceMissing)
         } else if let Some(exact_state) = exact_state {
             // Domain routing obtained this state atomically with its optional
@@ -3752,6 +3802,16 @@ impl ProcessManager {
             project_locator.to_str().is_some(),
             "published endpoint project locator must be valid UTF-8"
         );
+        if self
+            .pending_catalog_projection_for_path(project_locator)
+            .await
+            .is_some()
+        {
+            anyhow::bail!(
+                "locald is still checking the catalogued project at {}; retry publisher resolution after its startup checks finish",
+                project_locator.display()
+            );
+        }
 
         match self.resolve_lifecycle_target(project_locator).await? {
             LifecycleTargetResolution::Catalogued(target) => Ok(target.instance_id),
@@ -3780,33 +3840,47 @@ impl ProcessManager {
         let _publisher_transition = self.publisher_transition_lock.lock().await;
         self.ensure_lifecycle_publication_available()?;
         let catalog = self.registry.lock().await.clone();
+        for instance_id in catalog.instances.keys().copied() {
+            if self.project_verification_pending(instance_id) {
+                self.publisher_authority
+                    .set_project_verification_pending(instance_id)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
+        }
         self.publisher_authority
             .reconcile_catalog(&catalog)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))
             .context("failed to reconcile publisher declarations during startup")?;
 
-        for instance_id in catalog.instances.keys().copied() {
-            let paused = if self.availability_record_exists(instance_id).await? {
-                self.load_availability(instance_id)
-                    .await?
-                    .snapshot()
-                    .await?
-                    .is_paused()
-            } else {
-                false
-            };
-            self.publisher_authority
-                .set_project_paused(instance_id, paused)
-                .await
-                .map_err(|error| anyhow::anyhow!(error.to_string()))
-                .with_context(|| {
-                    format!(
-                        "failed to hydrate publisher pause policy for project instance {instance_id}"
-                    )
-                })?;
-        }
         Ok(())
+    }
+
+    /// Publish only this project's verified policy. Reading its durable record
+    /// must not hold either global publication lock. A concurrent policy change
+    /// wins over the snapshot read here.
+    pub(crate) async fn hydrate_project_publisher_availability_state(
+        &self,
+        instance_id: ProjectInstanceId,
+    ) -> Result<()> {
+        let revision = self
+            .publisher_authority
+            .project_policy_revision(instance_id)
+            .await;
+        let paused = self
+            .load_availability(instance_id)
+            .await?
+            .snapshot()
+            .await?
+            .is_paused();
+        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let _publisher_transition = self.publisher_transition_lock.lock().await;
+        self.ensure_lifecycle_publication_available()?;
+        self.publisher_authority
+            .hydrate_project_policy(instance_id, revision, paused)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
     }
 
     /// Resolve and prepare one declared published service under the same
@@ -3826,6 +3900,20 @@ impl ProcessManager {
                 )
             })?;
         let project_locator = arguments.project_locator.as_path().to_path_buf();
+
+        // The expected stable identity is supplied by the caller. Reject its
+        // pending startup gate before touching the checkout or admitting work.
+        let expected_is_pending = self.registry.lock().await.instances.keys().any(|instance| {
+            instance.as_uuid() == arguments.expected_project_instance_id.as_uuid()
+                && self.project_verification_pending(*instance)
+        });
+        if expected_is_pending {
+            return Err(publisher_protocol::ProtocolError::new(
+                publisher_protocol::StableErrorCode::Internal,
+                "locald is still checking this project's checkout, availability setting, and previous processes",
+                Some("retry after this project's startup checks finish".to_owned()),
+            ));
+        }
 
         let resolved = self
             .resolve_published_endpoint_project_instance(&project_locator)
@@ -4466,7 +4554,7 @@ impl ProcessManager {
         let _runtime_projection_guard = self
             .await_publisher_cold_admission(
                 Some(publisher_admission),
-                self.runtime_projection_lock.lock(),
+                self.runtime_projection_lock.read(),
             )
             .await?;
 
@@ -4520,6 +4608,41 @@ impl ProcessManager {
     }
 
     async fn persist_state_checked(&self) -> Result<()> {
+        self.persist_state_for_instance_checked(None).await
+    }
+
+    async fn persist_state_for_instance_checked(
+        &self,
+        required_instance: Option<ProjectInstanceId>,
+    ) -> Result<()> {
+        // A project's fresh ownership read may wait for its controller. Do
+        // that before taking the shared persistence boundary so another app
+        // can still publish its own recovery evidence in the meantime.
+        let required_controllers = {
+            let services = self.services.lock().await;
+            services
+                .iter()
+                .filter_map(|(key, service)| {
+                    if required_instance != Some(service.instance_id) {
+                        return None;
+                    }
+                    match &service.runtime_state {
+                        ServiceRuntime::Controller(controller) => Some((
+                            key.clone(),
+                            service.controller_generation,
+                            controller.clone(),
+                        )),
+                        ServiceRuntime::None => None,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut required_observations = HashMap::new();
+        for (key, generation, controller) in required_controllers {
+            let guard = controller.clone().lock_owned().await;
+            let state = guard.read_state().await;
+            required_observations.insert(key, (generation, controller, guard, state));
+        }
         let _persistence_guard = self.state_persistence_lock.lock().await;
         let mut services_data = Vec::new();
         {
@@ -4534,18 +4657,65 @@ impl ProcessManager {
                     service.health_status,
                     service.health_source,
                     service.runtime_state.clone(),
+                    service.controller_generation,
                 ));
             }
         }
 
         let mut service_states = Vec::new();
-        for (service_key, name, instance_id, config, path, health_status, health_source, runtime) in
-            services_data
+        // Retain required controller ownership through the durable save. The
+        // fresh observation cannot be replaced by a later start/stop while it
+        // waits behind a different project's disk publication.
+        let mut required_guards = Vec::new();
+        for (
+            service_key,
+            name,
+            instance_id,
+            config,
+            path,
+            health_status,
+            health_source,
+            runtime,
+            generation,
+        ) in services_data
         {
             let (pid, process_identity, port, status, container_id) = match runtime {
                 ServiceRuntime::Controller(c) => {
-                    let guard = c.lock().await;
-                    let state = guard.read_state().await;
+                    let required = required_instance == Some(instance_id);
+                    let (guard, observation) = if required {
+                        let (observed_generation, observed_controller, guard, state) =
+                            required_observations
+                                .remove(&service_key)
+                                .with_context(|| {
+                                    format!("service `{name}` changed while collecting ownership")
+                                })?;
+                        anyhow::ensure!(
+                            observed_generation == generation
+                                && Arc::ptr_eq(&observed_controller, &c),
+                            "service `{name}` changed controller while collecting ownership"
+                        );
+                        (Some(guard), Some(state))
+                    } else {
+                        let guard = c.clone().try_lock_owned().ok();
+                        let observation = guard
+                            .as_ref()
+                            .and_then(|guard| guard.read_state().now_or_never());
+                        (guard, observation)
+                    };
+                    let Some(state) = observation else {
+                        let cached = self.runtime_recovery_snapshots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&service_key)
+                            .filter(|(cached_generation, _)| *cached_generation == generation)
+                            .map(|(_, state)| state.clone())
+                            .with_context(|| format!(
+                                "service `{name}` has no ownership snapshot for its busy controller generation"
+                            ))?;
+                        service_states.push((instance_id, cached));
+                        continue;
+                    };
+                    let guard = guard.expect("runtime observation requires controller ownership");
                     let container_id = guard.get_metadata("container_id");
                     let pid = guard.owned_process_id().or_else(|| {
                         (state.status == ServiceState::Running)
@@ -4553,13 +4723,17 @@ impl ProcessManager {
                             .flatten()
                     });
                     let process_identity = pid.and_then(|_| guard.process_identity());
-                    (
+                    let ownership = (
                         pid,
                         process_identity,
                         state.port,
                         state.status,
                         container_id,
-                    )
+                    );
+                    if required {
+                        required_guards.push(guard);
+                    }
+                    ownership
                 }
                 ServiceRuntime::None => (
                     None,
@@ -4570,256 +4744,52 @@ impl ProcessManager {
                 ),
             };
 
-            service_states.push((
-                instance_id,
-                PersistedServiceState {
-                    service_key: Some(service_key),
-                    name,
-                    config,
-                    path,
-                    pid,
-                    process_identity,
-                    container_id,
-                    port,
-                    status,
-                    health_status,
-                    health_source,
-                },
-            ));
+            let snapshot = PersistedServiceState {
+                service_key: Some(service_key.clone()),
+                name,
+                config,
+                path,
+                pid,
+                process_identity,
+                container_id,
+                port,
+                status,
+                health_status,
+                health_source,
+            };
+            self.runtime_recovery_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(service_key, (generation, snapshot.clone()));
+            service_states.push((instance_id, snapshot));
         }
+        anyhow::ensure!(
+            required_observations.is_empty(),
+            "a required controller was removed while collecting ownership"
+        );
 
-        let state = ServerState {
+        let mut state = ServerState {
             services: service_states
                 .into_iter()
                 .map(|(_, service)| service)
                 .collect(),
         };
 
-        self.state_manager.save(&state).await
+        // A different project becoming healthy must not erase ownership
+        // evidence that this daemon has not yet confirmed safe to release.
+        state
+            .services
+            .extend(self.retained_previous_runtime_records());
+
+        let result = self.state_manager.save(&state).await;
+        drop(required_guards);
+        result
     }
 
     async fn persist_state(&self) {
         if let Err(error) = self.persist_state_checked().await {
             error!("Failed to persist state: {error}");
         }
-    }
-
-    /// Reconcile process evidence left by the previous daemon before lifecycle
-    /// IPC can launch anything new. Cleanup is bounded across all recorded
-    /// processes, and handles are cleared only after the OS confirms that both
-    /// the recorded process and process group are gone.
-    pub(crate) async fn reconcile_stale_runtime_state(&self) -> Result<RuntimeRestorePlan> {
-        let _persistence_guard = self.state_persistence_lock.lock().await;
-        let mut state = self.state_manager.load().await?;
-        info!(
-            "Reconciling stale runtime state: found {} services",
-            state.services.len()
-        );
-
-        let mut recorded_processes = HashMap::<u32, Option<PersistedProcessIdentity>>::new();
-        for service in &state.services {
-            let Some(pid) = service.pid else {
-                continue;
-            };
-            recorded_processes
-                .entry(pid)
-                .and_modify(|identity| {
-                    if *identity != service.process_identity {
-                        *identity = None;
-                    }
-                })
-                .or_insert_with(|| service.process_identity.clone());
-        }
-        let mut pending = HashMap::new();
-        let mut confirmed_gone = HashSet::new();
-        let mut failures = HashMap::<u32, String>::new();
-
-        for (pid, identity) in recorded_processes {
-            let Some(identity) = identity else {
-                match self.runtime.process.unverified_stale_process_exists(pid) {
-                    Ok(false) => {
-                        confirmed_gone.insert(pid);
-                    }
-                    Ok(true) => {
-                        failures.insert(
-                            pid,
-                            "live process has no verified ownership identity; stop it manually"
-                                .to_owned(),
-                        );
-                    }
-                    Err(error) => {
-                        failures
-                            .insert(pid, format!("unverified liveness check failed: {error:#}"));
-                    }
-                }
-                continue;
-            };
-
-            match self.runtime.process.verify_stale_process(pid, &identity) {
-                Ok(None) => {
-                    confirmed_gone.insert(pid);
-                }
-                Ok(Some(process)) => {
-                    match self
-                        .runtime
-                        .process
-                        .signal_verified_stale_process(&process, Signal::SIGTERM)
-                    {
-                        Ok(()) => {
-                            pending.insert(pid, process);
-                        }
-                        Err(error) => {
-                            failures.insert(pid, format!("verified SIGTERM failed: {error:#}"));
-                        }
-                    }
-                }
-                Err(error) => {
-                    failures.insert(pid, format!("ownership verification failed: {error:#}"));
-                }
-            }
-        }
-
-        let term_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !pending.is_empty() && tokio::time::Instant::now() < term_deadline {
-            let candidates = pending
-                .iter()
-                .map(|(pid, process)| (*pid, process.clone()))
-                .collect::<Vec<_>>();
-            for (pid, process) in candidates {
-                match self.runtime.process.verified_stale_process_exists(&process) {
-                    Ok(false) => {
-                        pending.remove(&pid);
-                        confirmed_gone.insert(pid);
-                    }
-                    Ok(true) => {}
-                    Err(error) => {
-                        pending.remove(&pid);
-                        failures.insert(pid, format!("liveness check failed: {error:#}"));
-                    }
-                }
-            }
-            if !pending.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-
-        let mut kill_failures = Vec::new();
-        for (pid, process) in &pending {
-            if let Err(error) = self
-                .runtime
-                .process
-                .signal_verified_stale_process(process, Signal::SIGKILL)
-            {
-                kill_failures.push((*pid, error));
-            }
-        }
-        for (pid, error) in kill_failures {
-            pending.remove(&pid);
-            failures.insert(pid, format!("SIGKILL failed: {error:#}"));
-        }
-
-        let kill_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-        while !pending.is_empty() && tokio::time::Instant::now() < kill_deadline {
-            let candidates = pending
-                .iter()
-                .map(|(pid, process)| (*pid, process.clone()))
-                .collect::<Vec<_>>();
-            for (pid, process) in candidates {
-                match self.runtime.process.verified_stale_process_exists(&process) {
-                    Ok(false) => {
-                        pending.remove(&pid);
-                        confirmed_gone.insert(pid);
-                    }
-                    Ok(true) => {}
-                    Err(error) => {
-                        pending.remove(&pid);
-                        failures.insert(pid, format!("liveness check failed: {error:#}"));
-                    }
-                }
-            }
-            if !pending.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-
-        for pid in pending.into_keys() {
-            failures.insert(
-                pid,
-                "process or process group remained live after SIGKILL".to_owned(),
-            );
-        }
-        let mut unresolved_containers = Vec::new();
-        for service in &mut state.services {
-            match service.pid {
-                Some(pid) if confirmed_gone.contains(&pid) => {
-                    service.pid = None;
-                    service.process_identity = None;
-                    // The shim owns its container as a foreground child, so a
-                    // confirmed-dead shim/process group also confirms cleanup.
-                    service.container_id = None;
-                }
-                Some(_) => {}
-                None if service.container_id.is_some() => {
-                    service.process_identity = None;
-                    unresolved_containers.push(service.name.clone());
-                }
-                None => {
-                    service.process_identity = None;
-                }
-            }
-        }
-
-        // Persist partial progress before returning an error. A later daemon
-        // attempt retries only the handles that could not be confirmed gone.
-        self.state_manager.save(&state).await?;
-
-        if !failures.is_empty() || !unresolved_containers.is_empty() {
-            let mut details = failures
-                .into_iter()
-                .map(|(pid, failure)| format!("PID {pid}: {failure}"))
-                .collect::<Vec<_>>();
-            details.extend(unresolved_containers.into_iter().map(|service| {
-                format!("service `{service}` has container evidence without a confirmable PID")
-            }));
-            details.sort();
-            anyhow::bail!(
-                "stale locald runtime cleanup is incomplete; stop the recorded processes manually and restart locald. Preserved evidence: {}",
-                details.join("; ")
-            );
-        }
-
-        let retained_generated_files =
-            crate::generated_files::cleanup_all_instances(&self.availability_data_dir).await?;
-        if !retained_generated_files.is_empty() {
-            let mut deferred = self.deferred_generated_file_cleanups.lock().await;
-            for retained in retained_generated_files {
-                let keys = state
-                    .services
-                    .iter()
-                    .filter_map(|service| service.service_key.clone())
-                    .filter(|key| {
-                        retained
-                            .service_resource_ids
-                            .contains(std::ffi::OsStr::new(&key.resource_id()))
-                    })
-                    .collect();
-                if !deferred
-                    .iter()
-                    .any(|pending| pending.generated_files == retained.generated_files)
-                {
-                    deferred.push(DeferredGeneratedFileCleanup {
-                        instance_id: retained.instance_id,
-                        keys,
-                        generated_files: retained.generated_files,
-                    });
-                }
-            }
-        }
-
-        // Runtime snapshots authorize stale-process cleanup only. Availability
-        // migration establishes every future restart decision before IPC is
-        // admitted, so no Running bit is carried forward as lifecycle intent.
-        Ok(RuntimeRestorePlan)
     }
 
     /// Restore only daemon-owned availability policy.
@@ -4831,14 +4801,20 @@ impl ProcessManager {
             let registry = self.registry.lock().await;
             registry.instances.keys().copied().collect::<Vec<_>>()
         };
-        // Hydrate every durable desired-up failure before restoring any runtime.
-        // Startup convergence is serial, so per-instance lazy hydration could
-        // otherwise leave later failures unscheduled while an earlier project
-        // waits for readiness.
-        self.hydrate_availability_retries(&instance_ids).await;
-        self.converge_all_project_availability().await;
+        // Each project owns its verification, retry history and convergence.
+        // Awaiting the group does not serialize preparation or readiness.
+        futures_util::future::join_all(instance_ids.into_iter().map(|instance_id| async move {
+            if let Err(error) = self.ensure_project_verified(instance_id).await {
+                warn!("Project {instance_id} remains unverified: {error:#}");
+                return;
+            }
+            self.hydrate_availability_retries(&[instance_id]).await;
+            self.converge_background_availability_instance(instance_id)
+                .await;
+        }))
+        .await;
 
-        let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         if !self.is_shutting_down() {
             self.persist_state().await;
         }
@@ -5509,17 +5485,25 @@ impl ProcessManager {
         let manager = self.clone();
         let writer = self.host_set_writer.clone();
 
-        self.hosts_sync_guard
-            .run(move || {
+        locald_utils::startup::measure_async(
+            "hosts.sync",
+            self.hosts_sync_guard.run(move || {
                 let manager = manager.clone();
                 let writer = writer.clone();
                 async move {
-                    let hosts = HostSet::try_from_strings(manager.hosts_domains())
-                        .context("authoritative domain index produced an invalid hosts set")?;
-                    writer.replace_complete(hosts).await
+                    let hosts = locald_utils::startup::measure("hosts.projection", || {
+                        HostSet::try_from_strings(manager.hosts_domains())
+                            .context("authoritative domain index produced an invalid hosts set")
+                    })?;
+                    locald_utils::startup::measure_async(
+                        "hosts.writer",
+                        writer.replace_complete(hosts),
+                    )
+                    .await
                 }
-            })
-            .await
+            }),
+        )
+        .await
     }
 
     async fn preserve_prepared_catalog_publication_failure_locked(
@@ -6323,7 +6307,7 @@ impl ProcessManager {
         initial_identity: ConfigPhysicalIdentity,
         agent_conversation: Option<&AgentConversationKey>,
     ) -> Result<(ProjectInstanceId, PendingInitialAvailabilityGuard)> {
-        let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.forgotten_reload_paths.lock().await.remove(&path);
         // Install the watcher while the same transition still owns tombstone
@@ -6949,9 +6933,12 @@ impl ProcessManager {
         reject_forgotten: bool,
         options: ConfigApplyOptions<'_>,
     ) -> Result<()> {
+        if let Some(instance_id) = expected_instance {
+            self.ensure_project_verified(instance_id).await?;
+        }
         let (path, transition_lock) = self.transition_lock_for_path(&path).await;
         let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         if reject_forgotten && self.forgotten_reload_paths.lock().await.contains(&path) {
             return Ok(());
         }
@@ -6964,6 +6951,111 @@ impl ProcessManager {
         )
         .await
         .map(|_| ())
+    }
+
+    async fn discover_config_project(&self, path: PathBuf) -> Result<ProjectDiscovery> {
+        let permit = self
+            .checkout_inspection_slots
+            .clone()
+            .try_acquire_owned()
+            .context(
+                "checkout verification is busy; retry configuration when an inspector finishes",
+            )?;
+        // Cancellation of an admission request must not release the capacity
+        // of native discovery that is still running on the blocking pool.
+        tokio::spawn(async move {
+            let _permit = permit;
+            Registry::discover(path).await.map_err(anyhow::Error::from)
+        })
+        .await?
+    }
+
+    /// Rebase a prepared project without replacing changes another project
+    /// committed while preparation was pending. A changed project generation or
+    /// domain allocation invalidates the preparation instead of silently using
+    /// runtime bindings derived from a different configuration.
+    #[allow(clippy::too_many_arguments)]
+    fn rebase_prepared_config_catalog(
+        original: &Registry,
+        prepared: &Registry,
+        current: &Registry,
+        discovery: ProjectDiscovery,
+        instance_id: ProjectInstanceId,
+        config: &LocaldConfig,
+        prepared_domain_slug: Option<&str>,
+        advertised_https_port: Option<u16>,
+        agent_conversation: Option<&AgentConversationKey>,
+        preserve_configuration_projection: bool,
+    ) -> Result<Registry> {
+        anyhow::ensure!(
+            original.configuration_revision(instance_id)
+                == current.configuration_revision(instance_id),
+            "project configuration changed while preparing instance {instance_id}; retry the transition"
+        );
+        let mut candidate = current.clone();
+        // Non-Git identity is allocated when first discovered. Rebuilding the
+        // candidate must keep that allocation rather than invent another ID.
+        if !original.instances.contains_key(&instance_id)
+            && matches!(discovery, ProjectDiscovery::NonGit { .. })
+        {
+            anyhow::ensure!(
+                !candidate.instances.values().any(|record| {
+                    record.current_path.as_deref() == Some(discovery.project_root())
+                }),
+                "project path acquired another identity while preparing configuration"
+            );
+            let mut record = prepared.instances[&instance_id].clone();
+            record.configuration_revision = 0;
+            record.domain_claims.clear();
+            let project = prepared.projects[&record.project_id].clone();
+            candidate.projects.insert(project.id, project);
+            candidate.instances.insert(instance_id, record);
+        }
+        let is_linked_worktree = discovery.is_linked_worktree();
+        let registered = if original.instances.contains_key(&instance_id) {
+            candidate.refresh_project_at_known_locator(
+                instance_id,
+                discovery,
+                Some(config.project.name.clone()),
+            )?
+        } else {
+            candidate.register_project(discovery, Some(config.project.name.clone()))?
+        };
+        anyhow::ensure!(
+            registered == instance_id,
+            "project identity changed at configuration publication"
+        );
+        if let Some(conversation) = agent_conversation {
+            candidate.bind_agent_conversation(conversation.clone(), instance_id)?;
+        }
+        let domain_slug =
+            candidate.ensure_worktree_domain_slug(instance_id, is_linked_worktree, None)?;
+        anyhow::ensure!(
+            domain_slug.as_deref() == prepared_domain_slug,
+            "project domain allocation changed while preparing configuration; retry the transition"
+        );
+        let claims = Self::build_domain_claims(instance_id, config, domain_slug.as_deref())?;
+        let published = match advertised_https_port {
+            Some(port) => {
+                Self::build_published_service_admissions(instance_id, config, &claims, port)?
+            }
+            None => Vec::new(),
+        };
+        if !preserve_configuration_projection
+            || !candidate.configuration_projection_matches(
+                instance_id,
+                claims.clone(),
+                published.clone(),
+            )?
+        {
+            candidate.replace_configuration_projection(instance_id, claims, published)?;
+        }
+        anyhow::ensure!(
+            candidate.configuration_revision(instance_id)
+                == prepared.configuration_revision(instance_id),
+            "project configuration generation changed at publication"
+        );
+        Ok(candidate)
     }
 
     async fn apply_config_locked(
@@ -6988,7 +7080,7 @@ impl ProcessManager {
         let discovery_before_config = self
             .await_publisher_cold_admission(
                 publisher_cold_admission,
-                Registry::discover(path.clone()),
+                self.discover_config_project(path.clone()),
             )
             .await??;
         let physical_identity_before_config =
@@ -7087,17 +7179,14 @@ impl ProcessManager {
             self.wait_at_config_publication_hook(),
         )
         .await?;
-        let lifecycle_publication_guard = self
-            .await_publisher_cold_admission(
-                publisher_cold_admission,
-                self.lifecycle_publication_lock.lock(),
-            )
-            .await?;
-        self.ensure_lifecycle_publication_available()?;
+        // Discovery and project preparation may wait on this checkout. They do
+        // not own the shared publication boundary; another project can finish
+        // its configuration while this one is still being inspected.
+        let mut lifecycle_publication_guard = None;
         let discovery = self
             .await_publisher_cold_admission(
                 publisher_cold_admission,
-                Registry::discover(path.clone()),
+                self.discover_config_project(path.clone()),
             )
             .await??;
         let physical_identity_at_publication = ConfigPhysicalIdentity::from_discovery(&discovery);
@@ -7122,13 +7211,41 @@ impl ProcessManager {
             mut publisher_preparation,
         ) = {
             let is_linked_worktree = discovery.is_linked_worktree();
-            let registry = self
+            let catalog_base = self
                 .await_publisher_cold_admission(publisher_cold_admission, self.registry.lock())
-                .await?;
-            let catalog_base = registry.clone();
+                .await?
+                .clone();
+            // Registration also checks historical locator conflicts. Keep its
+            // native filesystem work off both the executor and shared locks.
             let mut candidate = catalog_base.clone();
-            let instance_id =
-                candidate.register_project(discovery, Some(config.project.name.clone()))?;
+            let registration_discovery = discovery.clone();
+            let display_name = config.project.name.clone();
+            let known_instance = expected_instance
+                .filter(|expectation| expectation.requires_existing_catalog())
+                .and_then(ConfigIdentityExpectation::expected_instance_id);
+            let permit = self
+                .checkout_inspection_slots
+                .clone()
+                .try_acquire_owned()
+                .context(
+                    "checkout verification is busy; retry configuration when an inspector finishes",
+                )?;
+            let registration = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let instance_id = if let Some(instance_id) = known_instance {
+                    candidate.refresh_project_at_known_locator(
+                        instance_id,
+                        registration_discovery,
+                        Some(display_name),
+                    )?
+                } else {
+                    candidate.register_project(registration_discovery, Some(display_name))?
+                };
+                Ok::<_, anyhow::Error>((candidate, instance_id))
+            });
+            let (mut candidate, instance_id) = self
+                .await_publisher_cold_admission(publisher_cold_admission, registration)
+                .await???;
             let previous_published_projection =
                 Self::admitted_published_service_projection(&catalog_base, instance_id);
             let previous_display_name = catalog_base
@@ -7209,7 +7326,7 @@ impl ProcessManager {
                         .expected_instance_id()
                         .expect("existing config expectation has an instance ID");
                     anyhow::ensure!(
-                        registry.instances.contains_key(&expected_instance),
+                        catalog_base.instances.contains_key(&expected_instance),
                         "project instance {expected_instance} is no longer catalogued"
                     );
                 }
@@ -7352,7 +7469,6 @@ impl ProcessManager {
                     PublisherCandidateAcquisitionPreparation::Joined(_)
                 )
             }) {
-                drop(registry);
                 return Ok(ConfigApplyOutcome {
                     instance_id,
                     pending_initial,
@@ -7474,7 +7590,7 @@ impl ProcessManager {
                 self.await_publisher_candidate_convergence(
                     publisher_cold_admission,
                     &mut publisher_preparation,
-                    self.availability_authorizes_start_locked(instance_id),
+                    self.availability_authorizes_start(instance_id),
                 )
                 .await??;
             }
@@ -7509,7 +7625,61 @@ impl ProcessManager {
                 )?;
             }
 
-            drop(registry);
+            // Preparation may have allowed another project to publish. Inspect
+            // the checkout before entering the global transaction, then apply
+            // this project's prepared change to the current complete catalog.
+            let final_discovery = self
+                .await_publisher_candidate_convergence(
+                    publisher_cold_admission,
+                    &mut publisher_preparation,
+                    self.discover_config_project(path.clone()),
+                )
+                .await??;
+            anyhow::ensure!(
+                ConfigPhysicalIdentity::from_discovery(&final_discovery)
+                    == physical_identity_before_config,
+                "project identity changed while preparing configuration"
+            );
+            let (catalog_base, candidate) = loop {
+                let current_catalog = self.registry.lock().await.clone();
+                let original = catalog_base.clone();
+                let prepared = candidate.clone();
+                let current = current_catalog.clone();
+                let discovery = final_discovery.clone();
+                let config = config.clone();
+                let domain_slug = domain_slug.clone();
+                let conversation = agent_conversation.cloned();
+                let permit = self.checkout_inspection_slots.clone().try_acquire_owned()
+                    .context("checkout verification is busy; retry configuration when an inspector finishes")?;
+                let rebase = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    Self::rebase_prepared_config_catalog(
+                        &original, &prepared, &current, discovery, instance_id,
+                        &config, domain_slug.as_deref(), advertised_https_port,
+                        conversation.as_ref(), preserve_configuration_projection,
+                    )
+                });
+                let rebased = self.await_publisher_candidate_convergence(
+                    publisher_cold_admission, &mut publisher_preparation, rebase,
+                ).await???;
+                let guard = self.await_publisher_candidate_convergence(
+                    publisher_cold_admission, &mut publisher_preparation,
+                    self.lifecycle_publication_lock.lock(),
+                ).await?;
+                self.ensure_accepting_lifecycle_requests()?;
+                self.ensure_lifecycle_publication_available()?;
+                if *self.registry.lock().await != current_catalog {
+                    drop(guard);
+                    continue;
+                }
+                lifecycle_publication_guard = Some(guard);
+                break (current_catalog, rebased);
+            };
+            if start_services
+                && expected_instance.is_some_and(ConfigIdentityExpectation::requires_existing_catalog)
+            {
+                self.availability_authorizes_start_locked(instance_id).await?;
+            }
             let (commit_result, published_domain_index) = if initial_registration {
                 // A first registration must not leave a catalogued instance
                 // without availability authority if the daemon exits before
@@ -7972,6 +8142,29 @@ impl ProcessManager {
                     let manager = self.clone();
                     let controller_logs = {
                         let c = controller.lock().await;
+                        let state = c.read_state().await;
+                        let pid = c.owned_process_id().or_else(|| {
+                            (state.status == ServiceState::Running)
+                                .then_some(state.pid)
+                                .flatten()
+                        });
+                        let snapshot = PersistedServiceState {
+                            service_key: Some(key.clone()),
+                            name: name.clone(),
+                            config: config.clone(),
+                            path: path.clone(),
+                            pid,
+                            process_identity: pid.and_then(|_| c.process_identity()),
+                            container_id: c.get_metadata("container_id"),
+                            port: state.port,
+                            status: state.status,
+                            health_status: HealthStatus::Starting,
+                            health_source: HealthSource::None,
+                        };
+                        self.runtime_recovery_snapshots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(key.clone(), (controller_generation, snapshot));
                         c.logs().await
                     };
                     // Insert into map immediately so status is visible
@@ -8091,8 +8284,26 @@ impl ProcessManager {
                     let start_result = {
                         let mut c = controller.lock().await;
                         // Listener release and controller acquisition can wait
-                        // after preparation authorization. Check the projection
-                        // again with the controller held, directly at start.
+                        // after preparation authorization. Recheck project
+                        // identity and Pause as well as generated projections
+                        // with the controller held, directly at start.
+                        let final_authorization = async {
+                            anyhow::ensure!(
+                                self.path_matches_instance(&path, instance_id).await,
+                                "project identity changed at process start for service `{name}`"
+                            );
+                            self.availability_authorizes_start(instance_id).await
+                        }.await;
+                        if let Err(error) = final_authorization {
+                            drop(c);
+                            let cleanup = self.stop_service_instance_locked(&key).await;
+                            return match cleanup {
+                                Ok(()) => Err(error),
+                                Err(cleanup_error) => Err(error.context(format!(
+                                    "failed to stop service `{name}` after final start authorization failed: {cleanup_error:#}"
+                                ))),
+                            };
+                        }
                         if let Some(generated_files) = &generated_files {
                             if !generated_files.projections_match().await {
                                 drop(c);
@@ -8111,10 +8322,13 @@ impl ProcessManager {
                         c.start().await.context("Failed to start service")
                     };
                     if let Err(start_error) = start_result {
-                        if let Err(persistence_error) = self.persist_state_checked().await {
+                        if let Err(persistence_error) = self
+                            .persist_state_for_instance_checked(Some(instance_id)).await
+                        {
                             let rollback_result =
                                 self.stop_service_instance_runtime_locked(&key).await;
-                            let retry_persistence_result = self.persist_state_checked().await;
+                            let retry_persistence_result = self
+                                .persist_state_for_instance_checked(Some(instance_id)).await;
                             self.broadcast_service_update(&key).await;
 
                             let recovery = match (rollback_result, retry_persistence_result) {
@@ -8152,7 +8366,9 @@ impl ProcessManager {
                     // can block or a later service can start. If publication
                     // fails, synchronously stop this controller so locald never
                     // leaves behind a child that the next daemon cannot own.
-                    if let Err(persistence_error) = self.persist_state_checked().await {
+                    if let Err(persistence_error) = self
+                        .persist_state_for_instance_checked(Some(instance_id)).await
+                    {
                         let rollback_result = self.stop_service_instance_runtime_locked(&key).await;
                         self.persist_state().await;
                         self.broadcast_service_update(&key).await;
@@ -8686,7 +8902,7 @@ impl ProcessManager {
         };
         let (project_path, transition_lock) = self.transition_lock_for_path(project_path).await;
         let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         if self.is_shutting_down() {
             return Ok(());
         }
@@ -8729,7 +8945,7 @@ impl ProcessManager {
     ) -> Result<()> {
         let (project_path, transition_lock) = self.transition_lock_for_path(project_path).await;
         let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         let _publication_guard = self.lifecycle_publication_lock.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
@@ -8923,7 +9139,7 @@ impl ProcessManager {
         self.availability_authorizes_start(instance_id).await?;
         let (project_path, transition_lock) = self.transition_lock_for_path(&project_path).await;
         let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         anyhow::ensure!(
             self.path_matches_instance(&project_path, instance_id).await,
             "project instance {instance_id} changed path during restart"
@@ -9175,7 +9391,7 @@ impl ProcessManager {
                         ),
                     );
                 let snapshot = match &service.runtime_state {
-                    ServiceRuntime::Controller(c) => RuntimeSnapshot::Controller(c.clone()),
+                    ServiceRuntime::Controller(c) => RuntimeSnapshot::ControllerReadOnly(c.clone()),
                     ServiceRuntime::None => RuntimeSnapshot::Static {
                         is_running: false,
                         pid: None,
@@ -9295,6 +9511,7 @@ impl ProcessManager {
 
     pub async fn shutdown(&self) -> Result<()> {
         self.shutting_down.store(true, AtomicOrdering::Release);
+        self.checkout_inspection_stop.notify_waiters();
         // Drain transitions admitted before the shutdown request. Later
         // readers observe `shutting_down` before entering the admitted scope.
         let availability_shutdown_guard = self.availability_transition_gate.write().await;
@@ -9317,7 +9534,7 @@ impl ProcessManager {
         for (_, coordinator) in &coordinators {
             availability_guards.push(coordinator.runtime.lock().await);
         }
-        let _runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let _runtime_projection_guard = self.runtime_projection_lock.write().await;
         let controllers_to_stop = {
             let services = self.services.lock().await;
             services
@@ -9406,6 +9623,11 @@ impl ProcessManager {
                 Some(DomainTarget::Platform { .. }) | None => return None,
             }
         };
+        if self.project_verification_pending(claimed_instance_id) {
+            // Keep the domain claimed. Falling through would expose a platform
+            // surface or route using a previous, unverified runtime.
+            return Some(locald_core::resolver::DomainResolution::OwnershipOnly);
+        }
         let published = {
             let catalog = self.registry.lock().await;
             let record = catalog.instances.get(&claimed_instance_id);
@@ -9550,6 +9772,9 @@ impl ProcessManager {
                 .map_or(CatalogPresence::Missing, |record| record.presence);
             (instance_id, presence)
         };
+        if self.project_verification_pending(instance_id) {
+            return Some(self.pending_project_verification_status(instance_id));
+        }
         let service_snapshot = self
             .list_with_instance_owner_snapshot(Some(instance_id))
             .await;
@@ -9596,8 +9821,8 @@ impl ProcessManager {
         let projects = self.registry.lock().await.project_entries();
         let mut resolved = Vec::with_capacity(projects.len());
         for project in projects {
-            let canonical = Self::canonicalize_path(&project.path);
-            let entry = match self.resolve_lifecycle_projection(&canonical).await {
+            let (canonical, resolution) = self.project_read_projection(&project.path).await;
+            let entry = match resolution {
                 LifecycleTargetResolution::Catalogued(target) => {
                     let record = target
                         .catalog_target
@@ -9626,11 +9851,57 @@ impl ProcessManager {
         Ok(resolved)
     }
 
+    /// A durable locator is enough to display a pending instance. Discovery is
+    /// owned by its verification worker, never by a dashboard poll.
+    async fn pending_catalog_projection_for_path(
+        &self,
+        path: &Path,
+    ) -> Option<LifecycleTargetResolution> {
+        let catalog = self.registry.lock().await.clone();
+        let candidates = catalog
+            .instances
+            .iter()
+            .filter_map(|(instance, record)| {
+                (record.current_path.as_deref() == Some(path) || record.last_known_path == path)
+                    .then_some(*instance)
+            })
+            .collect::<Vec<_>>();
+        if !candidates
+            .iter()
+            .any(|instance| self.project_verification_pending(*instance))
+        {
+            return None;
+        }
+        let [instance] = candidates.as_slice() else {
+            return Some(LifecycleTargetResolution::Ambiguous);
+        };
+        Some(LifecycleTargetResolution::Catalogued(Box::new(
+            CataloguedLifecycleTarget {
+                instance_id: *instance,
+                path: path.to_path_buf(),
+                catalog_target: catalog.clone(),
+                catalog_base: catalog,
+            },
+        )))
+    }
+
+    async fn project_read_projection(&self, path: &Path) -> (PathBuf, LifecycleTargetResolution) {
+        if let Some(pending) = self.pending_catalog_projection_for_path(path).await {
+            return (path.to_path_buf(), pending);
+        }
+        let canonical = Self::canonicalize_path(path);
+        let resolution = self.resolve_lifecycle_projection(&canonical).await;
+        (canonical, resolution)
+    }
+
     /// Resolve live identity when possible while retaining the durable catalog
     /// projection when a saved locator cannot currently be inspected.
     /// Lifecycle mutations continue to use `resolve_lifecycle_target` directly
     /// so discovery failures remain fail-closed.
     async fn resolve_lifecycle_projection(&self, project_path: &Path) -> LifecycleTargetResolution {
+        if let Some(pending) = self.pending_catalog_projection_for_path(project_path).await {
+            return pending;
+        }
         match self.resolve_lifecycle_target(project_path).await {
             Ok(resolution) => resolution,
             Err(error) => {
@@ -10809,7 +11080,12 @@ impl ProcessManager {
         self.ensure_accepting_lifecycle_requests()?;
         let canonical = Self::canonicalize_path(&project_path);
         let pending_initial = match self.resolve_lifecycle_target(&canonical).await? {
-            LifecycleTargetResolution::Catalogued(_) => None,
+            LifecycleTargetResolution::Catalogued(target) => {
+                self.retry_previous_runtime_for_instance(target.instance_id)
+                    .await?;
+                self.ensure_project_verified(target.instance_id).await?;
+                None
+            }
             LifecycleTargetResolution::UnregisteredPhysical { instance_id } => {
                 let (_, pending) = self
                     .start_runtime(
@@ -11607,6 +11883,15 @@ impl ProcessManager {
             let (instance_id, pending_initial) = self
                 .resolve_or_register_ensure_project(&canonical, agent_conversation.as_ref())
                 .await?;
+            if matches!(&intent, EnsureProjectIntent::Demand(demand)
+                if demand.kind() == DemandKind::StoppedPageResume)
+            {
+                // Only an explicit Resume repeats uncertain previous-process
+                // cleanup. Background convergence retains its first result.
+                self.retry_previous_runtime_for_instance(instance_id)
+                    .await?;
+                self.ensure_project_verified(instance_id).await?;
+            }
             if let Some(conversation) = &agent_conversation {
                 self.bind_agent_conversation(conversation, instance_id)
                     .await?;
@@ -12090,8 +12375,18 @@ impl ProcessManager {
             self.ensure_accepting_lifecycle_requests()?;
             let publication_guard = self.lifecycle_publication_lock.lock().await;
             self.ensure_lifecycle_publication_available()?;
+            // Pause decreases authority. It must also work for a previously
+            // Missing checkout whose exact saved locator is still being checked.
+            // Unlike Resume, it needs a retained identity, not proof to run it.
+            let pending = self.project_verification_pending(instance_id);
+            let retained = self
+                .registry
+                .lock()
+                .await
+                .instances
+                .contains_key(&instance_id);
             anyhow::ensure!(
-                self.active_path_for_instance(instance_id).await.is_some(),
+                retained && (pending || self.active_path_for_instance(instance_id).await.is_some()),
                 "project instance {instance_id} is no longer active"
             );
             let mut availability = self.load_availability(instance_id).await?;
@@ -12101,6 +12396,18 @@ impl ProcessManager {
             self.publish_publisher_pause_transition(instance_id, was_paused, true)
                 .await?;
             drop(publication_guard);
+            // Pause persists even while checkout verification is pending.
+            // Recorded birth/group evidence can independently stop an old
+            // owned process, without touching generated files in the checkout.
+            if self.project_verification_pending(instance_id) {
+                let cleanup = self
+                    .recover_previous_processes_for_instance(instance_id, true)
+                    .await;
+                return Self::surface_availability_durability(
+                    cleanup.map(|()| changed.expect("published Pause result")),
+                    durability_error,
+                );
+            }
             let convergence = self
                 .converge_managed_instance(instance_id, None, false, false)
                 .await;
@@ -12113,18 +12420,30 @@ impl ProcessManager {
     /// Recover a published lifecycle intent before admitting IPC, then import
     /// the legacy compatibility stores exactly once.
     pub(crate) async fn recover_and_migrate_lifecycle_state(&self) -> Result<()> {
+        self.mark_catalog_projects_unverified().await;
         self.lifecycle_recovery_required
             .store(true, AtomicOrdering::Release);
-        let result = self.recover_and_migrate_lifecycle_state_locked().await;
+        let result = Box::pin(self.recover_and_migrate_lifecycle_state_locked()).await;
+        if result.is_ok() {
+            // A replayed transaction may add instances to the authoritative
+            // catalog. They need the same gate as instances in its base image.
+            self.mark_catalog_projects_unverified().await;
+        }
         self.lifecycle_recovery_required
             .store(result.is_err(), AtomicOrdering::Release);
         result
     }
 
     async fn recover_and_migrate_lifecycle_state_locked(&self) -> Result<()> {
+        let lock_timing = locald_utils::startup::Timing::begin("lifecycle.recovery_locks");
         let _transition_guard = self.attachment_transition_lock.lock().await;
         let _publication_guard = self.lifecycle_publication_lock.lock().await;
-        let preflight = self.lifecycle_journal.preflight().await?;
+        lock_timing.complete();
+        let preflight = locald_utils::startup::measure_async(
+            "lifecycle.journal_preflight",
+            self.lifecycle_journal.preflight(),
+        )
+        .await?;
         let (transaction, marker) = preflight.into_parts();
         if let Some(mut transaction) = transaction {
             let catalog_path = self.registry.lock().await.storage_path().to_path_buf();
@@ -12139,8 +12458,11 @@ impl ProcessManager {
                         "failed to preserve version-5 catalog evidence before lifecycle recovery",
                     )?;
             }
-            self.apply_lifecycle_transaction_locked(&transaction)
-                .await?;
+            locald_utils::startup::measure_async(
+                "lifecycle.transaction_replay",
+                self.apply_lifecycle_transaction_locked(&transaction),
+            )
+            .await?;
         }
         let migration_complete =
             marker.is_some() || self.lifecycle_journal.migration_marker().await?.is_some();
@@ -12148,9 +12470,10 @@ impl ProcessManager {
             let catalog = self.registry.lock().await.clone();
             let attachments = self.attachments.lock().await.snapshot();
             validate_attachment_authority(&attachments, &catalog, "authoritative")?;
-            self.validate_catalogued_availability_authority(&catalog)
-                .await?;
-            self.reconcile_catalog_presence_locked().await?;
+            // Completed migration establishes durable shared authority. Each
+            // project's policy and checkout are verified independently before
+            // activation; neither an unreadable locator nor a policy file is
+            // permission to mutate the catalog or block unrelated projects.
             self.sync_hosts()
                 .await
                 .context("failed to reconcile domain claims after lifecycle recovery")?;
@@ -12353,82 +12676,9 @@ impl ProcessManager {
         )?;
         self.create_and_apply_lifecycle_transaction_locked(&transaction)
             .await?;
-        self.reconcile_catalog_presence_locked().await?;
-        let catalog = self.registry.lock().await.clone();
-        self.validate_catalogued_availability_authority(&catalog)
-            .await?;
         self.sync_hosts()
             .await
             .context("failed to reconcile domain claims after lifecycle migration")
-    }
-
-    async fn validate_catalogued_availability_authority(&self, catalog: &Registry) -> Result<()> {
-        for instance_id in catalog.instances.keys().copied() {
-            let path = availability_path(&self.availability_data_dir, instance_id);
-            let exists = tokio::fs::try_exists(&path).await.with_context(|| {
-                format!(
-                    "failed to inspect availability state `{}` during lifecycle recovery",
-                    path.display()
-                )
-            })?;
-            anyhow::ensure!(
-                exists,
-                "missing availability state after lifecycle-v2 migration for project instance {instance_id} at `{}`",
-                path.display()
-            );
-            self.load_availability(instance_id).await.with_context(|| {
-                format!(
-                    "failed to validate availability authority for project instance {instance_id}"
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    async fn reconcile_catalog_presence_locked(&self) -> Result<()> {
-        let catalog_base = self.registry.lock().await.clone();
-        let mut catalog_target = catalog_base.clone();
-        catalog_target.reconcile_missing()?;
-        if catalog_target == catalog_base {
-            return Ok(());
-        }
-        let catalog_path = catalog_base.storage_path().to_path_buf();
-        let durable_catalog_version = catalog_schema_version(&catalog_path)
-            .await
-            .context("failed to inspect the catalog schema before presence reconciliation")?;
-        let catalog_source_version = match durable_catalog_version {
-            Some(version)
-                if (2..=u64::from(locald_core::catalog::CATALOG_VERSION)).contains(&version) =>
-            {
-                u32::try_from(version)
-                    .context("supported catalog source version does not fit in u32")?
-            }
-            Some(version) => anyhow::bail!(
-                "durable project catalog uses unsupported schema version {version} during presence reconciliation"
-            ),
-            None => locald_core::catalog::CATALOG_VERSION,
-        };
-        if catalog_source_version == locald_core::catalog::CATALOG_VERSION - 1 {
-            ensure_v5_recovery_backup(&catalog_path, &[&catalog_base, &catalog_target])
-                .await
-                .context(
-                    "failed to preserve version-5 catalog evidence before presence reconciliation",
-                )?;
-        }
-        let attachments = self.attachments.lock().await.snapshot();
-        let transaction = LifecycleTransaction::new(
-            LifecycleTransactionKind::LifecycleMutation,
-            self.availability_now(),
-            Some(CatalogTransactionImages::new_from_catalog_source(
-                catalog_base,
-                catalog_target,
-                catalog_source_version,
-            )?),
-            Vec::new(),
-            AttachmentTransactionImages::new(attachments.clone(), attachments),
-        )?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
-            .await
     }
 
     async fn create_and_apply_lifecycle_transaction_locked(
@@ -12813,7 +13063,7 @@ impl ProcessManager {
             );
         }
         let transition_guards = self.lock_config_transition_paths(&transition_paths).await;
-        let runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let runtime_projection_guard = self.runtime_projection_lock.read().await;
         let publication_guard = self.lifecycle_publication_lock.lock().await;
         self.ensure_lifecycle_publication_available()?;
 
@@ -12964,6 +13214,9 @@ impl ProcessManager {
         services: &[ServiceStatus],
         runtime_identity: &AvailabilityRuntimeIdentity,
     ) -> Result<Option<ProjectAvailabilityStatus>> {
+        if self.project_verification_pending(instance_id) {
+            return Ok(Some(self.pending_project_verification_status(instance_id)));
+        }
         if !self.availability_record_exists(instance_id).await? {
             return Ok(None);
         }
@@ -13186,7 +13439,7 @@ impl ProcessManager {
         let (terminal, draft_error) = if let Some(path) =
             self.active_path_for_instance(instance_id).await
         {
-            match self.drafts.read(&path).await {
+            match self.drafts.read_metadata(&path).await {
                 Ok(draft) => (draft.and_then(|draft| draft.terminal), None),
                 Err(error) => (
                     None,
@@ -13238,6 +13491,30 @@ impl ProcessManager {
         Ok(Some(status))
     }
 
+    fn pending_project_verification_status(
+        &self,
+        instance_id: ProjectInstanceId,
+    ) -> ProjectAvailabilityStatus {
+        let error = self.project_verification_error(instance_id);
+        let message = match &error {
+            Some(error) => format!("locald could not finish this project's startup checks: {error}. Its saved availability setting is retained; the project cannot start or receive traffic until these checks pass."),
+            None => "locald is checking this project's checkout, availability setting, and previous processes. Its availability setting is not yet verified; it has not started or routed this project.".to_owned(),
+        };
+        ProjectAvailabilityStatus {
+            desired: false,
+            state: ProjectLifecycleState::Starting,
+            always_on: false,
+            paused: false,
+            reasons: vec![AvailabilityReason {
+                code: "project_verification_pending".to_owned(),
+                message: message.clone(),
+            }],
+            demands: Vec::new(),
+            next_transition_at: None,
+            last_error: error.map(|_| message),
+        }
+    }
+
     fn inactive_project_availability(
         presence: CatalogPresence,
         reason_code: &str,
@@ -13283,8 +13560,7 @@ impl ProcessManager {
     }
 
     pub async fn project_status(&self, project_path: &Path) -> Result<ProjectStatusInfo> {
-        let canonical = Self::canonicalize_path(project_path);
-        let resolution = self.resolve_lifecycle_projection(&canonical).await;
+        let (canonical, resolution) = self.project_read_projection(project_path).await;
         let unresolved_reason = Self::unresolved_project_availability_reason(&resolution);
         let (project_name, instance_id, presence) = match &resolution {
             LifecycleTargetResolution::Catalogued(target) => (
@@ -13443,8 +13719,7 @@ impl ProcessManager {
         let mut entries = Vec::new();
         let filter = filter.unwrap_or(ProjectFilter::All);
         for path in all_projects {
-            let canonical = Self::canonicalize_path(&path);
-            let resolution = self.resolve_lifecycle_projection(&canonical).await;
+            let (canonical, resolution) = self.project_read_projection(&path).await;
             let unresolved_reason = Self::unresolved_project_availability_reason(&resolution);
             let (instance_id, project_name, pinned, presence, attachments_for) = match resolution {
                 LifecycleTargetResolution::Catalogued(target) => {
@@ -13780,7 +14055,7 @@ impl ProcessManager {
                 .map(|service| Self::canonicalize_path(&service.path)),
         );
         let transition_guards = self.lock_config_transition_paths(&transition_paths).await;
-        let runtime_projection_guard = self.runtime_projection_lock.lock().await;
+        let runtime_projection_guard = self.runtime_projection_lock.write().await;
         let publication_guard = self.lifecycle_publication_lock.lock().await;
         self.ensure_lifecycle_publication_available()?;
 
@@ -13935,11 +14210,28 @@ impl ProcessManager {
         }
         let effective_at = self.availability_now();
         let project_paths = {
-            let attachments = self.attachments.lock().await;
-            attachments
-                .compatibility_evidence_at(effective_at, Self::legacy_pid_alive)
+            let snapshot = self.attachments.lock().await.snapshot();
+            // Do not canonicalize every saved locator merely to enumerate
+            // maintenance work. Pending and unowned legacy records are retained
+            // until their own verification or an explicit lifecycle action.
+            let instances = snapshot
+                .instance_owners
+                .values()
+                .copied()
+                .filter(|instance| !self.project_verification_pending(*instance))
+                .collect::<BTreeSet<_>>();
+            instances
                 .into_iter()
-                .map(|evidence| evidence.project_path)
+                .flat_map(|instance| {
+                    snapshot
+                        .owned_compatibility_evidence_at(
+                            instance,
+                            effective_at,
+                            Self::legacy_pid_alive,
+                        )
+                        .into_iter()
+                        .map(|evidence| evidence.project_path)
+                })
                 .collect::<Vec<_>>()
         };
 
@@ -13972,7 +14264,10 @@ impl ProcessManager {
             snapshot
                 .instance_owners
                 .iter()
-                .filter(|(_, instance_id)| instance_ids.contains(instance_id))
+                .filter(|(_, instance_id)| {
+                    instance_ids.contains(instance_id)
+                        && !self.project_verification_pending(**instance_id)
+                })
                 .map(|(project_path, instance_id)| (*instance_id, project_path.clone()))
                 .collect::<Vec<_>>()
         };
@@ -14032,18 +14327,19 @@ impl ProcessManager {
             });
         retry_instances_seen_this_sweep.extend(dispatch.retry_instances_seen.iter().copied());
 
-        for instance_id in instance_ids {
-            if retry_instances_seen_this_sweep.contains(&instance_id) {
-                self.converge_background_availability_lifecycle_only(instance_id)
-                    .await;
-            } else {
-                self.converge_background_availability_instance(instance_id)
-                    .await;
+        futures_util::future::join_all(instance_ids.into_iter().map(|instance_id| {
+            let lifecycle_only = retry_instances_seen_this_sweep.contains(&instance_id);
+            async move {
+                if lifecycle_only {
+                    self.converge_background_availability_lifecycle_only(instance_id)
+                        .await;
+                } else {
+                    self.converge_background_availability_instance(instance_id)
+                        .await;
+                }
             }
-            if self.is_shutting_down() {
-                break;
-            }
-        }
+        }))
+        .await;
         // Publishing queued follow-up deadlines is the final act of the full
         // sweep, after ordinary lifecycle work can no longer consume them in
         // this maintenance pass.
@@ -14285,6 +14581,18 @@ impl ProcessManager {
         &self,
         path: &Path,
     ) -> Option<(ProjectInstanceId, PathBuf)> {
+        if let Some(resolution) = self.pending_catalog_projection_for_path(path).await {
+            // This grants no new physical identity. Decreasing authority (Pause)
+            // must remain possible while the exact saved locator is being checked.
+            return match resolution {
+                LifecycleTargetResolution::Catalogued(target) => {
+                    Some((target.instance_id, target.path))
+                }
+                LifecycleTargetResolution::Ambiguous
+                | LifecycleTargetResolution::UnregisteredPhysical { .. }
+                | LifecycleTargetResolution::UnresolvedLegacy => None,
+            };
+        }
         let canonical = Self::canonicalize_path(path);
         if let Ok(discovery) = Registry::discover(canonical.clone()).await {
             let registry = self.registry.lock().await;
@@ -14478,6 +14786,11 @@ impl ProcessManager {
     ) -> Result<()> {
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
+        anyhow::ensure!(
+            !self.project_verification_pending(instance_id),
+            "project instance {instance_id} is still awaiting verification"
+        );
+        self.ensure_previous_runtime_recovered(instance_id).await?;
         match self.availability_management_state(instance_id).await? {
             AvailabilityManagementState::Managed => {}
             AvailabilityManagementState::PendingInitial => anyhow::bail!(
@@ -14566,16 +14879,22 @@ impl ProcessManager {
     }
 
     async fn path_matches_instance(&self, path: &Path, instance_id: ProjectInstanceId) -> bool {
-        let canonical = Self::canonicalize_path(path);
-        let Ok(discovery) = Registry::discover(canonical).await else {
+        let record = self
+            .registry
+            .lock()
+            .await
+            .instances
+            .get(&instance_id)
+            .cloned();
+        let Some(record) = record else {
             return false;
         };
-        let registry = self.registry.lock().await;
-        if !registry.instances.contains_key(&instance_id) {
+        if record.current_path.as_deref() != Some(path) {
             return false;
         }
-        let mut candidate = registry.clone();
-        candidate.register_project(discovery, None).ok() == Some(instance_id)
+        self.inspect_catalog_locator(path, &record)
+            .await
+            .unwrap_or(false)
     }
 
     async fn project_runtime_exists(&self, instance_id: ProjectInstanceId) -> bool {
@@ -15065,6 +15384,7 @@ impl ProcessManager {
         retry_mode: AvailabilityRetryMode,
     ) -> Result<AvailabilityConvergenceOutcome> {
         self.ensure_accepting_lifecycle_requests()?;
+        self.ensure_project_verified(instance_id).await?;
         self.watch_active_instance(instance_id).await;
         self.converge_availability_locked(
             instance_id,
@@ -15530,12 +15850,16 @@ impl ProcessManager {
     async fn lock_service_runtime_transition(
         &self,
         key: &ServiceKey,
-    ) -> Option<(PathBuf, OwnedMutexGuard<()>, OwnedMutexGuard<()>)> {
+    ) -> Option<(
+        PathBuf,
+        OwnedMutexGuard<()>,
+        tokio::sync::OwnedRwLockReadGuard<()>,
+    )> {
         loop {
             let path = self.get_service_path_by_key(key).await?;
             let (canonical, transition_lock) = self.transition_lock_for_path(&path).await;
             let transition_guard = transition_lock.lock_owned().await;
-            let runtime_projection_guard = self.runtime_projection_lock.clone().lock_owned().await;
+            let runtime_projection_guard = self.runtime_projection_lock.clone().read_owned().await;
             match self.get_service_path_by_key(key).await {
                 Some(current_path) if Self::canonicalize_path(&current_path) == canonical => {
                     return Some((canonical, transition_guard, runtime_projection_guard));
@@ -16014,6 +16338,10 @@ impl ServiceResolver for ProcessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod config_isolation {
+        use super::*;
+        include!("manager/config_isolation_tests.rs");
+    }
     use crate::service::exec::ExecController;
     use crate::state::StateSaveFault;
     use async_trait::async_trait;
@@ -18263,7 +18591,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_lifecycle_migration_preserves_raw_v5_before_presence_reconciliation() {
+    async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_verification() {
         let (
             directory,
             mut manager,
@@ -18303,7 +18631,13 @@ mod tests {
         manager
             .recover_and_migrate_lifecycle_state()
             .await
-            .expect("reconcile v5 catalog presence after completed lifecycle migration");
+            .expect("recover shared lifecycle authority");
+        manager
+            .migrate_catalog_schema_if_needed()
+            .await
+            .expect("migrate schema without checking locators");
+        assert!(manager.ensure_project_verified(instance_id).await.is_err());
+        assert!(manager.project_verification_pending(instance_id));
 
         assert_eq!(
             tokio::fs::read(directory.path().join("catalog-v5.json"))
@@ -18318,17 +18652,18 @@ mod tests {
             Some(u64::from(locald_core::catalog::CATALOG_VERSION))
         );
         let in_memory = manager.registry.lock().await.instances[&instance_id].clone();
-        assert_eq!(in_memory.presence, CatalogPresence::Missing);
-        assert!(in_memory.current_path.is_none());
-        let durable =
-            Registry::load_from_paths(locald_core::CatalogPaths::for_data_dir(directory.path()))
-                .await
-                .expect("reload presence-reconciled catalog");
+        assert_eq!(in_memory, catalog_base.instances[&instance_id]);
+        assert!(in_memory.current_path.is_some());
+        let durable = Registry::load_from_paths_for_lifecycle_recovery(
+            locald_core::CatalogPaths::for_data_dir(directory.path()),
+            false,
+        )
+        .await
+        .expect("reload presence-reconciled catalog");
         assert_eq!(
-            durable.instances[&instance_id].presence,
-            CatalogPresence::Missing
+            durable.instances[&instance_id],
+            catalog_base.instances[&instance_id]
         );
-        assert!(durable.instances[&instance_id].current_path.is_none());
         assert!(
             manager
                 .lifecycle_journal
@@ -21893,9 +22228,9 @@ domains = ["retained"]
         }
 
         manager
-            .reconcile_legacy_attachment_owners()
+            .revalidate_previous_attachment_owners(instance_id)
             .await
-            .expect("revalidate live compatibility owner before first sweep");
+            .expect("revalidate this project's live owner before its first sweep");
         manager.converge_all_project_availability().await;
 
         let after = availability
@@ -23382,7 +23717,7 @@ domains = ["retained"]
     }
 
     #[tokio::test]
-    async fn completed_migration_rejects_malformed_availability_before_reconciliation() {
+    async fn completed_migration_isolates_malformed_availability_to_its_project() {
         let dir = tempdir().expect("create temporary directory");
         let project_path = dir.path().join("malformed-availability-authority");
         let (manager, instance_id, availability_data_dir) =
@@ -23404,12 +23739,21 @@ domains = ["retained"]
         let catalog_before = manager.registry.lock().await.clone();
         let attachments_before = manager.attachments.lock().await.snapshot();
 
-        let error = manager
+        manager
             .recover_and_migrate_lifecycle_state()
             .await
-            .expect_err("malformed availability authority must block startup recovery");
-
-        assert!(format!("{error:#}").contains("failed to validate availability authority"));
+            .expect("shared startup is independent of this policy");
+        manager
+            .ensure_project_verified(instance_id)
+            .await
+            .expect_err("malformed policy must still block this project");
+        assert!(manager.project_verification_pending(instance_id));
+        assert!(
+            manager
+                .availability_authorizes_start(instance_id)
+                .await
+                .is_err()
+        );
         assert_eq!(*manager.registry.lock().await, catalog_before);
         assert_eq!(
             manager.attachments.lock().await.snapshot(),
@@ -23984,7 +24328,7 @@ PATH = "/usr/bin:/bin"
     }
 
     #[tokio::test]
-    async fn completed_migration_fails_closed_when_catalogued_availability_is_missing() {
+    async fn completed_migration_keeps_project_closed_when_its_availability_is_missing() {
         let dir = tempdir().expect("create temporary directory");
         let project_path = dir.path().join("missing-v2-availability-project");
         let (manager, instance_id, _availability_data_dir) =
@@ -23997,14 +24341,22 @@ PATH = "/usr/bin:/bin"
         let catalog_before = manager.registry.lock().await.clone();
         let attachments_before = manager.attachments.lock().await.snapshot();
 
-        let recovery_error = manager
+        manager
             .recover_and_migrate_lifecycle_state()
             .await
-            .expect_err("startup cannot reconstruct missing v2 authority from mirrors");
+            .expect("shared startup does not need this policy");
+        let recovery_error = manager
+            .ensure_project_verified(instance_id)
+            .await
+            .expect_err("missing policy cannot be reconstructed from mirrors");
+        assert!(manager.project_verification_pending(instance_id));
         assert!(
-            format!("{recovery_error:#}")
-                .contains("missing availability state after lifecycle-v2 migration")
+            manager
+                .availability_authorizes_start(instance_id)
+                .await
+                .is_err()
         );
+        assert!(format!("{recovery_error:#}").contains("availability policy is missing"));
         assert!(format!("{recovery_error:#}").contains(&instance_id.to_string()));
         assert_eq!(*manager.registry.lock().await, catalog_before);
         assert_eq!(
@@ -31758,7 +32110,7 @@ PATH = "/usr/bin:/bin"
             }),
         );
 
-        let runtime_guard = manager.runtime_projection_lock.lock().await;
+        let runtime_guard = manager.runtime_projection_lock.write().await;
         let (_, transition_lock) = manager.transition_lock_for_path(&project_path).await;
         let start_task = tokio::spawn({
             let manager = manager.clone();
@@ -31834,7 +32186,7 @@ PATH = "/usr/bin:/bin"
         assert_eq!(persisted_before.services.len(), 1);
         assert_eq!(persisted_before.services[0].status, ServiceState::Running);
 
-        let runtime_guard = manager.runtime_projection_lock.lock().await;
+        let runtime_guard = manager.runtime_projection_lock.write().await;
         let (_, transition_lock) = manager.transition_lock_for_path(&project_path).await;
         let stop_task = tokio::spawn({
             let manager = manager.clone();
@@ -35638,7 +35990,7 @@ PATH = "/usr/bin:/bin"
         );
         let canonical_reused = ProcessManager::canonicalize_path(&reused_path);
         let (_, transition_lock) = manager.transition_lock_for_path(&reused_path).await;
-        let runtime_guard = manager.runtime_projection_lock.lock().await;
+        let runtime_guard = manager.runtime_projection_lock.write().await;
         let clean_task = tokio::spawn({
             let manager = manager.clone();
             async move { manager.registry_clean().await }
@@ -36145,7 +36497,7 @@ PATH = "/usr/bin:/bin"
         // Model an unrelated first registration that already owns the global
         // runtime transition while this cleanup releases publication and waits
         // to stop its unresolved service.
-        let runtime_projection_guard = manager.runtime_projection_lock.lock().await;
+        let runtime_projection_guard = manager.runtime_projection_lock.write().await;
         let (_, project_transition) = manager.transition_lock_for_path(&canonical).await;
         let reap = tokio::spawn({
             let manager = manager.clone();
@@ -39398,10 +39750,57 @@ domains = ["workbench"]
         )
         .expect("create restarted publisher pause manager");
         restarted.use_sandbox_host_set_writer();
+        restarted.mark_catalog_projects_unverified().await;
         restarted
             .hydrate_publisher_availability_state()
             .await
-            .expect("hydrate persisted publisher pause");
+            .expect("close pending publisher gates without reading project policies");
+
+        // An unreadable policy must not hide the project or make it appear
+        // Missing/Paused, nor admit traffic before its own verification.
+        let policy_path = availability_path(&restarted.availability_data_dir, instance_id);
+        let retained_policy_path = policy_path.with_extension("retained");
+        std::fs::rename(&policy_path, &retained_policy_path).unwrap();
+        let pending = restarted.project_status(&project_path).await.unwrap();
+        let pending_availability = pending.availability.unwrap();
+        assert_eq!(pending_availability.state, ProjectLifecycleState::Starting);
+        assert!(!pending_availability.paused);
+        assert_eq!(
+            pending_availability.reasons[0].code,
+            "project_verification_pending"
+        );
+        assert_eq!(restarted.project_list(None).await.unwrap().len(), 1);
+        assert_eq!(restarted.registry_list().await.unwrap().len(), 1);
+        assert!(matches!(
+            restarted
+                .resolve_service_by_domain("workbench.publisher-pause-restart.localhost")
+                .await,
+            Some(locald_core::resolver::DomainResolution::OwnershipOnly)
+        ));
+        restarted
+            .ensure_project_verified(instance_id)
+            .await
+            .expect_err("missing policy leaves this instance unverified");
+        let failed = restarted
+            .project_status(&project_path)
+            .await
+            .unwrap()
+            .availability
+            .unwrap();
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("availability policy is missing"))
+        );
+        assert_eq!(failed.state, ProjectLifecycleState::Starting);
+        assert!(!failed.paused);
+        std::fs::rename(&retained_policy_path, &policy_path).unwrap();
+
+        restarted
+            .ensure_project_verified(instance_id)
+            .await
+            .expect("verify this instance before publisher admission");
 
         let authority = restarted.publisher_authority();
         let principal =
@@ -47079,6 +47478,71 @@ type = "postgres"
         assert_eq!(metrics.name, "app:web");
         assert_eq!(metrics.instance_id, Some(test_instance_id()));
         assert_eq!(metrics.service_name.as_deref(), Some("web"));
+    }
+
+    #[tokio::test]
+    async fn project_list_does_not_wait_for_another_services_controller_operation() {
+        let dir = tempdir().unwrap();
+        let first_path = dir.path().join("first");
+        let (manager, first_instance, _) =
+            availability_manager(dir.path(), &first_path, "first").await;
+        let first_path = first_path.canonicalize().unwrap();
+        let other_path = dir.path().join("other");
+        std::fs::create_dir(&other_path).unwrap();
+        let other_path = other_path.canonicalize().unwrap();
+        let discovery = Registry::discover(other_path.clone()).await.unwrap();
+        let other_instance = manager
+            .registry
+            .lock()
+            .await
+            .register_project(discovery, Some("other".to_owned()))
+            .unwrap();
+        let first = availability_test_service(first_instance, "first", &first_path, false);
+        let ServiceRuntime::Controller(controller) = &first.runtime_state else {
+            panic!("test controller")
+        };
+        let controller = controller.clone();
+        let other = availability_test_service(other_instance, "other", &other_path, false);
+        manager
+            .services
+            .lock()
+            .await
+            .insert(ServiceKey::new(first_instance, "web"), first);
+        manager
+            .services
+            .lock()
+            .await
+            .insert(ServiceKey::new(other_instance, "web"), other);
+        let held_operation = controller.lock().await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            (manager.project_list(None).await, manager.list().await)
+        })
+        .await;
+        drop(held_operation);
+        let (projects, services) =
+            result.expect("dashboard reads cannot queue behind a service operation");
+        let projects = projects.unwrap();
+        assert_eq!(projects.len(), 2);
+        assert!(
+            projects
+                .iter()
+                .find(|project| project.project_path == other_path)
+                .unwrap()
+                .is_running
+        );
+        let waiting = services
+            .iter()
+            .find(|service| service.instance_id == Some(first_instance))
+            .unwrap();
+        assert_eq!(waiting.status, ServiceState::Building);
+        assert_eq!(waiting.health_status, HealthStatus::Starting);
+        assert!(waiting.pid.is_none() && waiting.port.is_none());
+        assert!(
+            services
+                .iter()
+                .any(|service| service.instance_id == Some(other_instance)
+                    && service.status == ServiceState::Running)
+        );
     }
 
     #[tokio::test]

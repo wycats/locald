@@ -322,6 +322,15 @@ pub enum Commands {
         bind: String,
     },
 
+    /// Read-only checkout verification, isolated from daemon startup.
+    #[command(name = "__verify-project", hide = true)]
+    VerifyProject {
+        #[arg(long)]
+        path: std::path::PathBuf,
+        #[arg(long)]
+        git_instance: Option<locald_core::ProjectInstanceId>,
+    },
+
     /// Isolated child-process entry point for embedded Postgres setup.
     #[command(name = "__postgres-setup", hide = true)]
     PostgresSetup {

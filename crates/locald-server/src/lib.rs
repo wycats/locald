@@ -887,8 +887,7 @@ async fn async_main(
             Box::pin(locald_utils::startup::measure_async(
                 "catalog.lifecycle_migration",
                 async {
-                    manager
-                        .recover_and_migrate_lifecycle_state()
+                    Box::pin(manager.recover_and_migrate_lifecycle_state())
                         .await
                         .context("Failed to recover or migrate lifecycle authority")
                 },
@@ -954,24 +953,19 @@ async fn async_main(
         let _ = notify_path; // suppress unused warning
     }
 
-    // Reconcile stale runtime evidence before accepting lifecycle requests that
-    // could launch new processes. Availability-policy convergence happens in
-    // the background once IPC is online.
-    progress.stage("reconciling previous runtime");
+    // Classify previous ownership before activation. Each project's preparation
+    // confirms its own old processes stopped before permitting a replacement.
+    progress.stage("reading previous runtime ownership");
     let restore_plan = Box::pin(locald_utils::startup::measure_async(
         "startup.runtime_recovery",
         async {
+            crate::generated_files::recover_startup_write_probes(&locald_core::storage::data_dir())
+                .await
+                .context("Failed to recover shared generated-file write probes")?;
             let restore_plan = manager
-                .reconcile_stale_runtime_state()
+                .prepare_previous_runtime_recovery()
                 .await
-                .context("Failed to reconcile daemon runtime state")?;
-            // Renew still-live process-owned compatibility demands before the first
-            // availability sweep. Revalidation is passive and therefore preserves a
-            // user pause while preventing daemon downtime from expiring a live owner.
-            manager
-                .reconcile_legacy_attachment_owners()
-                .await
-                .context("Failed to reconcile legacy lifecycle owners")?;
+                .context("Failed to classify daemon runtime state")?;
             Ok::<_, anyhow::Error>(restore_plan)
         },
     ))

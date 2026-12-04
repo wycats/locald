@@ -47,10 +47,17 @@ pub async fn probe_helper() -> Result<()> {
 pub async fn sync_hosts(domains: Vec<String>) -> Result<()> {
     validate_complete_host_set(&domains)
         .context("refused invalid complete host set before contacting privileged helper")?;
-    tokio::task::spawn_blocking(move || xpc_request(&HelperRequest::SyncHosts(domains)))
+    locald_utils::startup::measure_async("helper.hosts_dispatch", async {
+        tokio::task::spawn_blocking(move || {
+            locald_utils::startup::measure("helper.hosts_request", || {
+                xpc_request(&HelperRequest::SyncHosts(domains))
+            })
+        })
         .await
         .context("XPC helper hosts-sync task panicked")??;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

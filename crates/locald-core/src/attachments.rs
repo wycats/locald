@@ -313,6 +313,43 @@ pub struct AttachmentStore {
 }
 
 impl AttachmentStoreSnapshot {
+    /// Inspect already-owned compatibility records without resolving checkout
+    /// paths. Startup uses this only after verifying the owning instance.
+    pub fn owned_compatibility_evidence_at<F>(
+        &self,
+        instance: ProjectInstanceId,
+        now: SystemTime,
+        mut pid_alive: F,
+    ) -> Vec<AttachmentCompatibilityEvidence>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.instance_owners
+            .iter()
+            .filter(|(_, owner)| **owner == instance)
+            .map(|(path, _)| AttachmentCompatibilityEvidence {
+                project_path: path.clone(),
+                manually_stopped: self.manually_stopped.contains(path),
+                attachments: self
+                    .attachments
+                    .get(path)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(|attachment| {
+                        let alive = AttachmentStore::attachment_alive_for_owner_with(
+                            &attachment,
+                            now,
+                            &mut pid_alive,
+                            false,
+                        );
+                        AttachmentLivenessEvidence { attachment, alive }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// Return the exact compatibility projection for one canonicalized target.
     pub fn project(&self, project_path: &Path) -> AttachmentProjectSnapshot {
         let project_path = AttachmentStore::canonicalize_path(project_path);
@@ -1413,6 +1450,53 @@ mod tests {
     use std::process::Command;
     use std::time::UNIX_EPOCH;
     use tempfile::tempdir;
+
+    #[test]
+    fn owned_evidence_uses_exact_saved_paths_and_only_the_requested_instance() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let alias = directory.path().join("alias");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let other = directory.path().join("unrelated");
+        let instance: ProjectInstanceId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
+        let other_instance: ProjectInstanceId =
+            "00000000-0000-0000-0000-000000000002".parse().unwrap();
+        let now = SystemTime::now();
+        let snapshot = AttachmentStoreSnapshot {
+            attachments: BTreeMap::from([
+                (
+                    alias.clone(),
+                    vec![Attachment {
+                        project_path: alias.clone(),
+                        source: AttachmentSource::CLI { pid: 7 },
+                        created_at: now,
+                    }],
+                ),
+                (
+                    other.clone(),
+                    vec![Attachment {
+                        project_path: other.clone(),
+                        source: AttachmentSource::CLI { pid: 8 },
+                        created_at: now,
+                    }],
+                ),
+            ]),
+            manually_stopped: BTreeSet::from([alias.clone()]),
+            instance_owners: BTreeMap::from([(alias.clone(), instance), (other, other_instance)]),
+        };
+        let mut probed = Vec::new();
+        let evidence = snapshot.owned_compatibility_evidence_at(instance, now, |pid| {
+            probed.push(pid);
+            true
+        });
+        assert_eq!(probed, vec![7]);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].project_path, alias);
+        assert!(evidence[0].manually_stopped);
+        assert_eq!(evidence[0].attachments.len(), 1);
+        assert!(evidence[0].attachments[0].alive);
+    }
 
     fn normalized_locator(path: &Path) -> PathBuf {
         crate::normalize_project_locator(path).expect("normalize test project locator")

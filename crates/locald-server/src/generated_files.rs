@@ -2631,6 +2631,40 @@ where
         && projection_file_identity(&current_metadata) == projection.identity)
 }
 
+/// Resolve shared write-probe journals before allowing any new projection.
+pub(crate) async fn recover_startup_write_probes(data_dir: &Path) -> Result<()> {
+    let errors = recover_write_probes(data_dir).await?;
+    finish_cleanup_errors("generated-file write-probe recovery", &errors)
+}
+
+/// Recover generated files only after this instance's previous processes are
+/// confirmed stopped. Retained ownership is returned to the manager for retry.
+pub(crate) async fn cleanup_previous_instance(
+    data_dir: &Path,
+    instance_id: ProjectInstanceId,
+) -> Result<Vec<StartupGeneratedFileCleanup>> {
+    let instance_root = data_dir.join("instances").join(instance_id.to_string());
+    let metadata = match tokio::fs::symlink_metadata(&instance_root).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "generated-file instance root `{}` is not an owned directory",
+        instance_root.display()
+    );
+    let root = instance_root.join("generated");
+    remove_generated_root(&root, Some(instance_id))
+        .await
+        .with_context(|| {
+            format!(
+                "failed to recover generated files for project instance {instance_id} at `{}`",
+                root.display()
+            )
+        })
+}
+
 /// Remove every generated runtime file for one project instance.
 #[cfg(test)]
 pub(crate) async fn cleanup_instance(
@@ -2653,6 +2687,7 @@ pub(crate) async fn cleanup_instance(
 }
 
 /// Remove ephemeral generated runtime files for every recorded instance root.
+#[cfg(test)]
 pub(crate) async fn cleanup_all_instances(
     data_dir: &Path,
 ) -> Result<Vec<StartupGeneratedFileCleanup>> {

@@ -260,6 +260,36 @@ pub(crate) fn inspect_git_project_identity(
     ))
 }
 
+/// Verify a catalog locator without creating identity markers or adopting a
+/// different checkout.
+///
+/// `None` means the catalog records a non-Git directory.
+/// Native filesystem and Git calls may block; the daemon runs this operation
+/// in an owned, bounded child process rather than on its async executor.
+pub fn verify_project_locator(
+    project_root: &Path,
+    expected_git_instance: Option<ProjectInstanceId>,
+) -> Result<bool, IdentityError> {
+    let canonical = fs::canonicalize(project_root).map_err(|source| {
+        IdentityError::CanonicalizeProjectRoot {
+            path: project_root.to_path_buf(),
+            source,
+        }
+    })?;
+    if canonical != project_root || !canonical.is_dir() {
+        return Ok(false);
+    }
+    match resolve_git_layout(&canonical) {
+        Err(IdentityError::NotGit { .. }) => Ok(expected_git_instance.is_none()),
+        Err(error) => Err(error),
+        Ok(_) => match expected_git_instance {
+            Some(expected) => Ok(inspect_git_project_identity(&canonical)?
+                .is_some_and(|identity| identity.project_instance_id == expected)),
+            None => Ok(false),
+        },
+    }
+}
+
 #[derive(Debug)]
 struct GitLayout {
     common_git_dir: PathBuf,
@@ -673,6 +703,28 @@ mod tests {
 
     fn path_str(path: &Path) -> &str {
         path.to_str().expect("test path is UTF-8")
+    }
+
+    #[test]
+    fn locator_verification_never_creates_identity_or_adopts_a_replacement() {
+        let fixture = GitFixture::new();
+        let path = fs::canonicalize(&fixture.root).unwrap();
+        let expected = ProjectInstanceId::random();
+        assert!(!verify_project_locator(&path, Some(expected)).unwrap());
+        assert!(!path.join(".git/locald").exists());
+        assert!(!verify_project_locator(&path, None).unwrap());
+        let resolved = resolve_git_project_identity(&path).unwrap();
+        assert!(
+            verify_project_locator(&path, Some(resolved.identity.project_instance_id)).unwrap()
+        );
+        assert!(!verify_project_locator(&path, Some(expected)).unwrap());
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-b", "main"]);
+        assert!(
+            !verify_project_locator(&path, Some(resolved.identity.project_instance_id)).unwrap()
+        );
+        assert!(!path.join(".git/locald").exists());
     }
 
     #[test]

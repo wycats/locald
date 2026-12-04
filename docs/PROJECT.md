@@ -29,7 +29,55 @@ local planning file and archived conversations remain historical evidence.
 Exosuit owns operational task state; this is a direction and evidence guide,
 not a replacement task database.
 
-## Current checkpoint — December 2, 2026
+## Recovery investigation — December 3, 2026
+
+The later #161 upgrade also rolled back. The candidate reached lifecycle-policy
+recovery but did not return from it. Rollback began at the agreed 60-second
+deadline; independent Stop reaped the candidate in 0.700 seconds, and all seven
+previously working apps recovered 43.552 seconds after rollback began. The
+previous installation remains in use; managed `try` has not reached everyday use.
+
+Replaying a disposable copy of the saved state has not reproduced that stall.
+The subsequent standard-mode test on a disposable Mac with its own helper and
+trust also passed: lifecycle recovery took 26.3 milliseconds on the first run
+and 10.5 milliseconds on the repeat; independent Stop and process exit took
+253 and 143 milliseconds. All 54 copied files remained unchanged. Checkout
+identity markers were reconstructed without real source or full Git metadata,
+and the test stopped before application activation. Successful native hosts
+synchronization used an empty mapping set. These results establish a working
+isolated path, not a behavioral fix or everyday upgrade acceptance. The lab
+build must never be installed as an everyday release. The running setup stays
+untouched while this remains unresolved. See the
+[dated recovery investigation](design/daemon-lifecycle-control.md#saved-state-recovery-investigation--december-3-2026).
+
+Follow-up inspection confirmed that earlier local fixtures already read the real
+checkout metadata: their catalogs remained byte-identical and locator inspection
+took about 7 milliseconds. This recovery stage checks locations and Git identity,
+not app source or dependencies. A persistent malformed-checkout explanation is
+therefore weaker; the next proposed investigation needs per-operation timings
+and an independently captured process sample to distinguish an intermittent
+filesystem/native wait from recovery scheduling or state I/O.
+
+That bounded probe has now passed: real, copied and minimal checkout metadata
+returned identical identities/presence; instrumented full recovery took 237 ms
+and preserved all 54 copied state files. The live stall remains unreproduced.
+The running installation and seven working apps remain unchanged. Separately,
+source review confirmed that an all-checkout startup sweep and global project
+preparation locks couple unrelated projects. The authorized
+[project-isolation boundary](design/startup-project-isolation.md) keeps shared
+authority and networking checks global while verifying each project before its
+own activation. The local implementation in `wycats/project-isolation-20261203`
+now passes disposable recovery tests for both saved and unsaved setups: another
+app serves HTTP while one checkout is held or has uncertain previous-process
+ownership. Pause, identity and unresolved ownership evidence remain preserved.
+The dashboard distinguishes verification from an Off setting and permits Pause
+while checking. Core/server tests, focused final Pause checks, dashboard tests,
+typecheck, lint, dashboard build and a headless Mac CLI build passed; details and
+qualification limits are in the linked design note. The running installation is
+unchanged. The original stall remains unresolved. Linux CI and a standard-mode
+Mac upgrade/rollback rehearsal remain before another switch and user decision.
+
+## Earlier checkpoint — December 2, 2026
 
 - [PR #156](https://github.com/wycats/locald/pull/156) delivered the accepted
   dashboard direction and simpler availability setting. Its macOS stable

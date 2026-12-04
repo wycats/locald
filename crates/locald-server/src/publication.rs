@@ -877,6 +877,10 @@ enum PublicationRegistryError {
     ServiceNotDeclared,
     #[error("published service belongs to a missing project instance")]
     InstanceMissing,
+    #[error(
+        "locald is still checking this project's checkout, availability setting, and previous processes"
+    )]
+    InstanceVerificationPending,
     #[error("published service already has a live publisher")]
     AlreadyPublished,
     #[error("another publisher owns the current acquisition attempt")]
@@ -1088,6 +1092,10 @@ struct PublicationRegistry {
     paused_instances: BTreeSet<ProjectInstanceId>,
     /// Current project-instance presence policy, retained across declarations.
     missing_instances: BTreeSet<ProjectInstanceId>,
+    /// Startup verification is independent of user Pause and catalog presence.
+    verification_pending_instances: BTreeSet<ProjectInstanceId>,
+    /// Every authoritative policy publication fences an earlier hydration read.
+    policy_revisions: BTreeMap<ProjectInstanceId, u64>,
     candidate_preparations: BTreeMap<ServiceKey, CandidatePreparation>,
     slots: BTreeMap<ServiceKey, PublicationSlot>,
 }
@@ -1111,6 +1119,8 @@ impl PublicationRegistry {
             configuration_states: BTreeMap::new(),
             paused_instances: BTreeSet::new(),
             missing_instances: BTreeSet::new(),
+            verification_pending_instances: BTreeSet::new(),
+            policy_revisions: BTreeMap::new(),
             candidate_preparations: BTreeMap::new(),
             slots: BTreeMap::new(),
         }
@@ -1125,6 +1135,8 @@ impl PublicationRegistry {
             configuration_states: BTreeMap::new(),
             paused_instances: BTreeSet::new(),
             missing_instances: BTreeSet::new(),
+            verification_pending_instances: BTreeSet::new(),
+            policy_revisions: BTreeMap::new(),
             candidate_preparations: BTreeMap::new(),
             slots: BTreeMap::new(),
         }
@@ -1140,7 +1152,12 @@ impl PublicationRegistry {
 
     fn projection(&self, key: &ServiceKey) -> Option<PublicationProjection> {
         self.slots.get(key).map(|slot| PublicationProjection {
-            state: if slot.missing {
+            state: if self
+                .verification_pending_instances
+                .contains(&key.instance())
+            {
+                PublicationState::WaitingForPublisher
+            } else if slot.missing {
                 PublicationState::InstanceMissing
             } else if slot.paused {
                 PublicationState::RoutePaused
@@ -1330,7 +1347,10 @@ impl PublicationRegistry {
                     effects,
                 );
             }
-            self.retain_exact_candidate_preparations(instance, &candidates, &mut effects);
+            // Reaffirming the current catalog is not a competing publication.
+            // Another project's commit may do this while this instance has
+            // reserved its next candidate outside the shared publication lock.
+            // Only a changed generation below can supersede that candidate.
             return PublicationOutcome::ok((), effects);
         }
         let may_transfer_authority = admission == DeclarationAdmission::Ordinary
@@ -1453,6 +1473,15 @@ impl PublicationRegistry {
         }
         let declaration = DeclarationAuthority(declaration);
         let key = declaration.key();
+        if self
+            .verification_pending_instances
+            .contains(&key.instance())
+        {
+            return PublicationOutcome::err(
+                PublicationRegistryError::InstanceVerificationPending,
+                effects,
+            );
+        }
         if declaration.0.configuration_revision == 0 {
             return PublicationOutcome::err(PublicationRegistryError::DeclarationConflict, effects);
         }
@@ -1663,6 +1692,15 @@ impl PublicationRegistry {
             Ok(value) => value,
             Err(outcome) => return outcome,
         };
+        if self
+            .verification_pending_instances
+            .contains(&key.instance())
+        {
+            return PublicationOutcome::err(
+                PublicationRegistryError::InstanceVerificationPending,
+                effects,
+            );
+        }
         let Some(slot) = self.slots.get_mut(key) else {
             return PublicationOutcome::err(PublicationRegistryError::ServiceNotDeclared, effects);
         };
@@ -2391,6 +2429,12 @@ impl PublicationRegistry {
             Ok(value) => value,
             Err(outcome) => return outcome,
         };
+        if self
+            .verification_pending_instances
+            .contains(&key.instance())
+        {
+            return PublicationOutcome::ok(None, effects);
+        }
         let Some(slot) = self.slots.get_mut(key) else {
             return PublicationOutcome::ok(None, effects);
         };
@@ -2770,10 +2814,46 @@ impl PublicationRegistry {
         PublicationOutcome::ok(handle, effects)
     }
 
+    fn set_verification_pending(&mut self, instance: ProjectInstanceId) -> PublicationOutcome<()> {
+        let (_, mut effects) = match self.begin_transition() {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        self.verification_pending_instances.insert(instance);
+        let preparations = self
+            .candidate_preparations
+            .keys()
+            .filter(|key| key.instance() == instance)
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in preparations {
+            if let Some(preparation) = self.candidate_preparations.remove(&key) {
+                preparation.cancellation.cancel();
+                effects.retired_preparations.insert(preparation.fence.token);
+            }
+        }
+        for (key, slot) in &mut self.slots {
+            if key.instance() == instance {
+                Self::retire_slot_state(key, slot, &mut effects);
+                effects.projection_changed.insert(key.clone());
+            }
+        }
+        PublicationOutcome::ok((), effects)
+    }
+
     fn set_paused(&mut self, instance: ProjectInstanceId, paused: bool) -> PublicationOutcome<()> {
         let (_, mut effects) = match self.begin_transition() {
             Ok(value) => value,
             Err(outcome) => return outcome,
+        };
+        let Some(policy_revision) = self
+            .policy_revisions
+            .get(&instance)
+            .copied()
+            .unwrap_or_default()
+            .checked_add(1)
+        else {
+            return PublicationOutcome::err(PublicationRegistryError::GenerationOverflow, effects);
         };
         if paused
             && self.slots.iter().any(|(key, slot)| {
@@ -2789,6 +2869,7 @@ impl PublicationRegistry {
         }) {
             return PublicationOutcome::err(PublicationRegistryError::GenerationOverflow, effects);
         }
+        self.policy_revisions.insert(instance, policy_revision);
         if paused {
             self.paused_instances.insert(instance);
         } else {
@@ -3871,6 +3952,114 @@ impl PublisherAuthority {
             self.finish_removed_preparations(&before, &after, &Self::operation_canceled());
             self.notify_change();
             return result;
+        }
+    }
+
+    /// Close only this instance's publication gate while its startup checks run.
+    /// Existing attempts and route capabilities cannot survive reverification.
+    pub(crate) async fn set_project_verification_pending(
+        &self,
+        instance: ProjectInstanceId,
+    ) -> Result<(), protocol::ProtocolError> {
+        let mut changes = self.subscribe_changes();
+        loop {
+            let mut registry = self.inner.registry.lock().await;
+            self.ensure_active()?;
+            let Some(wake_barrier) = self.try_enter_registry_transition() else {
+                drop(registry);
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| Self::inactive_error())?;
+                continue;
+            };
+            let before = registry.preparation_tokens();
+            let result = self.outcome_with_preparation_error(
+                registry.set_verification_pending(instance),
+                &Self::operation_canceled(),
+            );
+            let after = registry.preparation_tokens();
+            drop(registry);
+            drop(wake_barrier);
+            self.finish_removed_preparations(&before, &after, &Self::operation_canceled());
+            self.notify_change();
+            return result;
+        }
+    }
+
+    pub(crate) async fn project_policy_revision(&self, instance: ProjectInstanceId) -> u64 {
+        self.inner
+            .registry
+            .lock()
+            .await
+            .policy_revisions
+            .get(&instance)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Finish hydration without replacing a Pause/Resume published while the
+    /// manager read the durable policy outside the shared publication lock.
+    pub(crate) async fn hydrate_project_policy(
+        &self,
+        instance: ProjectInstanceId,
+        captured_revision: u64,
+        paused: bool,
+    ) -> Result<(), protocol::ProtocolError> {
+        let mut changes = self.subscribe_changes();
+        loop {
+            let mut registry = self.inner.registry.lock().await;
+            self.ensure_active()?;
+            let Some(wake_barrier) = self.try_enter_registry_transition() else {
+                drop(registry);
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| Self::inactive_error())?;
+                continue;
+            };
+            if registry
+                .policy_revisions
+                .get(&instance)
+                .copied()
+                .unwrap_or_default()
+                == captured_revision
+            {
+                self.outcome(registry.set_paused(instance, paused))?;
+            }
+            drop(registry);
+            drop(wake_barrier);
+            self.notify_change();
+            return Ok(());
+        }
+    }
+
+    /// Open admission only after the manager commits the verified catalog and
+    /// previous-runtime identity. Policy hydration alone is not that commit.
+    pub(crate) async fn finish_project_verification(
+        &self,
+        instance: ProjectInstanceId,
+    ) -> Result<(), protocol::ProtocolError> {
+        let mut changes = self.subscribe_changes();
+        loop {
+            let mut registry = self.inner.registry.lock().await;
+            self.ensure_active()?;
+            let Some(wake_barrier) = self.try_enter_registry_transition() else {
+                drop(registry);
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| Self::inactive_error())?;
+                continue;
+            };
+            if !registry.policy_revisions.contains_key(&instance) {
+                return Err(Self::internal("project policy has not been verified"));
+            }
+            registry.verification_pending_instances.remove(&instance);
+            drop(registry);
+            drop(wake_barrier);
+            self.notify_change();
+            return Ok(());
         }
     }
 
@@ -5539,6 +5728,9 @@ impl PublisherAuthority {
                 protocol::StableErrorCode::ServiceNotPublished
             }
             PublicationRegistryError::InstanceMissing => protocol::StableErrorCode::ProjectNotFound,
+            PublicationRegistryError::InstanceVerificationPending => {
+                protocol::StableErrorCode::Internal
+            }
             PublicationRegistryError::AlreadyPublished => {
                 protocol::StableErrorCode::AlreadyPublished
             }
@@ -5818,6 +6010,120 @@ mod tests {
             .result
             .expect("commit acquisition");
         (attempt, grant)
+    }
+
+    #[test]
+    fn project_verification_retires_only_its_own_authority_without_pausing() {
+        let (mut registry, _clock, key) = registry(
+            Duration::ZERO,
+            declaration(instance(90), 1, "pending.localhost"),
+        );
+        let other = declaration(instance(91), 1, "available.localhost");
+        let other_key = ServiceKey::new(other.project_instance_id, other.service_name.clone());
+        registry
+            .reconcile_declarations(other_key.instance(), 1, [other])
+            .result
+            .unwrap();
+        let owner = principal(1);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (_, original) = publish(&mut registry, &key, &owner, 1, &drops);
+        let (_, unaffected) = publish(&mut registry, &other_key, &owner, 2, &drops);
+        let cancellation = match &registry.slots.get(&key).unwrap().state {
+            SlotState::Live(lease) => lease.traffic_scope.observer.clone(),
+            _ => panic!("published lease"),
+        };
+
+        registry
+            .set_verification_pending(key.instance())
+            .result
+            .unwrap();
+        assert!(cancellation.is_cancelled());
+        assert!(!registry.paused_instances.contains(&key.instance()));
+        assert!(!registry.missing_instances.contains(&key.instance()));
+        assert_eq!(
+            registry.projection(&key).unwrap().state,
+            PublicationState::WaitingForPublisher
+        );
+        assert_eq!(
+            registry.renew(&original.lease, &owner).result.unwrap_err(),
+            PublicationRegistryError::LeaseLost
+        );
+        assert!(registry.renew(&unaffected.lease, &owner).result.is_ok());
+        assert!(registry.select_route(&key).result.unwrap().is_none());
+        assert_eq!(
+            registry.begin_preparation(&key, owner).result.unwrap_err(),
+            PublicationRegistryError::InstanceVerificationPending
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_policy_hydration_preserves_a_concurrent_pause_and_keeps_gate_closed() {
+        let (registry, _clock, key) = registry(
+            Duration::ZERO,
+            declaration(instance(92), 1, "policy-race.localhost"),
+        );
+        let authority = authority(registry);
+        authority
+            .set_project_verification_pending(key.instance())
+            .await
+            .unwrap();
+        let revision = authority.project_policy_revision(key.instance()).await;
+        authority
+            .set_project_paused(key.instance(), true)
+            .await
+            .unwrap();
+        authority
+            .hydrate_project_policy(key.instance(), revision, false)
+            .await
+            .unwrap();
+        {
+            let registry = authority.inner.registry.lock().await;
+            assert!(registry.paused_instances.contains(&key.instance()));
+            assert!(
+                registry
+                    .verification_pending_instances
+                    .contains(&key.instance())
+            );
+            assert_eq!(
+                registry.projection(&key).unwrap().state,
+                PublicationState::WaitingForPublisher
+            );
+        }
+        authority
+            .finish_project_verification(key.instance())
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.projection(&key).await.unwrap().unwrap().0,
+            PublicationState::RoutePaused
+        );
+    }
+
+    #[test]
+    fn verification_invalidation_rejects_a_late_preparation_result() {
+        let (mut registry, _clock, key) = registry(
+            Duration::ZERO,
+            declaration(instance(93), 1, "late-preparation.localhost"),
+        );
+        let BeginPreparation::Started(preparation) = registry
+            .begin_preparation(&key, principal(1))
+            .result
+            .unwrap()
+        else {
+            panic!("fresh preparation");
+        };
+        registry
+            .set_verification_pending(key.instance())
+            .result
+            .unwrap();
+        assert_eq!(
+            registry
+                .complete_preparation(&preparation)
+                .result
+                .unwrap_err(),
+            PublicationRegistryError::AttemptStale
+        );
+        assert!(registry.select_route(&key).result.unwrap().is_none());
     }
 
     fn publish_on_listener(
@@ -6599,6 +6905,40 @@ mod tests {
             .take_candidate_preparation(&permit.fence)
             .result
             .expect("exact candidate permit remains current");
+    }
+
+    #[test]
+    fn current_catalog_reaffirmation_preserves_a_reserved_next_generation() {
+        let initial = declaration(instance(94), 1, "current.localhost");
+        let (mut registry, _clock, key) = registry(Duration::ZERO, initial.clone());
+        let candidate = declaration(instance(94), 2, "candidate.localhost");
+        let deadline = registry
+            .begin_candidate_preparation_deadline()
+            .result
+            .unwrap();
+        let BeginCandidatePreparation::Started(permit) = registry
+            .begin_candidate_preparation(&deadline, candidate.clone(), principal(1), None)
+            .result
+            .unwrap()
+        else {
+            panic!("new candidate owner")
+        };
+        registry
+            .reconcile_declarations(key.instance(), 1, [initial])
+            .result
+            .unwrap();
+        assert!(
+            !permit.cancellation.is_cancelled(),
+            "unchanged catalog does not supersede pending work"
+        );
+        registry
+            .reconcile_declarations(key.instance(), 2, [candidate])
+            .result
+            .unwrap();
+        registry
+            .take_candidate_preparation(&permit.fence)
+            .result
+            .unwrap();
     }
 
     #[test]

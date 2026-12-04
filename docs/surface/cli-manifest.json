@@ -191,6 +191,54 @@
         ]
       },
       {
+        "name": "__verify-project",
+        "aliases": [],
+        "hidden": true,
+        "args": [
+          {
+            "long": "git-instance",
+            "short": null,
+            "aliases": [],
+            "global": false,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "help",
+            "short": "h",
+            "aliases": [],
+            "global": false,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "path",
+            "short": null,
+            "aliases": [],
+            "global": false,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "sandbox",
+            "short": null,
+            "aliases": [],
+            "global": true,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "sandbox-no-host-suspend",
+            "short": null,
+            "aliases": [],
+            "global": true,
+            "hidden": false,
+            "positional": false
+          }
+        ],
+        "subcommands": []
+      },
+      {
         "name": "add",
         "aliases": [],
         "hidden": false,
@@ -921,6 +969,13 @@
                 "subcommands": []
               }
             ]
+          },
+          {
+            "name": "__verify-project",
+            "aliases": [],
+            "hidden": true,
+            "args": [],
+            "subcommands": []
           },
           {
             "name": "add",
