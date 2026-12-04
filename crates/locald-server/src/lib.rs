@@ -720,6 +720,7 @@ async fn load_attachment_store_for_lifecycle_recovery(
 }
 
 #[allow(clippy::similar_names)]
+#[allow(unreachable_code)] // Disposable recovery build; never a release candidate.
 async fn async_main(
     version: String,
     log_tx: tokio::sync::broadcast::Sender<locald_core::ipc::LogEntry>,
@@ -894,6 +895,13 @@ async fn async_main(
                 },
             ))
             .await?;
+            // REHEARSAL ONLY: stop before schema migration, runtime recovery,
+            // listener binding or project activation. This build must never be
+            // installed as an everyday release. The helper/trust and lifecycle
+            // recovery paths above are unchanged apart from timing records.
+            progress.stage("recovery rehearsal complete; applications not started");
+            return std::future::pending::<Result<(ProcessManager, PathBuf)>>().await;
+
             progress.stage("migrating project registry schema");
             locald_utils::startup::measure_async("catalog.schema_migration", async {
                 manager

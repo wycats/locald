@@ -5509,17 +5509,25 @@ impl ProcessManager {
         let manager = self.clone();
         let writer = self.host_set_writer.clone();
 
-        self.hosts_sync_guard
-            .run(move || {
+        locald_utils::startup::measure_async(
+            "hosts.sync",
+            self.hosts_sync_guard.run(move || {
                 let manager = manager.clone();
                 let writer = writer.clone();
                 async move {
-                    let hosts = HostSet::try_from_strings(manager.hosts_domains())
-                        .context("authoritative domain index produced an invalid hosts set")?;
-                    writer.replace_complete(hosts).await
+                    let hosts = locald_utils::startup::measure("hosts.projection", || {
+                        HostSet::try_from_strings(manager.hosts_domains())
+                            .context("authoritative domain index produced an invalid hosts set")
+                    })?;
+                    locald_utils::startup::measure_async(
+                        "hosts.writer",
+                        writer.replace_complete(hosts),
+                    )
+                    .await
                 }
-            })
-            .await
+            }),
+        )
+        .await
     }
 
     async fn preserve_prepared_catalog_publication_failure_locked(
@@ -12122,9 +12130,15 @@ impl ProcessManager {
     }
 
     async fn recover_and_migrate_lifecycle_state_locked(&self) -> Result<()> {
+        let lock_timing = locald_utils::startup::Timing::begin("lifecycle.recovery_locks");
         let _transition_guard = self.attachment_transition_lock.lock().await;
         let _publication_guard = self.lifecycle_publication_lock.lock().await;
-        let preflight = self.lifecycle_journal.preflight().await?;
+        lock_timing.complete();
+        let preflight = locald_utils::startup::measure_async(
+            "lifecycle.journal_preflight",
+            self.lifecycle_journal.preflight(),
+        )
+        .await?;
         let (transaction, marker) = preflight.into_parts();
         if let Some(mut transaction) = transaction {
             let catalog_path = self.registry.lock().await.storage_path().to_path_buf();
@@ -12139,8 +12153,11 @@ impl ProcessManager {
                         "failed to preserve version-5 catalog evidence before lifecycle recovery",
                     )?;
             }
-            self.apply_lifecycle_transaction_locked(&transaction)
-                .await?;
+            locald_utils::startup::measure_async(
+                "lifecycle.transaction_replay",
+                self.apply_lifecycle_transaction_locked(&transaction),
+            )
+            .await?;
         }
         let migration_complete =
             marker.is_some() || self.lifecycle_journal.migration_marker().await?.is_some();
@@ -12148,9 +12165,16 @@ impl ProcessManager {
             let catalog = self.registry.lock().await.clone();
             let attachments = self.attachments.lock().await.snapshot();
             validate_attachment_authority(&attachments, &catalog, "authoritative")?;
-            self.validate_catalogued_availability_authority(&catalog)
-                .await?;
-            self.reconcile_catalog_presence_locked().await?;
+            locald_utils::startup::measure_async(
+                "lifecycle.availability_validation",
+                self.validate_catalogued_availability_authority(&catalog),
+            )
+            .await?;
+            locald_utils::startup::measure_async(
+                "lifecycle.presence_reconciliation",
+                self.reconcile_catalog_presence_locked(),
+            )
+            .await?;
             self.sync_hosts()
                 .await
                 .context("failed to reconcile domain claims after lifecycle recovery")?;
@@ -12388,7 +12412,9 @@ impl ProcessManager {
     async fn reconcile_catalog_presence_locked(&self) -> Result<()> {
         let catalog_base = self.registry.lock().await.clone();
         let mut catalog_target = catalog_base.clone();
-        catalog_target.reconcile_missing()?;
+        locald_utils::startup::measure("catalog.inspect_locators", || {
+            catalog_target.reconcile_missing()
+        })?;
         if catalog_target == catalog_base {
             return Ok(());
         }

@@ -1,0 +1,47 @@
+name: Disposable Mac saved-state recovery
+
+on:
+  push:
+    branches: ["wycats/macos-recovery-20261203"]
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ runner.os }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "25"
+      - uses: pnpm/action-setup@v2
+        with:
+          version: 10
+      - name: Build the standard UI and diagnostic rehearsal binary
+        run: |
+          set -euo pipefail
+          pnpm -C locald-dashboard install --frozen-lockfile
+          pnpm -C locald-dashboard build
+          pnpm -C locald-docs install --frozen-lockfile
+          pnpm -C locald-docs build
+          cargo build --locked --release -p locald-cli --bin locald --features channel-stable
+      - name: Exercise copied state using this Mac's own helper and trust
+        env:
+          LOCALD_REHEARSAL_KEY: ${{ secrets.LOCALD_RECOVERY_20261203_KEY }}
+        run: node scripts/ci/rehearse_macos_recovery.mjs
+      - name: Retain only encrypted investigation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: recovery-evidence/evidence.enc.json
+          if-no-files-found: warn
+          retention-days: 7
