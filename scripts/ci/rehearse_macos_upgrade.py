@@ -306,7 +306,7 @@ def main():
                 assert p.get("draft"), "Draft identity lost"
                 assert p["availability"]["always_on"], "Draft keep-available policy lost"
         unchanged()
-        check(label, running=running, servicePids={n: states[str(fixtures[n])]["pid"] for n in running},
+        check(label, running=list(running), servicePids={n: states[str(fixtures[n])]["pid"] for n in running},
               paused=sorted(paused), oldRelease=old, daemon=last_identity,
               installedSha256=INPUTS[installed_kind][2])
         return states
