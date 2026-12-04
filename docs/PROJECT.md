@@ -98,6 +98,18 @@ and the full standard-Mac upgrade/rollback transaction remain before another
 switch. The historical delay remains unexplained. This does not change the
 colleague direction; macOS distribution remains a decision for invitation preparation.
 
+The launch-control changes merged in [PR #160](https://github.com/wycats/locald/pull/160)
+at `0974989a1201024ea600fc8964d3d1905d287592`. Its post-merge Mac build and
+stable/all-feature tests passed. The full Linux run exposed a service-shutdown
+failure after privileged setup; test teardown had ignored the failed Stop and
+then waited indefinitely. [PR #161](https://github.com/wycats/locald/pull/161)
+makes that failure observable and bounds teardown. It also restricts cgroup
+ownership to actual container/buildpack execution: ordinary host commands own
+their process and process group, not a container they never entered. CI-fix PRs
+now run the full stable/all-feature Linux suites before merge. These source and
+CI changes do not update the everyday installation. Standard-Mac upgrade and
+older-release rollback still need a disposable-OS rehearsal before another switch.
+
 ## Next increment: managed `try`
 
 The user has selected managed `locald try` as the next work. The

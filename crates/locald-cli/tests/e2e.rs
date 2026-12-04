@@ -9,6 +9,8 @@ use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
 
+mod common;
+
 /// A test context that sets up a sandboxed environment for `locald`.
 #[derive(Debug)]
 pub struct TestContext {
@@ -90,6 +92,7 @@ impl TestContext {
         let mut cmd = Command::new(&self.locald_bin);
         cmd.envs(self.env());
         cmd.arg(format!("--sandbox={}", self.sandbox));
+        cmd.timeout(Duration::from_secs(30));
         cmd
     }
 
@@ -135,14 +138,26 @@ impl TestContext {
         panic!("daemon failed to become ready\n\nDaemon logs:\n{logs}");
     }
 
-    /// Stop the daemon process (best-effort).
+    /// Stop the daemon and require confirmed exit, retaining logs on failure.
     pub fn stop_daemon(&mut self) {
-        if let Some(mut child) = self.daemon.take() {
-            // Try graceful shutdown via CLI
-            let _ = self.command().arg("server").arg("shutdown").ok();
-
-            // Wait for process to exit
-            let _ = child.wait();
+        if let Some(child) = self.daemon.take() {
+            let mut shutdown = StdCommand::new(&self.locald_bin);
+            shutdown
+                .envs(self.env())
+                .arg(format!("--sandbox={}", self.sandbox))
+                .args(["server", "shutdown"]);
+            let mut daemon = common::TestDaemon {
+                child: Some(child),
+                shutdown: shutdown.into(),
+                log_path: self.root.path().join("locald.log"),
+            };
+            if let Err(error) = daemon.stop() {
+                if thread::panicking() {
+                    eprintln!("{error}");
+                } else {
+                    panic!("{error}");
+                }
+            }
         }
     }
 }

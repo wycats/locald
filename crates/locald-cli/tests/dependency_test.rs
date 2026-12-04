@@ -6,34 +6,14 @@
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::process::{Child, Command};
+use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-/// Guard that kills the daemon on drop (including panics).
 #[cfg(target_os = "linux")]
-struct DaemonGuard {
-    child: Child,
-    bin: std::path::PathBuf,
-    sandbox: String,
-    env_vars: Vec<(&'static str, String)>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(&self.bin)
-            .envs(self.env_vars.clone())
-            .arg(format!("--sandbox={}", self.sandbox))
-            .arg("server")
-            .arg("shutdown")
-            .status();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+mod common;
 
 #[test]
 #[cfg(target_os = "linux")]
@@ -89,11 +69,15 @@ API_URL = "${services.api.url}"
         .spawn()
         .expect("failed to spawn daemon");
 
-    let _guard = DaemonGuard {
-        child,
-        bin: locald_bin.clone(),
-        sandbox: sandbox.clone(),
-        env_vars: env_vars.clone(),
+    let mut shutdown = Command::new(&locald_bin);
+    shutdown
+        .envs(env_vars.clone())
+        .arg(format!("--sandbox={sandbox}"))
+        .args(["server", "shutdown"]);
+    let _guard = common::TestDaemon {
+        child: Some(child),
+        shutdown: shutdown.into(),
+        log_path,
     };
 
     // Wait for daemon to respond to ping.
