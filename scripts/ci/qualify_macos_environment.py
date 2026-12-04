@@ -40,6 +40,8 @@ def main():
 
     args.report.mkdir(parents=True, exist_ok=False)
     report = {"status": "checking", "system": platform.platform(),
+              "image": {key: os.environ.get(key) for key in
+                        ("ImageOS", "ImageVersion", "RUNNER_ARCH")},
               "run": os.environ["GITHUB_RUN_ID"], "checks": [],
               "setupAttempted": False, "upgradeRehearsed": False,
               "rollbackRehearsed": False}
@@ -64,9 +66,15 @@ def main():
             if required and result.returncode:
                 raise RuntimeError(f"{label} failed ({result.returncode})")
             return result
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             entry.update(timedOut=True,
                          elapsedSeconds=round(time.monotonic() - started, 3))
+            if retain:
+                for stream in ("stdout", "stderr"):
+                    data = getattr(error, stream) or b""
+                    if isinstance(data, bytes):
+                        data = data.decode("utf-8", errors="replace")
+                    (args.report / (label + "." + stream)).write_text(data)
             save()
             raise RuntimeError(f"{label} exceeded its {timeout}s deadline") from None
 
