@@ -679,7 +679,8 @@ jobs:
           echo "::endgroup::"
 
       - name: Run tests (PR fast lane - all features)
-        if: ${{ github.event_name == 'pull_request' && steps.gate.outputs.run == 'true' }}
+        if: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci-fix') && steps.gate.outputs.run == 'true' }}
+        timeout-minutes: 30
         shell: bash
         run: |
           set -euo pipefail
@@ -688,12 +689,16 @@ jobs:
           cargo build -p locald-cli --all-features
           cargo build -p locald-shim
 
+          # Exercise Stop with the same privileged helper/cgroup setup as main.
+          sudo target/debug/locald admin setup
+
           # Test with all features enabled (nightly channel)
           # This ensures experimental features pass their own tests
           cargo test --tests --workspace --all-features --exclude locald-e2e
 
           # locald-e2e consumes another package's binary. Give assert_cmd the
           # built executable instead of deriving it from Cargo's test layout.
+          sudo target/debug/locald admin setup
           CARGO_BIN_EXE_locald="$PWD/target/debug/locald" \
             cargo test -p locald-e2e --test daemon_lifecycle --all-features
           echo "::endgroup::"
@@ -705,8 +710,10 @@ jobs:
       # We run full coverage on the nightly schedule instead.
       # This keeps the main branch CI fast (~15 min vs ~35 min).
       # =========================================================================
-      - name: Run tests (main branch - stable features)
-        if: ${{ github.event_name == 'push' && steps.gate.outputs.run == 'true' }}
+      # A CI repair must pass the full main suites before it can repair main.
+      - name: Run tests (full suite - stable features)
+        if: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'ci-fix')) && steps.gate.outputs.run == 'true' }}
+        timeout-minutes: 30
         shell: bash
         run: |
           set -euo pipefail
@@ -717,8 +724,9 @@ jobs:
           cargo test --tests --workspace --exclude locald-e2e
           echo "::endgroup::"
 
-      - name: Run tests (main branch - all features)
-        if: ${{ github.event_name == 'push' && steps.gate.outputs.run == 'true' }}
+      - name: Run tests (full suite - all features)
+        if: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'ci-fix')) && steps.gate.outputs.run == 'true' }}
+        timeout-minutes: 30
         shell: bash
         run: |
           set -euo pipefail
