@@ -90,6 +90,8 @@ def main():
     drafts = set()
     held_state = []
     held_control = None
+    last_identity = None
+    installed_kind = None
 
     def save():
         (args.report / "result.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -218,7 +220,7 @@ def main():
             agent_loaded = False
 
     def stop(label, binary, lifecycle=True):
-        nonlocal held_state, held_control
+        nonlocal held_state, held_control, last_identity
         before = None
         if lifecycle:
             try:
@@ -233,28 +235,31 @@ def main():
             except (RuntimeError, OSError):
                 assert released(), "State unavailable while ownership remains"
         pids = [s["pid"] for s in state if s.get("pid")]
+        daemon_pid = before["pid"] if before else (last_identity or {}).get("pid")
         already_exited = bool(before and not alive(before["pid"]))
-        if released() and all(not alive(p) for p in pids) and (not before or already_exited):
+        if released() and all(not alive(p) for p in pids) and (not daemon_pid or not alive(daemon_pid)):
             check(label + "-already-stopped-by-agent-hold", identity=before,
                   servicePids=pids, locksReleased=True, controllerStopMeasured=False)
             held_state, held_control = [], None
+            last_identity = None
             unchanged()
             return 0
         started = time.monotonic()
         run(label + "-stop", [str(binary), "server", "shutdown"], 10)
         until(label + "-release", lambda: released() and all(not alive(p) for p in pids)
-              and (not before or not alive(before["pid"])), 2)
+              and (not daemon_pid or not alive(daemon_pid)), 2)
         elapsed = time.monotonic() - started
         assert elapsed < 10, "Stop/reap exceeded ten seconds including controller startup"
         check(label + "-stopped", seconds=round(elapsed, 3), identity=before,
-              servicePids=pids, locksReleased=True,
+              servicePids=pids, daemonPid=daemon_pid, locksReleased=True,
               alreadyExitedAfterAgentHold=already_exited)
         held_state, held_control = [], None
+        last_identity = None
         unchanged()
         return elapsed
 
     def install(label, kind):
-        nonlocal setup_attempted, agent_loaded
+        nonlocal setup_attempted, agent_loaded, installed_kind
         temporary = installed.with_suffix(".next")
         shutil.copy2(binaries[kind], temporary)
         temporary.replace(installed)
@@ -267,12 +272,14 @@ def main():
         assert diagnostics["mode"] == "enabled" and critical
         assert all(p["status"] == "pass" for p in critical), "Critical readiness check failed"
         assert sha(installed) == INPUTS[kind][2]
+        installed_kind = kind
         unchanged()
 
     def app_states():
         return {s["path"]: s for s in api("state") if s.get("pid")}
 
     def verify(label, running, old=False):
+        nonlocal last_identity
         def ready():
             states = app_states()
             for name in running:
@@ -281,6 +288,12 @@ def main():
                     return False
             return states
         states = until(label, ready, 30)
+        identity = json.loads(run(label + "-identity", [str(installed), "debug", "identity", "--json"],
+                                  5, cwd=root).stdout)
+        assert identity.get("version_match") and identity.get("executable_match"), "Serving daemon identity mismatch"
+        assert identity["daemon"]["executable"] == str(installed)
+        assert sha(installed) == INPUTS[installed_kind][2]
+        last_identity = identity["daemon"]
         projects = {p["project_path"]: p for p in api("projects")}
         for name in paused:
             assert str(fixtures[name]) not in states, "Paused app started: " + name
@@ -294,7 +307,8 @@ def main():
                 assert p["availability"]["always_on"], "Draft keep-available policy lost"
         unchanged()
         check(label, running=running, servicePids={n: states[str(fixtures[n])]["pid"] for n in running},
-              paused=sorted(paused), oldRelease=old)
+              paused=sorted(paused), oldRelease=old, daemon=last_identity,
+              installedSha256=INPUTS[installed_kind][2])
         return states
 
     def fixture(name, saved=False, delay=0):
@@ -327,6 +341,8 @@ def main():
     def snapshot(label):
         target = args.report / label
         target.mkdir()
+        if Path("/tmp/locald.log").is_file():
+            shutil.copy2("/tmp/locald.log", target / "legacy-daemon.log")
         for name in ("catalog.json", "state.json", "drafts", "instances", "daemon"):
             source = data / name
             if source.is_dir():
@@ -478,6 +494,14 @@ def main():
         report["error"] = str(error)
         import traceback
         report["traceback"] = traceback.format_exc()
+        deadline = None
+        try:
+            snapshot("failure-state")
+            for endpoint in ("state", "projects"):
+                (args.report / ("failure-" + endpoint + ".json")).write_text(json.dumps(api(endpoint), indent=2))
+            run("failure-service-logs", [str(binaries["candidate"]), "logs"], 5, cwd=root, required=False)
+        except Exception as diagnostic_error:
+            report["diagnosticError"] = str(diagnostic_error)
     finally:
         deadline = None
         if setup_attempted:
