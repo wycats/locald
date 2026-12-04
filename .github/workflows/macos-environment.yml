@@ -1,0 +1,36 @@
+name: Disposable Mac qualification
+
+on:
+  push:
+    branches: ["wycats/macos-rehearsal-qualification-20261203"]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  qualify:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the verified candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: locald-macos-aarch64-47235673901-1
+          run-id: 47235673901
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/locald-candidate
+      - name: Qualify normal Mac setup in this disposable OS
+        run: |
+          python3 -B scripts/ci/qualify_macos_environment.py \
+            --artifact "$RUNNER_TEMP/locald-candidate" \
+            --report "$RUNNER_TEMP/locald-environment" --install
+      - name: Retain qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-environment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/locald-environment/
+          if-no-files-found: error
+          retention-days: 14
