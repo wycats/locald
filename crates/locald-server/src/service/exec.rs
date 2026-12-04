@@ -317,16 +317,17 @@ impl ServiceController for ExecController {
     }
 
     async fn prepare(&mut self) -> Result<()> {
-        // Phase 99: only set cgroupsPath once the cgroup root exists (admin setup).
-        #[cfg(target_os = "linux")]
-        {
-            self.cgroup_path =
-                locald_utils::cgroup::maybe_cgroup_path_for_service(&self.resource_id);
-        }
-
         match &self.config {
             ServiceConfig::Typed(TypedServiceConfig::Exec(c)) | ServiceConfig::Legacy(c) => {
                 if let Some(_build_config) = &c.build {
+                    // Only bundle execution places a service in this cgroup.
+                    // A host command owns its process/group, not a hypothetical
+                    // container path merely because admin setup has run.
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.cgroup_path =
+                            locald_utils::cgroup::maybe_cgroup_path_for_service(&self.resource_id);
+                    }
                     let service_path = c.workdir.as_ref().map_or_else(
                         || self.project_root.clone(),
                         |wd| self.project_root.join(wd),
@@ -377,6 +378,11 @@ impl ServiceController for ExecController {
                 }
             }
             ServiceConfig::Typed(TypedServiceConfig::Container(c)) => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.cgroup_path =
+                        locald_utils::cgroup::maybe_cgroup_path_for_service(&self.resource_id);
+                }
                 let env = self.resolve_env();
                 let bundle_dir = self
                     .runtime
@@ -749,11 +755,43 @@ impl ServiceFactory for ExecFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use locald_core::config::{CommonServiceConfig, WorkerServiceConfig};
+    use locald_core::config::{CommonServiceConfig, ExecServiceConfig, WorkerServiceConfig};
     use locald_core::state::PersistedProcessBirth;
     use portable_pty::{ChildKiller, ExitStatus};
     use std::sync::atomic::{AtomicU32, Ordering};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn host_commands_do_not_claim_container_resources() {
+        // Linux CI also runs this after admin setup, when the locald cgroup
+        // root exists. Host commands must still have no cgroup to clean up.
+        let exec = ExecServiceConfig {
+            command: Some("unused".to_owned()),
+            ..Default::default()
+        };
+        for config in [
+            ServiceConfig::Legacy(exec.clone()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(exec)),
+            ServiceConfig::Typed(TypedServiceConfig::Worker(WorkerServiceConfig {
+                command: "unused".to_owned(),
+                ..Default::default()
+            })),
+        ] {
+            let dir = tempdir().expect("create host-command fixture");
+            let mut controller = ExecController::new(
+                "host-command:web".to_owned(),
+                ProcessRuntime::new(dir.path().join("notify.sock")),
+                config,
+                dir.path().to_path_buf(),
+                None,
+                std::collections::HashMap::new(),
+            );
+            controller.prepare().await.expect("prepare host command");
+            assert!(controller.bundle_dir.is_none());
+            assert!(controller.cgroup_path.is_none());
+            controller.stop().await.expect("nothing was launched");
+        }
+    }
 
     #[test]
     fn sigkill_is_a_terminal_stop_signal() {
