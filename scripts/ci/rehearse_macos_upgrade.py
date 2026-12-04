@@ -316,13 +316,18 @@ def main():
         directory.mkdir()
         fixtures[name] = directory
         (directory / "server.py").write_text(
-            "import http.server,os,time\n"
+            "import http.server,os,time,faulthandler\n"
+            "faulthandler.dump_traceback_later(10, repeat=False)\n"
+            "print('fixture entered; pid='+str(os.getpid()),flush=True)\n"
             f"time.sleep({delay})\n"
             "class Handler(http.server.BaseHTTPRequestHandler):\n"
             " def do_GET(self):\n"
             "  self.send_response(200);self.end_headers();"
             f"self.wfile.write({('fixture:' + name + chr(10)).encode()!r})\n"
-            "http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),Handler).serve_forever()\n")
+            "print('constructing HTTPServer',flush=True)\n"
+            "server=http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),Handler)\n"
+            "faulthandler.cancel_dump_traceback_later()\n"
+            "print('server listening',flush=True)\nserver.serve_forever()\n")
         command = f"{sys.executable} server.py"
         if saved:
             (directory / "locald.toml").write_text(
