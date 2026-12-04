@@ -71,7 +71,7 @@ def main():
         if path.exists():
             raise SystemExit("Not a fresh locald environment: " + str(path))
     args.report.mkdir(parents=True, exist_ok=False)
-    root = Path(tempfile.mkdtemp(prefix="locald-rehearsal-"))
+    root = Path(tempfile.mkdtemp(prefix="locald-rehearsal-")).resolve()
     installed = root / "installed/locald"
     installed.parent.mkdir()
     report = {"status": "running", "system": platform.platform(),
@@ -335,7 +335,7 @@ def main():
             run(name + "-try", [str(installed), "try", command], 30, cwd=directory)
 
     def retain(label):
-        run(label + "-logs", [str(binaries["candidate"]), "logs"], 10, cwd=root)
+        run(label + "-logs", [str(installed), "logs"], 10, cwd=root)
         snapshot(label)
 
     def snapshot(label):
@@ -499,7 +499,20 @@ def main():
             snapshot("failure-state")
             for endpoint in ("state", "projects"):
                 (args.report / ("failure-" + endpoint + ".json")).write_text(json.dumps(api(endpoint), indent=2))
-            run("failure-service-logs", [str(binaries["candidate"]), "logs"], 5, cwd=root, required=False)
+            for item in api("state"):
+                if item.get("pid") and item.get("port"):
+                    name = item["service_name"] + "-" + str(item["port"])
+                    for family, host in (("ipv4", "127.0.0.1"), ("ipv6", "[::1]"), ("hostname", "localhost")):
+                        run("failure-" + name + "-" + family,
+                            ["/usr/bin/curl", "--noproxy", "*", "--verbose", "--max-time", "2",
+                             f"http://{host}:{item['port']}/"], 3, required=False)
+                    listeners = run("failure-" + name + "-listener", ["/usr/sbin/lsof", "-t", "-iTCP:" + str(item["port"]), "-sTCP:LISTEN"], 3, required=False)
+                    for pid in set(listeners.stdout.split()):
+                        if pid.isdigit():
+                            run("failure-listener-sample-" + pid,
+                                ["/usr/bin/sample", pid, "1", "1", "-file", str(args.report / ("listener-" + pid + ".sample.txt"))], 3, required=False)
+            if installed.exists() and sha(installed) in (INPUTS["candidate"][2], INPUTS["old"][2]):
+                run("failure-service-logs", [str(installed), "logs"], 5, cwd=root, required=False)
         except Exception as diagnostic_error:
             report["diagnosticError"] = str(diagnostic_error)
     finally:
