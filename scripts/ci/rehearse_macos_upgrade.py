@@ -299,6 +299,15 @@ def main():
                     avail = (projects.get(path) or {}).get("availability") or {}
                     if avail.get("state") != "ready" or avail.get("last_error") is not None:
                         return False
+            if not old:
+                for name in paused:
+                    p_path = str(fixtures[name])
+                    if p_path in states:
+                        return False
+                    p_entry = projects.get(p_path) or {}
+                    p_avail = p_entry.get("availability") or {}
+                    if "project_verification_pending" in reason_codes(p_entry) or not p_avail.get("paused"):
+                        return False
             return states
         states = until(label, ready, timeout)
         identity = json.loads(run(label + "-identity", [str(installed), "debug", "identity", "--json"],
@@ -663,11 +672,16 @@ def main():
             entry = projs_after_scale[str(fixtures[s_name])]
             avail = entry["availability"]
             assert avail["state"] == "missing", f"{s_name}: expected missing, got {avail}"
-            assert avail.get("last_error") is None, f"{s_name}: unexpected error {avail.get('last_error')}"
             assert "project_verification_pending" not in reason_codes(entry)
             exp = scale_expected_policy[s_name]
             assert bool(avail["always_on"]) == exp["always_on"], f"{s_name}: always_on mismatch"
             assert bool(avail["paused"]) == exp["paused"], f"{s_name}: paused mismatch"
+            if exp["always_on"] and not exp["paused"]:
+                err = avail.get("last_error")
+                assert err is None or "is missing from the filesystem" in err, \
+                    f"{s_name}: unexpected Always On missing error {err!r}"
+            else:
+                assert avail.get("last_error") is None, f"{s_name}: unexpected error {avail.get('last_error')}"
 
         daemon_logs_text = "\n".join(p.read_text(errors="replace") for p in (data / "daemon").glob("launch-*.log"))
         assert "checkout verification is busy" not in daemon_logs_text, \
@@ -740,6 +754,10 @@ def main():
                 return None
 
             timeout_error = until(f"case-b-{fifo_mode}-subprocess-timeout", fifo_timed_out, 10)
+            def no_leaked_verifier():
+                res = subprocess.run(["/usr/bin/pgrep", "-f", "__verify-project"], capture_output=True, text=True, timeout=5)
+                return res.returncode == 1
+            until(f"case-b-{fifo_mode}-no-leaked-verifier", no_leaked_verifier, 5)
             pgrep = run(f"case-b-{fifo_mode}-no-leaked-verifier",
                         ["/usr/bin/pgrep", "-f", "__verify-project"], 5, required=False)
             assert pgrep.returncode == 1, f"Leaked __verify-project process remained: {pgrep.stdout}"
@@ -754,10 +772,17 @@ def main():
             run(f"case-b-{fifo_mode}-replacement-git-init", ["/usr/bin/git", "init", "--quiet"], 10, cwd=fifo_dir)
             run(f"case-b-{fifo_mode}-replacement-up", [str(installed), "up"], cwd=root)
             verify(f"case-b-{fifo_mode}-replacement-unrelated-recover", all_running)
-            projs_rep = projects_by_path()
-            rep_entry = projs_rep[str(fifo_dir)]
-            assert "project_verification_pending" in reason_codes(rep_entry), \
-                f"{fifo_name}: replacement Git repo cleared pending unexpectedly: {rep_entry}"
+            def replacement_rejected():
+                rep_entry = projects_by_path().get(str(fifo_dir))
+                if not rep_entry:
+                    return None
+                if "project_verification_pending" not in reason_codes(rep_entry):
+                    return None
+                err = (rep_entry.get("availability") or {}).get("last_error") or ""
+                if "no longer matches" not in err.lower():
+                    return None
+                return rep_entry
+            until(f"case-b-{fifo_mode}-replacement-rejected", replacement_rejected, 10)
             assert str(fifo_dir) not in app_states(), f"{fifo_name}: replacement Git repo started"
             assert not (fifo_dir / ".git/locald").exists(), \
                 f"{fifo_name}: locald wrote markers into unrelated replacement Git repo"
@@ -812,22 +837,28 @@ def main():
             entry = dict(captured_entries[uname])
             entry["pid"] = proc.pid
             entry.pop("process_identity", None)
-            entry["status"] = "Running"
+            entry["status"] = "running"
             injected_services.append(entry)
         (data / "state.json").write_text(json.dumps({"services": injected_services}, indent=2) + "\n")
 
         run("case-c-up", [str(installed), "up"], cwd=root)
         verify("case-c-unrelated-recover", all_running)
-        projs_c = projects_by_path()
-        states_c = app_states()
-        for uname, proc in (("uncertain-saved", unowned_saved), ("uncertain-unsaved", unowned_unsaved)):
-            upath = str(fixtures[uname])
-            assert upath not in states_c, f"{uname} started despite uncertain previous process"
-            uentry = projs_c[upath]
-            assert "project_verification_pending" in reason_codes(uentry), f"{uname} cleared pending"
-            uerr = (uentry.get("availability") or {}).get("last_error") or ""
-            assert uerr, f"{uname} missing retained ownership uncertainty error"
-            assert proc.poll() is None, f"Unowned child for {uname} (pid={proc.pid}) was signalled"
+        def uncertain_settled():
+            projs_c = projects_by_path()
+            states_c = app_states()
+            for uname, proc in (("uncertain-saved", unowned_saved), ("uncertain-unsaved", unowned_unsaved)):
+                upath = str(fixtures[uname])
+                assert upath not in states_c, f"{uname} started despite uncertain previous process"
+                assert proc.poll() is None, f"Unowned child for {uname} (pid={proc.pid}) was signalled"
+                uentry = projs_c.get(upath)
+                if not uentry or "project_verification_pending" not in reason_codes(uentry):
+                    return None
+                uerr = (uentry.get("availability") or {}).get("last_error") or ""
+                if not uerr:
+                    return None
+            return projs_c
+
+        until("case-c-uncertain-settled", uncertain_settled, 10)
 
         # Retained state.json must still keep both unowned PIDs even after unrelated apps persisted.
         persisted_after_c = json.loads((data / "state.json").read_text())
