@@ -30,6 +30,10 @@ on:
     # Nightly-ish: keep a heavy lane running even without PR traffic.
     - cron: "23 6 * * *"
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_TERM_PROGRESS_WHEN: always
@@ -226,6 +230,15 @@ jobs:
           restore-keys: |
             pnpm-store-${{ runner.os }}-
 
+      - name: Cache built embedded UI assets
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            locald-dashboard/build
+            locald-docs/dist
+          key: embedded-ui-v1-${{ hashFiles('locald-dashboard/**', 'locald-docs/**', 'docs/design/**', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+
       - name: Build dashboard and docs
         if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
@@ -355,6 +368,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config mold
 
+      - name: Pre-build embedded locald-shim (cached in workspace target)
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p locald-shim
+          echo "LOCALD_PREBUILT_SHIM_PATH=$PWD/target/release/locald-shim" >> "$GITHUB_ENV"
+
       - name: Verify CLI surface manifest is up to date
         if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
@@ -364,20 +385,34 @@ jobs:
           cargo run -p locald-cli --no-default-features -- __surface cli-manifest > /tmp/locald-cli-manifest.json
           diff -u docs/surface/cli-manifest.json /tmp/locald-cli-manifest.json
 
-      - name: Setup Node.js
+      - name: Cache built embedded UI assets
         if: ${{ steps.gate.outputs.run == 'true' }}
+        id: ui-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            locald-dashboard/build
+            locald-docs/dist
+          key: embedded-ui-v1-${{ hashFiles('locald-dashboard/**', 'locald-docs/**', 'docs/design/**', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+
+      - name: Refresh cached embedded UI timestamps
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit == 'true' }}
+        run: find locald-dashboard/build locald-docs/dist -type f -exec touch {} +
+
+      - name: Setup Node.js
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-node@v4
         with:
           node-version: "25"
 
       - name: Install pnpm
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: pnpm/action-setup@v2
         with:
           version: 10
 
       - name: Get pnpm store directory
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         id: pnpm-store
         shell: bash
         run: |
@@ -385,13 +420,23 @@ jobs:
           echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
       - name: Cache pnpm store
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache@v4
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: pnpm-store-${{ runner.os }}-${{ hashFiles('locald-dashboard/pnpm-lock.yaml', 'locald-docs/pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-store-${{ runner.os }}-
+
+      - name: Build embedded UI assets (cache miss)
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm -C locald-dashboard install --frozen-lockfile
+          pnpm -C locald-dashboard build
+          pnpm -C locald-docs install --frozen-lockfile
+          pnpm -C locald-docs build
 
       - name: Lint with Clippy
         if: ${{ steps.gate.outputs.run == 'true' }}
@@ -434,26 +479,40 @@ jobs:
         with:
           shared-key: "ci-${{ runner.os }}"
 
+      - name: Cache built embedded UI assets
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        id: ui-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            locald-dashboard/build
+            locald-docs/dist
+          key: embedded-ui-v1-${{ hashFiles('locald-dashboard/**', 'locald-docs/**', 'docs/design/**', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+
+      - name: Refresh cached embedded UI timestamps
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit == 'true' }}
+        run: find locald-dashboard/build locald-docs/dist -type f -exec touch {} +
+
       # -------------------------------------------------------------------------
-      # Install pnpm for building embedded UI assets
+      # Install pnpm for building embedded UI assets (skipped on UI cache hit)
       # NOTE: We intentionally install pnpm here rather than skipping UI tests.
       # macOS is a first-class platform and the dashboard must work on macOS.
       # See CI TESTING POLICY at the top of this file.
       # -------------------------------------------------------------------------
       - name: Setup Node.js
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-node@v4
         with:
           node-version: "25"
 
       - name: Install pnpm
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: pnpm/action-setup@v2
         with:
           version: 10
 
       - name: Get pnpm store directory
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         id: pnpm-store
         shell: bash
         run: |
@@ -461,7 +520,7 @@ jobs:
           echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
       - name: Cache pnpm store
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache@v4
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
@@ -470,7 +529,7 @@ jobs:
             pnpm-store-macos-
 
       - name: Build embedded UI assets
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -478,6 +537,15 @@ jobs:
           pnpm -C locald-dashboard build
           pnpm -C locald-docs install --frozen-lockfile
           pnpm -C locald-docs build
+
+      - name: Pre-build embedded macOS agent and helper (cached in workspace target)
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p locald-agent -p locald-helper
+          echo "LOCALD_PREBUILT_AGENT_PATH=$PWD/target/release/locald-agent" >> "$GITHUB_ENV"
+          echo "LOCALD_PREBUILT_HELPER_PATH=$PWD/target/release/locald-helper" >> "$GITHUB_ENV"
 
       - name: Build locald (excluding Linux-only crates)
         if: ${{ steps.gate.outputs.run == 'true' }}
@@ -591,11 +659,13 @@ jobs:
         if: ${{ github.event_name != 'schedule' && steps.gate.outputs.run != 'true' }}
         run: echo "No Rust changes; skipping tests."
 
-      - name: Free disk space
-        if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
+      - name: Free disk space (nightly coverage only)
+        if: ${{ github.event_name == 'schedule' }}
         shell: bash
         run: |
           # Free disk space by removing unused pre-installed tools (~18GB total)
+          # Only nightly llvm-cov builds need the extra headroom; PR runners
+          # already start with ~95GB free.
           sudo rm -rf /usr/local/lib/android || true  # ~10GB
           sudo rm -rf /usr/share/dotnet || true       # ~2GB
           sudo rm -rf /opt/hostedtoolcache || true    # ~6GB
@@ -628,20 +698,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config mold
 
-      - name: Setup Node.js
+      - name: Cache built embedded UI assets
         if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
+        id: ui-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            locald-dashboard/build
+            locald-docs/dist
+          key: embedded-ui-v1-${{ hashFiles('locald-dashboard/**', 'locald-docs/**', 'docs/design/**', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+
+      - name: Refresh cached embedded UI timestamps
+        if: ${{ (github.event_name == 'schedule' || steps.gate.outputs.run == 'true') && steps.ui-cache.outputs.cache-hit == 'true' }}
+        run: find locald-dashboard/build locald-docs/dist -type f -exec touch {} +
+
+      - name: Setup Node.js
+        if: ${{ (github.event_name == 'schedule' || steps.gate.outputs.run == 'true') && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-node@v4
         with:
           node-version: "25"
 
       - name: Install pnpm
-        if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
+        if: ${{ (github.event_name == 'schedule' || steps.gate.outputs.run == 'true') && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: pnpm/action-setup@v2
         with:
           version: 10
 
       - name: Get pnpm store directory
-        if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
+        if: ${{ (github.event_name == 'schedule' || steps.gate.outputs.run == 'true') && steps.ui-cache.outputs.cache-hit != 'true' }}
         id: pnpm-store
         shell: bash
         run: |
@@ -649,13 +733,23 @@ jobs:
           echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
       - name: Cache pnpm store
-        if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
+        if: ${{ (github.event_name == 'schedule' || steps.gate.outputs.run == 'true') && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache@v4
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: pnpm-store-${{ runner.os }}-${{ hashFiles('locald-dashboard/pnpm-lock.yaml', 'locald-docs/pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-store-${{ runner.os }}-
+
+      - name: Build embedded UI assets (cache miss)
+        if: ${{ (github.event_name == 'schedule' || steps.gate.outputs.run == 'true') && steps.ui-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm -C locald-dashboard install --frozen-lockfile
+          pnpm -C locald-dashboard build
+          pnpm -C locald-docs install --frozen-lockfile
+          pnpm -C locald-docs build
 
       - name: Cache OCI layout blobs
         if: ${{ github.event_name == 'schedule' }}
@@ -668,6 +762,14 @@ jobs:
         if: ${{ github.event_name == 'schedule' }}
         uses: taiki-e/install-action@cargo-llvm-cov
 
+      - name: Pre-build embedded locald-shim (cached in workspace target)
+        if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p locald-shim
+          echo "LOCALD_PREBUILT_SHIM_PATH=$PWD/target/release/locald-shim" >> "$GITHUB_ENV"
+
       - name: Run doctests (workspace)
         if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
         shell: bash
@@ -675,7 +777,12 @@ jobs:
           set -euo pipefail
 
           echo "::group::Doctests (workspace)"
-          cargo test --doc --workspace
+          if [[ "${{ github.event_name }}" == "pull_request" && "${{ !contains(github.event.pull_request.labels.*.name, 'ci-fix') }}" == "true" ]]; then
+            # Match the PR fast lane feature set so doctests share one build.
+            cargo test --doc --workspace --all-features
+          else
+            cargo test --doc --workspace
+          fi
           echo "::endgroup::"
 
       - name: Run tests (PR fast lane - all features)
@@ -686,8 +793,7 @@ jobs:
           set -euo pipefail
 
           echo "::group::Testing with all features (nightly channel)"
-          cargo build -p locald-cli --all-features
-          cargo build -p locald-shim
+          cargo build -p locald-cli -p locald-shim --all-features
 
           # Exercise Stop with the same privileged helper/cgroup setup as main.
           sudo target/debug/locald admin setup
@@ -719,8 +825,7 @@ jobs:
           set -euo pipefail
 
           echo "::group::Testing with stable features (default)"
-          cargo build -p locald-cli
-          cargo build -p locald-shim
+          cargo build -p locald-cli -p locald-shim
           cargo test --tests --workspace --exclude locald-e2e
           echo "::endgroup::"
 
@@ -732,8 +837,7 @@ jobs:
           set -euo pipefail
 
           echo "::group::Testing with all features (nightly channel)"
-          cargo build -p locald-cli --all-features
-          cargo build -p locald-shim
+          cargo build -p locald-cli -p locald-shim --all-features
           sudo target/debug/locald admin setup
           cargo test --tests --workspace --all-features --exclude locald-e2e
           sudo target/debug/locald admin setup
