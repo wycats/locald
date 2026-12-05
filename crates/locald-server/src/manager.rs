@@ -6402,6 +6402,9 @@ impl ProcessManager {
     }
 
     async fn reload_config(&self, path: PathBuf) -> Result<()> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
         let path = Self::canonicalize_path(&path);
         if self.forgotten_reload_paths.lock().await.contains(&path) {
             return Ok(());
@@ -6418,6 +6421,9 @@ impl ProcessManager {
     }
 
     async fn watch_config(&self, path: PathBuf) {
+        if self.is_shutting_down() {
+            return;
+        }
         let path = Self::canonicalize_path(&path);
         if self.forgotten_reload_paths.lock().await.contains(&path) {
             return;
@@ -6577,6 +6583,9 @@ impl ProcessManager {
                         return;
                     }
                     let mut watchers = self.watchers.lock().await;
+                    if self.is_shutting_down() {
+                        return;
+                    }
                     watchers.insert(
                         path,
                         ConfigWatcher {
@@ -6835,6 +6844,9 @@ impl ProcessManager {
     }
 
     async fn reconcile_generated_projection_event(&self, project_path: &Path, paths: &[PathBuf]) {
+        if self.is_shutting_down() {
+            return;
+        }
         let pending_candidate_changed = self
             .pending_projection_event_is_relevant(project_path, paths)
             .await;
@@ -9537,6 +9549,7 @@ impl ProcessManager {
     pub async fn shutdown(&self) -> Result<()> {
         self.shutting_down.store(true, AtomicOrdering::Release);
         self.checkout_inspection_stop.notify_waiters();
+        self.watchers.lock().await.clear();
         // Drain transitions admitted before the shutdown request. Later
         // readers observe `shutting_down` before entering the admitted scope.
         let availability_shutdown_guard = self.availability_transition_gate.write().await;
@@ -9560,6 +9573,7 @@ impl ProcessManager {
             availability_guards.push(coordinator.runtime.lock().await);
         }
         let _runtime_projection_guard = self.runtime_projection_lock.write().await;
+        self.watchers.lock().await.clear();
         let controllers_to_stop = {
             let services = self.services.lock().await;
             services

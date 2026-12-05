@@ -538,3 +538,54 @@ async fn config_discovery_succeeds_while_checkout_verification_slots_are_saturat
     drop(held_permits);
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_clears_config_watchers_and_ignores_late_reloads() {
+    let directory = tempdir().expect("create watcher shutdown fixture");
+    let root = std::fs::canonicalize(directory.path()).expect("canonicalize watcher root");
+    let path = root.join("watched-git");
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["init", "--quiet"])
+            .current_dir(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write_availability_worker_config(&path, "watched-git", "watched-git.localhost", &["web"]);
+
+    let mut manager = unregistered_availability_manager(&root);
+    manager.factories.insert(
+        0,
+        Arc::new(LifecycleRecordingFactory {
+            events: Arc::new(StdMutex::new(Vec::new())),
+            creations: AtomicUsize::new(0),
+        }),
+    );
+
+    manager.apply_config(path.clone(), None, false).await.unwrap();
+    manager.watch_config(path.clone()).await;
+    assert!(manager.watchers.lock().await.contains_key(&path));
+
+    manager.shutdown().await.unwrap();
+    assert!(manager.watchers.lock().await.is_empty());
+
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["init", "--quiet"])
+            .current_dir(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write_availability_worker_config(&path, "watched-git", "watched-git.localhost", &["web"]);
+
+    manager.reload_config(path.clone()).await.unwrap();
+    manager
+        .reconcile_generated_projection_event(&path, &[path.join("locald.toml")])
+        .await;
+    assert!(!path.join(".git/locald").exists());
+}
