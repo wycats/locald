@@ -1325,6 +1325,7 @@ pub struct ProcessManager {
     runtime_projection_lock: Arc<RwLock<()>>,
     project_verification: Arc<project_verification::ProjectVerification>,
     checkout_inspection_slots: Arc<tokio::sync::Semaphore>,
+    config_discovery_slots: Arc<tokio::sync::Semaphore>,
     checkout_inspection_stop: Arc<Notify>,
     state_persistence_lock: Arc<Mutex<()>>,
     // Exact observations of controller ownership, keyed by generation. A busy
@@ -2347,6 +2348,7 @@ impl ProcessManager {
             runtime_projection_lock: Arc::new(RwLock::new(())),
             project_verification: Arc::new(project_verification::ProjectVerification::default()),
             checkout_inspection_slots: project_verification::inspection_slots(),
+            config_discovery_slots: project_verification::inspection_slots(),
             checkout_inspection_stop: Arc::new(Notify::new()),
             state_persistence_lock: Arc::new(Mutex::new(())),
             runtime_recovery_snapshots: Arc::new(StdMutex::new(HashMap::new())),
@@ -4792,15 +4794,40 @@ impl ProcessManager {
         }
     }
 
+    /// Prioritize active catalog entries before already-missing entries so
+    /// FIFO slot queuing checks working checkouts ahead of historical missing ones.
+    async fn ordered_catalog_instance_ids(&self) -> Vec<ProjectInstanceId> {
+        let registry = self.registry.lock().await;
+        let mut active = Vec::new();
+        let mut missing = Vec::new();
+        for (&instance_id, record) in &registry.instances {
+            if record.presence == CatalogPresence::Missing && record.current_path.is_none() {
+                missing.push(instance_id);
+            } else {
+                active.push(instance_id);
+            }
+        }
+        active.extend(missing);
+        active
+    }
+
+    async fn acquire_config_discovery_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        project_verification::acquire_slot(
+            &self.config_discovery_slots,
+            project_verification::SlotPolicy::Wait(project_verification::INSPECTION_WAIT_TIMEOUT),
+            &self.checkout_inspection_stop,
+            &self.shutting_down,
+            project_verification::CONFIG_DISCOVERY_BUSY_MESSAGE,
+        )
+        .await
+    }
+
     /// Restore only daemon-owned availability policy.
     pub(crate) async fn restore_policy_owned_projects(&self, _plan: RuntimeRestorePlan) {
         if self.is_shutting_down() {
             return;
         }
-        let instance_ids = {
-            let registry = self.registry.lock().await;
-            registry.instances.keys().copied().collect::<Vec<_>>()
-        };
+        let instance_ids = self.ordered_catalog_instance_ids().await;
         // Each project owns its verification, retry history and convergence.
         // Awaiting the group does not serialize preparation or readiness.
         futures_util::future::join_all(instance_ids.into_iter().map(|instance_id| async move {
@@ -6954,13 +6981,7 @@ impl ProcessManager {
     }
 
     async fn discover_config_project(&self, path: PathBuf) -> Result<ProjectDiscovery> {
-        let permit = self
-            .checkout_inspection_slots
-            .clone()
-            .try_acquire_owned()
-            .context(
-                "checkout verification is busy; retry configuration when an inspector finishes",
-            )?;
+        let permit = self.acquire_config_discovery_slot().await?;
         // Cancellation of an admission request must not release the capacity
         // of native discovery that is still running on the blocking pool.
         tokio::spawn(async move {
@@ -7224,12 +7245,11 @@ impl ProcessManager {
                 .filter(|expectation| expectation.requires_existing_catalog())
                 .and_then(ConfigIdentityExpectation::expected_instance_id);
             let permit = self
-                .checkout_inspection_slots
-                .clone()
-                .try_acquire_owned()
-                .context(
-                    "checkout verification is busy; retry configuration when an inspector finishes",
-                )?;
+                .await_publisher_cold_admission(
+                    publisher_cold_admission,
+                    self.acquire_config_discovery_slot(),
+                )
+                .await??;
             let registration = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let instance_id = if let Some(instance_id) = known_instance {
@@ -7649,8 +7669,13 @@ impl ProcessManager {
                 let config = config.clone();
                 let domain_slug = domain_slug.clone();
                 let conversation = agent_conversation.cloned();
-                let permit = self.checkout_inspection_slots.clone().try_acquire_owned()
-                    .context("checkout verification is busy; retry configuration when an inspector finishes")?;
+                let permit = self
+                    .await_publisher_candidate_convergence(
+                        publisher_cold_admission,
+                        &mut publisher_preparation,
+                        self.acquire_config_discovery_slot(),
+                    )
+                    .await??;
                 let rebase = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     Self::rebase_prepared_config_catalog(
@@ -14313,10 +14338,7 @@ impl ProcessManager {
             return;
         }
         self.retry_deferred_generated_file_cleanups().await;
-        let instance_ids = {
-            let registry = self.registry.lock().await;
-            registry.instances.keys().copied().collect::<Vec<_>>()
-        };
+        let instance_ids = self.ordered_catalog_instance_ids().await;
         let dispatch = self
             .converge_due_project_availability_retries_for(&instance_ids)
             .await;
@@ -15385,26 +15407,32 @@ impl ProcessManager {
     ) -> Result<AvailabilityConvergenceOutcome> {
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_project_verified(instance_id).await?;
+        let was_active = self.active_path_for_instance(instance_id).await.is_some();
         self.watch_active_instance(instance_id).await;
-        self.converge_availability_locked(
-            instance_id,
-            None,
-            event_tx,
-            AvailabilityConvergenceOptions {
-                verbose,
-                apply_config_when_up,
-                defer_config_reload_during_cooldown: false,
-                service_readiness_timeout,
-                share_service_readiness_budget: matches!(
+        let outcome = self
+            .converge_availability_locked(
+                instance_id,
+                None,
+                event_tx,
+                AvailabilityConvergenceOptions {
+                    verbose,
+                    apply_config_when_up,
+                    defer_config_reload_during_cooldown: false,
+                    service_readiness_timeout,
+                    share_service_readiness_budget: matches!(
+                        retry_mode,
+                        AvailabilityRetryMode::Automatic
+                            | AvailabilityRetryMode::AutomaticLifecycleOnly
+                    ) && service_readiness_timeout
+                        == BACKGROUND_SERVICE_READINESS_TIMEOUT,
                     retry_mode,
-                    AvailabilityRetryMode::Automatic
-                        | AvailabilityRetryMode::AutomaticLifecycleOnly
-                ) && service_readiness_timeout
-                    == BACKGROUND_SERVICE_READINESS_TIMEOUT,
-                retry_mode,
-            },
-        )
-        .await
+                },
+            )
+            .await?;
+        if !was_active && self.active_path_for_instance(instance_id).await.is_some() {
+            self.watch_active_instance(instance_id).await;
+        }
+        Ok(outcome)
     }
 
     async fn converge_availability_locked(
@@ -15483,17 +15511,37 @@ impl ProcessManager {
                 }
             };
             drop(publication_guard);
-            let project_path = requested_path
+            let mut project_path = requested_path
                 .take()
                 .or(self.active_path_for_instance(instance_id).await);
+            let mut restore_error = None;
+            if project_path.is_none() && matches!(decision, ConvergenceDecision::EnsureUp) {
+                match self
+                    .try_restore_missing_project_for_convergence(
+                        instance_id,
+                        matches!(options.retry_mode, AvailabilityRetryMode::Explicit),
+                    )
+                    .await
+                {
+                    Ok(Some(restored)) => {
+                        project_path = Some(restored);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        restore_error = Some(error);
+                    }
+                }
+            }
 
             let Some(project_path) = project_path else {
                 let action = self.stop_project_instance(instance_id).await;
                 let _publication_guard = self.lifecycle_publication_lock.lock().await;
                 self.ensure_lifecycle_publication_available()?;
                 if matches!(decision, ConvergenceDecision::EnsureUp) && action.is_ok() {
-                    let message =
-                        format!("project instance {instance_id} is missing from the filesystem");
+                    let message = restore_error.map_or_else(
+                        || format!("project instance {instance_id} is missing from the filesystem"),
+                        |error| format!("{error:#}"),
+                    );
                     self.set_availability_runtime_recovery_identity(instance_id, None);
                     let publication = availability.record_convergence_error(message.clone()).await;
                     let result = self.finish_failed_availability_action(

@@ -101,13 +101,19 @@ authority validation, generated-file write-probe recovery, runtime-ledger
 classification and required networking remain shared gates.
 
 Checkout verification runs a read-only hidden child command. It reads existing
-identity markers without creating them, has a five-second deadline, and retains
-an inspection slot until the child is reaped. Stop cancels owned inspectors;
-cancelling a request does not abandon its child. Uncertain termination retains
-capacity instead of admitting an unlimited sequence of replacements. Later
-configuration discovery still uses bounded native workers: an uninterruptible
-native call can retain one of the eight slots until daemon exit. This is a
-known limit, not evidence that such a call caused the original stall.
+identity markers without creating them, has a five-second deadline, captures
+bounded error diagnostics, and retains an inspection slot until the child is
+reaped. Startup and maintenance prioritize active catalog entries ahead of
+already-missing entries and queue cleanly across the eight-slot inspector pool
+with a bounded wait so catalogs larger than eight projects verify without
+spurious busy failures; permanently stuck slots still fail closed. Stop cancels
+owned inspectors; cancelling a request does not abandon its child. Uncertain
+termination retains capacity instead of admitting an unlimited sequence of
+replacements. Later configuration discovery uses its own bounded eight-slot
+native worker pool with bounded waiting so active startup verification cannot
+reject foreground `locald try` / `locald up`: an uninterruptible native call
+can still retain one of those eight slots until daemon exit. This is a known
+limit, not evidence that such a call caused the original stall.
 
 Existing configuration refreshes the exact known catalog locator in memory;
 it does not scan unrelated historical aliases. Preparation and readiness occur
@@ -115,10 +121,17 @@ outside shared publication locks. Final publication rebases onto the current
 catalog and rechecks its generation, identity and domain allocation. Service
 start rechecks identity, availability and previous-process ownership.
 
-A previously Missing instance can return at its exact last-known locator after
-identity verification. Restoration uses the existing lifecycle transaction and
-rejects another identity occupying that locator. A replacement Git checkout is
-not a restoration, even if it has the same directory name.
+An instance already recorded Missing in the catalog whose locator is confirmed
+absent (`NotFound`) finishes startup verification without mutating the catalog,
+clearing the pending gate so the dashboard presents normal Missing state and
+saved availability settings instead of Needs attention. Idle and paused Missing
+checkouts are not re-polled on maintenance ticks; a previously Missing instance
+can still return at its exact last-known locator on startup, explicit `locald up`,
+or low-priority non-starving Always On retries. Restoration uses the existing
+lifecycle transaction and rejects another identity occupying that locator. A
+replacement Git checkout is not a restoration, even if it has the same directory
+name. An Active catalog entry whose checkout unexpectedly disappears remains
+unverified rather than silently rewriting the catalog to Missing.
 
 Runtime persistence retains each busy controller's last observed ownership
 record, keyed by controller generation. A project starting a process must

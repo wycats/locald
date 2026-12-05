@@ -469,9 +469,14 @@ pub fn run_internal_project_verification(
     path: &std::path::Path,
     git_instance: Option<locald_core::ProjectInstanceId>,
 ) -> CliResult<()> {
-    let verified = locald_core::identity::verify_project_locator(path, git_instance)
+    let outcome = locald_core::identity::classify_project_locator(path, git_instance)
         .map_err(|error| CliError::expected(format!("checkout verification failed: {error}")))?;
-    println!("{}", if verified { "verified" } else { "mismatch" });
+    let label = match outcome {
+        locald_core::LocatorVerification::Verified => "verified",
+        locald_core::LocatorVerification::Mismatch => "mismatch",
+        locald_core::LocatorVerification::Missing => "missing",
+    };
+    println!("{label}");
     Ok(())
 }
 
