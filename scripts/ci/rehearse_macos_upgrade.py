@@ -285,7 +285,7 @@ def main():
     def projects_by_path():
         return {p["project_path"]: p for p in api("projects")}
 
-    def verify(label, running, old=False):
+    def verify(label, running, old=False, timeout=30):
         nonlocal last_identity
         def ready():
             states = app_states()
@@ -294,7 +294,7 @@ def main():
                 if not item or get(item["url"]) != "fixture:" + name + "\n":
                     return False
             return states
-        states = until(label, ready, 30)
+        states = until(label, ready, timeout)
         identity = json.loads(run(label + "-identity", [str(installed), "debug", "identity", "--json"],
                                   5, cwd=root).stdout)
         assert identity.get("version_match") and identity.get("executable_match"), "Serving daemon identity mismatch"
@@ -505,7 +505,10 @@ def main():
         bootout("return-to-candidate")
         stop("old-before-return", binaries["old"], lifecycle=False)
         install("return-to-candidate", "candidate")
-        verify("returned-drafts-and-node-recover", all_running)
+        # Downgrading to pre-draft 495a134 writes last_convergence_error for unsaved
+        # drafts, causing the candidate to schedule its 30s bounded availability retry
+        # upon return before bringing those drafts back online.
+        verify("returned-drafts-and-node-recover", all_running, timeout=50)
 
         # Hold the installed agent, then manually relaunch the exact candidate.
         # This lets the artifact's own persistent supervisor own the later exec.
@@ -554,7 +557,8 @@ def main():
         bootout("return-for-isolation-cases")
         stop("old-before-isolation-cases", binaries["old"], lifecycle=False)
         install("return-for-isolation-cases", "candidate")
-        verify("baseline-for-isolation-cases", all_running)
+        # Same post-downgrade 30s bounded retry window for pre-draft convergence errors.
+        verify("baseline-for-isolation-cases", all_running, timeout=50)
 
         # ── Case A: Scale (> 8 instances) with historical Missing checkouts ───
         # Register 10 additional checkouts (mix of saved/unsaved, paused/always-on,
