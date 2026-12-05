@@ -66,6 +66,16 @@ mod utils;
 
 // Force rebuild 3
 fn main() {
+    let cli = cli::Cli::parse();
+    // This read-only child must not install the crash reporter: even an
+    // inspector panic must not write into the checkout or everyday state.
+    if let cli::Commands::VerifyProject { path, git_instance } = &cli.command {
+        if let Err(error) = handlers::run_internal_project_verification(path, *git_instance) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let colors_enabled = style::configure_colors();
 
     if let Err(err) = miette::set_hook(Box::new(move |_| {
@@ -86,8 +96,6 @@ fn main() {
         crash::handle_crash(report);
     }));
 
-    let cli = cli::Cli::parse();
-
     if let Err(e) = run_main(cli) {
         if e.is_expected() {
             eprintln!("{e}");
@@ -98,6 +106,9 @@ fn main() {
 }
 
 fn run_main(cli: cli::Cli) -> error::CliResult<()> {
+    if let cli::Commands::VerifyProject { path, git_instance } = &cli.command {
+        return handlers::run_internal_project_verification(path, *git_instance);
+    }
     // The daemon spawns this hidden helper specifically so opaque embedded
     // Postgres setup cannot inherit publisher descriptors. It must run before
     // ordinary installation readiness checks or daemon startup behavior.

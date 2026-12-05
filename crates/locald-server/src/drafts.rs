@@ -7,6 +7,7 @@ use locald_core::config::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -16,7 +17,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub(crate) struct DraftStore {
     root: PathBuf,
-    lock: Arc<Mutex<()>>,
+    locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,7 +46,7 @@ impl DraftStore {
     pub(crate) fn new(data_dir: &Path) -> Self {
         Self {
             root: data_dir.join("drafts"),
-            lock: Arc::new(Mutex::new(())),
+            locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -54,13 +55,38 @@ impl DraftStore {
         tokio::task::spawn_blocking(move || store.read_blocking(&path)).await?
     }
 
+    fn operation_lock(&self, path: &Path) -> Result<Arc<Mutex<()>>> {
+        Ok(self
+            .locks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("draft lock map poisoned"))?
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
+    /// Read the atomically published record for display. Status does not share
+    /// a checkout operation's lock or reconcile an interrupted Save against the
+    /// checkout; that work belongs to verification/runtime admission.
+    pub(crate) async fn read_metadata(&self, path: &Path) -> Result<Option<Draft>> {
+        let bytes = match tokio::fs::read(self.file(path)).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let draft: Draft = serde_json::from_slice(&bytes).context("invalid local draft record")?;
+        ensure!(
+            draft.path == path,
+            "draft checkout does not match its record"
+        );
+        Ok(Some(draft))
+    }
+
     pub(crate) async fn unsaved_paths(&self) -> Result<Vec<PathBuf>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = store
-                .lock
-                .lock()
-                .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
+            // Each record is atomically replaced. A display snapshot may span
+            // revisions; waiting behind Save would couple it to checkout I/O.
             let files = match std::fs::read_dir(&store.root) {
                 Ok(files) => files,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -103,8 +129,8 @@ impl DraftStore {
     pub(crate) async fn record_attempt(&self, path: &Path, failure: Option<String>) -> Result<()> {
         let (store, path) = (self.clone(), path.to_owned());
         tokio::task::spawn_blocking(move || {
-            let _guard = store
-                .lock
+            let lock = store.operation_lock(&path)?;
+            let _guard = lock
                 .lock()
                 .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
             if let Some(mut draft) = store.read_locked(&path)? {
@@ -182,16 +208,16 @@ impl DraftStore {
     }
 
     fn read_blocking(&self, path: &Path) -> Result<Option<Draft>> {
-        let _guard = self
-            .lock
+        let lock = self.operation_lock(path)?;
+        let _guard = lock
             .lock()
             .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
         self.read_locked(path)
     }
 
     fn create_blocking(&self, path: &Path, command: String, name: String) -> Result<Draft> {
-        let _guard = self
-            .lock
+        let lock = self.operation_lock(path)?;
+        let _guard = lock
             .lock()
             .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
         ensure!(
@@ -255,8 +281,8 @@ impl DraftStore {
     }
 
     fn set_terminal_blocking(&self, path: &Path, terminal: Option<String>) -> Result<()> {
-        let _guard = self
-            .lock
+        let lock = self.operation_lock(path)?;
+        let _guard = lock
             .lock()
             .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
         if let Some(mut draft) = self.read_locked(path)? {
@@ -269,8 +295,8 @@ impl DraftStore {
     /// Publish a complete file without replacing an existing path. Persist the
     /// intent first so a crash after publication can be adopted on the next read.
     fn save_blocking(&self, path: &Path) -> Result<()> {
-        let _guard = self
-            .lock
+        let lock = self.operation_lock(path)?;
+        let _guard = lock
             .lock()
             .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
         let mut draft = self
@@ -304,8 +330,8 @@ impl DraftStore {
     }
 
     fn remove_blocking(&self, path: &Path) -> Result<()> {
-        let _guard = self
-            .lock
+        let lock = self.operation_lock(path)?;
+        let _guard = lock
             .lock()
             .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
         std::fs::remove_file(self.file(path))?;
@@ -349,6 +375,78 @@ mod tests {
         let store = DraftStore::new(&root.path().join("state"));
         (root, store, path)
     }
+    #[tokio::test]
+    async fn display_reads_do_not_wait_for_checkout_operations_or_repair_save() {
+        let (_root, store, path) = fixture();
+        let mut draft = store
+            .create_blocking(&path, "echo test".into(), "web".into())
+            .unwrap();
+        draft.save_pending = true;
+        store.write_locked(&draft).unwrap();
+        std::fs::write(path.join("locald.toml"), draft.contents().unwrap()).unwrap();
+        let original_record = std::fs::read(store.file(&path)).unwrap();
+        let lock = store.operation_lock(&path).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let operation = tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap();
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        entered_rx.await.unwrap();
+        let reads = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            (
+                store.read_metadata(&path).await,
+                store.unsaved_paths().await,
+            )
+        })
+        .await;
+        release_tx.send(()).unwrap();
+        operation.await.unwrap();
+        let (metadata, paths) = reads.expect("display cannot wait behind checkout I/O");
+        let metadata = metadata.unwrap().unwrap();
+        assert!(!metadata.saved);
+        assert!(metadata.save_pending);
+        assert_eq!(paths.unwrap(), vec![path.clone()]);
+        assert_eq!(std::fs::read(store.file(&path)).unwrap(), original_record);
+        assert!(
+            store.read(&path).await.unwrap().unwrap().saved,
+            "transactional read still recovers Save"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_draft_transaction_does_not_wait_for_a_held_checkout() {
+        let (root, store, path) = fixture();
+        store
+            .create_blocking(&path, "echo first".into(), "web".into())
+            .unwrap();
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other = other.canonicalize().unwrap();
+        store
+            .create_blocking(&other, "echo second".into(), "web".into())
+            .unwrap();
+        let lock = store.operation_lock(&path).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let operation = tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap();
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        entered_rx.await.unwrap();
+        let saved =
+            tokio::time::timeout(std::time::Duration::from_secs(1), store.save(&other)).await;
+        release_tx.send(()).unwrap();
+        operation.await.unwrap();
+        saved
+            .expect("another checkout's Save remains available")
+            .unwrap();
+        assert!(store.read_metadata(&other).await.unwrap().unwrap().saved);
+        assert!(!store.read_metadata(&path).await.unwrap().unwrap().saved);
+    }
+
     #[test]
     fn draft_save_is_exact_and_does_not_capture_runtime_state() {
         let (_root, store, path) = fixture();

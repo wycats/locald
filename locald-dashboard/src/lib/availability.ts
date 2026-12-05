@@ -4,10 +4,20 @@ function timestampMillis(timestamp: SystemTimestamp): number {
 	return timestamp.secs_since_epoch * 1_000 + timestamp.nanos_since_epoch / 1_000_000;
 }
 
+export function projectVerificationPending(
+	availability: ProjectAvailabilityStatus | null | undefined
+): boolean {
+	return (
+		availability?.reasons.some((reason) => reason.code === 'project_verification_pending') ?? false
+	);
+}
+
 export function availabilityLabel(
 	availability: ProjectAvailabilityStatus | null | undefined
 ): string {
 	if (!availability) return 'Unknown';
+	if (projectVerificationPending(availability))
+		return availability.last_error ? 'Needs attention' : 'Checking';
 	return availability.state
 		.split('_')
 		.map((part) => part[0].toUpperCase() + part.slice(1))
@@ -28,6 +38,8 @@ export function availabilityMessage(
 export function projectCanPause(
 	availability: ProjectAvailabilityStatus | null | undefined
 ): boolean {
+	// Pause is durable intent, and can be recorded before startup checks finish.
+	if (projectVerificationPending(availability)) return true;
 	return (
 		availability?.desired === true &&
 		!availability.paused &&
@@ -38,6 +50,7 @@ export function projectCanPause(
 export function projectCanResume(
 	availability: ProjectAvailabilityStatus | null | undefined
 ): boolean {
+	if (projectVerificationPending(availability)) return false;
 	switch (availability?.state) {
 		case 'paused':
 		case 'stopped':
@@ -114,6 +127,14 @@ export function keepAvailable(
 			enabled: null,
 			changeable: false,
 			outlook: 'locald has not reported this setting for this project.'
+		};
+	}
+	if (projectVerificationPending(availability)) {
+		return {
+			enabled: null,
+			changeable: false,
+			outlook:
+				'The saved setting is kept. locald must finish checking this project before it can report or change the setting here.'
 		};
 	}
 	if (availability.state === 'missing') {

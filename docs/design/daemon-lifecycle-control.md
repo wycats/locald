@@ -357,3 +357,99 @@ this work. Neon's separate follow-up ended with an interruption marker and no
 substantive verdict, so it is not counted as review acceptance. Original review
 receipts and all failed/partial verification records remain in the local
 `startup-control-20261203` evidence directory.
+
+### Saved-state recovery investigation — December 3, 2026
+
+The subsequent full disposable-Mac rehearsal passed: upgrade took 6.487 seconds,
+ordinary rollback 7.889 seconds, and rollback from an injected stalled executable
+7.576 seconds. Those measurements did not predict the everyday installation's
+startup. The authorized everyday #161 switch reached lifecycle-policy recovery
+but stayed there until the 60-second recovery deadline. Both helper probes and
+their cleanup had returned; the HTTPS trust check had also returned. No hosts
+update request was logged. Independent Stop reaped the exact candidate in
+0.700 seconds, and all seven previously working apps recovered 43.552 seconds
+after rollback began. The previous installation remains the everyday baseline.
+
+A disposable copy of the saved catalog, availability records, attachments and
+migration marker did not reproduce the stall. The exact candidate completed
+lifecycle recovery in 13.764 milliseconds in sandbox mode. It then failed at
+certificate initialization under the isolation fence; that later fixture failure
+is neither a recovery failure nor a successful full startup. An instrumented
+manager fixture running recovery on a Tokio worker also passed in about
+12 milliseconds, without listeners or service activation.
+
+A further fixture completed recovery after two real native helper exchanges
+and bounded connection cleanup. The helper correctly rejected the test binary's
+code identity; the fixture expected those rejections and performed no setup.
+This exercises native cleanup but does not establish successful standard-mode
+authorization or hosts publication. Recovery took about 30 milliseconds on the
+first run and 13 milliseconds on a warm repeat. The first test executable also
+had a separate roughly 15-second delay before entering its test code; a sample
+caught the dynamic loader. Its cause is unproved, and it cannot by itself explain
+the live stall after lifecycle recovery had already begun.
+
+The diagnostic-only patch separates lock acquisition, journal preflight,
+availability validation, filesystem reconciliation, host projection, and native
+hosts dispatch/request timing. It preserves results, errors, lock order and
+runtime semantics. The private copied-state fixture remains local investigation
+evidence rather than a public test requiring the author's files.
+
+The final diagnostic source compiled and passed 50 targeted tests: lifecycle
+journal replay and validation, catalog publication recovery, completed migration,
+paired-journal crash phases, cold migration, and helper response/cleanup handling.
+Formatting and diff checks passed. This was a macOS test build without embedded
+UI; its four existing unused-variable warnings remain. No new Linux CI or release
+build was run for this diagnostic patch. A fresh passive check confirmed the
+same daemon and service processes, configurations, registrations, availability
+policies and CA, plus trusted HTTPS responses from all seven working apps.
+
+The subsequent standard-mode experiment passed on a disposable Apple-silicon
+Mac, image `20261130.0538.1`, using its own installed helper and trusted CA.
+[Run 47255862940](https://github.com/wycats/locald/actions/runs/47255862940)
+built the standard UI and release executable at
+`7e5a6aa5ddc55bb2b727d0e24983e7481331a307`. This lab-only source adds an
+unconditional wait immediately after lifecycle recovery, before schema migration,
+runtime recovery, listener binding or application activation. It must never be
+installed as an everyday release.
+
+| Measurement | First copied-state run | Repeat |
+| --- | ---: | ---: |
+| Lifecycle recovery | 26.260 ms | 10.524 ms |
+| Launch to observed pre-activation checkpoint | 637.988 ms | 495.615 ms |
+| Independent Stop and exact process exit | 252.511 ms | 143.317 ms |
+
+Both runs completed two native helper probes, HTTPS trust inspection, native
+hosts synchronization and connection cleanup. Each exited with code 0. All 54
+copied files, the runner's CA and its installation record remained unchanged;
+the unrelated sentinel survived and the control socket was removed. Independent
+retained-evidence review accepted these scoped results. Only encrypted private
+input and output were uploaded; the temporary repository secret was removed.
+
+The runner reconstructed empty checkout directories and minimal Git repositories
+with the original identity markers and present/missing locator relationships,
+not real project source or full Git metadata. Setup had already exercised the
+executable and helper before the first measured run; this is not an uncached
+first-entry measurement. Hosts snapshots were identical because the copied
+catalog required no hosts-file mappings: `localhost` and `*.localhost` are
+excluded from that projection. The successful native request therefore proves
+empty-set synchronization, not insertion of new mappings. Apps never started.
+
+The live stall remains unreproduced and there is no verified behavioral fix.
+The post-test passive check confirmed the original executable, daemon and seven
+service PIDs, unchanged configurations, registrations, policies and CA, and seven
+correct app pages over verified HTTPS. Whiteboard remained Ready, Always On and
+not paused. Managed Try remains uninstalled in everyday use. Further investigation
+must distinguish this machine's environment and real checkout metadata from the
+successful fixture; another everyday switch is not a reproduction test.
+
+Subsequent retained-evidence inspection clarified that the earlier local fixtures
+already permitted read access to real checkout metadata. All four retained output
+catalogs match their original saved catalog byte-for-byte; the three instrumented
+locator passes took 6.803, 7.064 and 7.537 ms. Recovery's identity inspection opens
+Git metadata and reads locald markers without creating them; it does not scan
+app source, dependencies or Git status. Thus the hosted reconstruction omitted
+real metadata and machine context, but the local successes already weaken a
+persistent metadata defect. A proposed comparison must distinguish process entry,
+each locator operation and full recovery waits, preserve returned identities and
+capture an exact-child stack sample during any wait. Passing again would still
+leave the live incident unresolved.

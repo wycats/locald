@@ -7,8 +7,18 @@ use std::{
 };
 
 impl ProcessManager {
+    async fn draft_operation(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .draft_operations
+            .lock()
+            .await
+            .entry(path.to_path_buf())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        lock.lock_owned().await
+    }
     pub(super) async fn draft_info(&self, path: &Path) -> Result<Option<DraftInfo>> {
-        match self.drafts.read(path).await {
+        match self.drafts.read_metadata(path).await {
             Ok(draft) => draft
                 .filter(|draft| !draft.saved)
                 .map(|draft| draft.info())
@@ -60,7 +70,7 @@ impl ProcessManager {
         );
         let path = Self::normalize_ensure_project_root(path).await?;
         self.wait_for_https_proxy_listener().await?;
-        let _operation = self.draft_operations.lock().await;
+        let _operation = self.draft_operation(&path).await;
         let (path, transition) = self.transition_lock_for_path(&path).await;
         let guard = transition.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
@@ -137,7 +147,7 @@ impl ProcessManager {
 
     pub(crate) async fn save_draft(&self, path: PathBuf, reviewed: &str) -> Result<()> {
         let path = Self::normalize_ensure_project_root(path).await?;
-        let _operation = self.draft_operations.lock().await;
+        let _operation = self.draft_operation(&path).await;
         let (_, transition) = self.transition_lock_for_path(&path).await;
         let _guard = transition.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
@@ -159,7 +169,7 @@ impl ProcessManager {
 
     pub(crate) async fn discard_draft(&self, path: PathBuf) -> Result<()> {
         let path = Self::normalize_ensure_project_root(path).await?;
-        let _operation = self.draft_operations.lock().await;
+        let _operation = self.draft_operation(&path).await;
         let draft = self
             .drafts
             .read(&path)
@@ -259,9 +269,12 @@ mod tests {
     }
     async fn manager(root: &Path, reopen: bool) -> ProcessManager {
         let catalog = if reopen {
-            Registry::load_from_paths(locald_core::CatalogPaths::for_data_dir(root))
-                .await
-                .unwrap()
+            Registry::load_from_paths_for_lifecycle_recovery(
+                locald_core::CatalogPaths::for_data_dir(root),
+                false,
+            )
+            .await
+            .unwrap()
         } else {
             Registry::with_path(root.join("catalog.json"))
         };
@@ -321,6 +334,358 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             .unwrap();
         pm.save_draft(path.to_owned(), &reviewed).await.unwrap();
     }
+
+    // Exercise real managed HTTP children, with no helper/trust/hosts changes.
+    // Both declaration forms enter through Try; Save changes only ownership of
+    // the declaration, never the recovery machinery being tested.
+    #[tokio::test]
+    async fn unrelated_app_recovers_while_checkout_verification_is_held_saved_and_unsaved() {
+        use crate::manager::{ConfigPublicationHook, RuntimeRestorePlan};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        for saved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut paths = Vec::new();
+            for name in ["waiting", "independent", "paused"] {
+                let original = project(dir.path());
+                let path = dir.path().join(name);
+                std::fs::rename(original, &path).unwrap();
+                assert!(
+                    std::process::Command::new("/usr/bin/git")
+                        .args(["init", "--quiet"])
+                        .current_dir(&path)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                paths.push(path.canonicalize().unwrap());
+            }
+            let pm = manager(dir.path(), false).await;
+            for path in &paths {
+                start(&pm, path).await;
+                if saved {
+                    save(&pm, path).await;
+                }
+            }
+            let before = pm.project_status(&paths[0]).await.unwrap();
+            let waiting = before.service_details[0].instance_id.unwrap();
+            let independent_before = pm.project_status(&paths[1]).await.unwrap();
+            let independent = independent_before.service_details[0].instance_id.unwrap();
+            pm.project_pause_availability(&paths[2]).await.unwrap();
+            pm.shutdown().await.unwrap();
+            // A previously missing checkout has returned at its exact recorded
+            // locator. Startup must verify and recover it independently too.
+            {
+                let mut catalog = pm.registry.lock().await;
+                for instance in [independent, waiting] {
+                    let record = catalog.instances.get_mut(&instance).unwrap();
+                    record.current_path = None;
+                    record.presence = locald_core::CatalogPresence::Missing;
+                }
+                catalog.save().await.unwrap();
+            }
+
+            let restored = manager(dir.path(), true).await;
+            assert_eq!(
+                restored.registry.lock().await.instances[&independent].presence,
+                locald_core::CatalogPresence::Missing
+            );
+            restored
+                .recover_and_migrate_lifecycle_state()
+                .await
+                .unwrap();
+            restored
+                .hydrate_publisher_availability_state()
+                .await
+                .unwrap();
+            restored.prepare_previous_runtime_recovery().await.unwrap();
+            let reached = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            restored.hold_project_verification(
+                waiting,
+                ConfigPublicationHook {
+                    reached: reached.clone(),
+                    resume: resume.clone(),
+                },
+            );
+            let recovery = tokio::spawn({
+                let restored = restored.clone();
+                async move {
+                    restored
+                        .restore_policy_owned_projects(RuntimeRestorePlan)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), reached.notified())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !restored.project_runtime_is_ready(independent).await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("independent app recovers before held checkout is released");
+            assert!(restored.project_verification_pending(waiting));
+            assert!(!restored.project_runtime_exists(waiting).await);
+            let status =
+                tokio::time::timeout(Duration::from_secs(2), restored.project_status(&paths[1]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let port = status.service_details[0].port.unwrap();
+            assert!(
+                reqwest::get(format!("http://127.0.0.1:{port}/server.py"))
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+            assert_eq!(status.service_details[0].instance_id, Some(independent));
+            assert_eq!(
+                restored.registry.lock().await.instances[&independent].presence,
+                locald_core::CatalogPresence::Active
+            );
+            assert_ne!(
+                status.service_details[0].pid,
+                independent_before.service_details[0].pid
+            );
+            assert_eq!(
+                status.service_details[0].url,
+                independent_before.service_details[0].url
+            );
+            tokio::time::timeout(Duration::from_secs(2), restored.project_list(None))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                restored
+                    .project_status(&paths[2])
+                    .await
+                    .unwrap()
+                    .availability
+                    .unwrap()
+                    .paused
+            );
+
+            // Pause must be durable and return even while inspection is held.
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                restored.project_pause_availability(&paths[0]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                restored
+                    .load_availability(waiting)
+                    .await
+                    .unwrap()
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .is_paused()
+            );
+            let catalog_before = restored.registry.lock().await.clone();
+            std::fs::rename(&paths[0], dir.path().join("retired-checkout")).unwrap();
+            std::fs::create_dir(&paths[0]).unwrap();
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .args(["init", "--quiet"])
+                    .current_dir(&paths[0])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let replacement = Registry::discover(paths[0].clone()).await.unwrap();
+            assert_ne!(replacement.git_project_instance_id(), Some(waiting));
+            resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), recovery)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(restored.project_verification_pending(waiting));
+            assert!(!restored.project_runtime_exists(waiting).await);
+            assert_eq!(
+                restored.registry.lock().await.instances[&waiting],
+                catalog_before.instances[&waiting]
+            );
+            assert_eq!(
+                restored
+                    .domain_index()
+                    .snapshot()
+                    .domains_for_instance(waiting),
+                catalog_before.domain_index().domains_for_instance(waiting)
+            );
+            assert!(
+                restored
+                    .load_availability(waiting)
+                    .await
+                    .unwrap()
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .is_paused()
+            );
+            restored.shutdown().await.unwrap();
+            assert_eq!(paths[1].join("locald.toml").exists(), saved);
+        }
+    }
+    #[tokio::test]
+    async fn unrelated_app_recovers_with_unresolved_process_ownership_saved_and_unsaved() {
+        use crate::manager::RuntimeRestorePlan;
+        use locald_core::state::{
+            HealthSource, HealthStatus, PersistedServiceState, ServerState, ServiceState,
+        };
+        use std::os::unix::process::CommandExt;
+        use std::time::Duration;
+
+        struct OwnedFixture(std::process::Child);
+        impl Drop for OwnedFixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        for saved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut paths = Vec::new();
+            for name in ["unverified-owner", "independent", "paused"] {
+                let path = dir.path().join(name);
+                std::fs::rename(project(dir.path()), &path).unwrap();
+                paths.push(path.canonicalize().unwrap());
+            }
+            let pm = manager(dir.path(), false).await;
+            for path in &paths {
+                start(&pm, path).await;
+                if saved {
+                    save(&pm, path).await;
+                }
+            }
+            let blocked = pm.project_status(&paths[0]).await.unwrap().service_details[0]
+                .instance_id
+                .unwrap();
+            let before = pm.project_status(&paths[1]).await.unwrap();
+            let independent = before.service_details[0].instance_id.unwrap();
+            pm.project_pause_availability(&paths[2]).await.unwrap();
+            pm.shutdown().await.unwrap();
+
+            // This child belongs to the test, not to locald. Its PID alone
+            // must never authorize signalling it or starting a replacement.
+            let mut unowned = OwnedFixture(
+                std::process::Command::new("/bin/sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            );
+            let retained = PersistedServiceState {
+                service_key: Some(locald_core::ServiceKey::new(blocked, "web")),
+                name: "unverified-owner:web".to_owned(),
+                config: locald_core::config::LocaldConfig::default(),
+                path: paths[0].clone(),
+                pid: Some(unowned.0.id()),
+                process_identity: None,
+                container_id: None,
+                port: None,
+                status: ServiceState::Running,
+                health_status: HealthStatus::Unknown,
+                health_source: HealthSource::None,
+            };
+            pm.state_manager
+                .save(&ServerState {
+                    services: vec![retained.clone()],
+                })
+                .await
+                .unwrap();
+            let restored = manager(dir.path(), true).await;
+            restored
+                .recover_and_migrate_lifecycle_state()
+                .await
+                .unwrap();
+            restored
+                .hydrate_publisher_availability_state()
+                .await
+                .unwrap();
+            restored.prepare_previous_runtime_recovery().await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                restored.restore_policy_owned_projects(RuntimeRestorePlan),
+            )
+            .await
+            .expect("uncertain ownership must not hold another project's recovery");
+            assert!(restored.project_runtime_is_ready(independent).await);
+            assert!(restored.project_verification_pending(blocked));
+            assert!(!restored.project_runtime_exists(blocked).await);
+            assert!(
+                unowned.0.try_wait().unwrap().is_none(),
+                "locald must not signal an unowned child"
+            );
+            let status = restored.project_status(&paths[1]).await.unwrap();
+            assert_eq!(status.service_details[0].instance_id, Some(independent));
+            assert_eq!(status.service_details[0].url, before.service_details[0].url);
+            let port = status.service_details[0].port.unwrap();
+            assert!(
+                reqwest::get(format!("http://127.0.0.1:{port}/server.py"))
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+            assert!(
+                restored
+                    .project_status(&paths[2])
+                    .await
+                    .unwrap()
+                    .availability
+                    .unwrap()
+                    .paused
+            );
+            assert!(!restored.project_status(&paths[2]).await.unwrap().is_running);
+
+            // Pause records intent even when it cannot safely stop an old
+            // process. Report that uncertainty and retain all ownership data.
+            assert!(
+                restored
+                    .project_pause_availability(&paths[0])
+                    .await
+                    .is_err()
+            );
+            assert!(
+                restored
+                    .load_availability(blocked)
+                    .await
+                    .unwrap()
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .is_paused()
+            );
+            let state = restored.state_manager.load().await.unwrap();
+            assert!(
+                state
+                    .services
+                    .iter()
+                    .any(|item| item.service_key == retained.service_key
+                        && item.pid == retained.pid
+                        && item.process_identity.is_none())
+            );
+            assert!(state.services.iter().any(|item| {
+                item.service_key
+                    .as_ref()
+                    .is_some_and(|key| key.instance() == independent)
+                    && item.pid == status.service_details[0].pid
+            }));
+            restored.shutdown().await.unwrap();
+            assert!(
+                unowned.0.try_wait().unwrap().is_none(),
+                "daemon shutdown must also preserve unowned processes"
+            );
+            assert_eq!(paths[1].join("locald.toml").exists(), saved);
+        }
+    }
+
     #[tokio::test]
     async fn changed_review_cannot_save_a_different_draft() {
         let dir = tempfile::tempdir().unwrap();

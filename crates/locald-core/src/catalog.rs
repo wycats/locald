@@ -946,6 +946,220 @@ impl ProjectCatalog {
         Ok(instance_id)
     }
 
+    /// Refresh an already catalogued project at its exact current locator.
+    ///
+    /// Discovery supplies physical identity evidence. This operation only
+    /// checks its existing catalog relationships and refreshes metadata; it
+    /// never inspects other locators or adopts unresolved legacy aliases.
+    /// Moved or conflicting locators require ordinary explicit registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant error when the supplied discovery does not match
+    /// the current instance or its stored Git relationships and locators.
+    pub fn refresh_project_at_known_locator(
+        &mut self,
+        instance_id: ProjectInstanceId,
+        discovery: ProjectDiscovery,
+        display_name: Option<String>,
+    ) -> Result<ProjectInstanceId, CatalogError> {
+        let mismatch = || {
+            CatalogError::Invariant(format!(
+                "project identity changed for instance {instance_id}: its known locator or identity relationships no longer match; explicitly rediscover the project"
+            ))
+        };
+        let record = self.instances.get(&instance_id).ok_or_else(mismatch)?;
+        if record.current_path.as_deref() != Some(discovery.project_root()) {
+            return Err(mismatch());
+        }
+        let project_id = record.project_id;
+        match &discovery {
+            ProjectDiscovery::Git { resolved, .. } => {
+                let identity = resolved.identity;
+                if identity.project_instance_id != instance_id
+                    || identity.project_id != project_id
+                    || record.origin
+                        != (ProjectInstanceOrigin::Git {
+                            worktree_id: identity.worktree_id,
+                        })
+                    || self
+                        .repositories
+                        .get(&identity.repository_id)
+                        .is_none_or(|repository| {
+                            repository.current_git_dir.as_deref() != Some(&resolved.common_git_dir)
+                        })
+                    || self
+                        .worktrees
+                        .get(&identity.worktree_id)
+                        .is_none_or(|worktree| {
+                            worktree.repository_id != identity.repository_id
+                                || worktree.current_path.as_deref() != Some(&resolved.worktree_root)
+                        })
+                    || self.projects.get(&project_id).is_none_or(|project| {
+                        project.origin
+                            != (ProjectOrigin::Git {
+                                repository_id: identity.repository_id,
+                                repository_relative_root: resolved
+                                    .repository_relative_project_root
+                                    .clone(),
+                            })
+                    })
+                {
+                    return Err(mismatch());
+                }
+            }
+            ProjectDiscovery::NonGit { .. } => {
+                if record.origin != ProjectInstanceOrigin::NonGit
+                    || self
+                        .projects
+                        .get(&project_id)
+                        .is_none_or(|project| project.origin != ProjectOrigin::NonGit)
+                {
+                    return Err(mismatch());
+                }
+            }
+        }
+        let mut candidate = self.clone();
+        if let ProjectDiscovery::Git {
+            resolved,
+            branch,
+            head,
+        } = discovery
+        {
+            let worktree = candidate
+                .worktrees
+                .get_mut(&resolved.identity.worktree_id)
+                .ok_or_else(mismatch)?;
+            worktree.branch = branch;
+            worktree.head = head;
+        }
+        let candidate_record = candidate
+            .instances
+            .get_mut(&instance_id)
+            .ok_or_else(mismatch)?;
+        candidate_record.last_seen = SystemTime::now();
+        if let Some(name) = display_name {
+            candidate_record.display_name = Some(name.clone());
+            candidate
+                .projects
+                .get_mut(&project_id)
+                .ok_or_else(mismatch)?
+                .display_name = Some(name);
+        }
+        candidate.validate()?;
+        *self = candidate;
+        Ok(instance_id)
+    }
+
+    /// Restore a missing project at its verified, exact last-known locator.
+    ///
+    /// The caller supplies fresh discovery evidence. Only this instance and
+    /// its existing Git repository/worktree locators can become active; no
+    /// filesystem inspection or unresolved-alias adoption occurs here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant error if identity relationships changed, another
+    /// identity occupies a required locator, or a missing shared locator does
+    /// not have the same last-known path as the supplied discovery.
+    pub fn restore_project_at_verified_locator(
+        &mut self,
+        instance_id: ProjectInstanceId,
+        discovery: ProjectDiscovery,
+    ) -> Result<ProjectInstanceId, CatalogError> {
+        let mismatch = || {
+            CatalogError::Invariant(format!(
+                "project identity changed for instance {instance_id}: its verified last-known locator cannot be restored without explicit rediscovery"
+            ))
+        };
+        let record = self.instances.get(&instance_id).ok_or_else(mismatch)?;
+        let project_path = discovery.project_root();
+        if record.current_path.is_some()
+            || record.presence != CatalogPresence::Missing
+            || record.last_known_path != project_path
+            || self.instances.iter().any(|(other, other_record)| {
+                *other != instance_id && other_record.current_path.as_deref() == Some(project_path)
+            })
+            || self
+                .legacy_paths
+                .get(project_path)
+                .is_some_and(|owner| *owner != instance_id)
+        {
+            return Err(mismatch());
+        }
+        let shared_locator_matches = |current: Option<&Path>,
+                                      last_known: &Path,
+                                      presence: CatalogPresence,
+                                      discovered: &Path| {
+            current.map_or_else(
+                || last_known == discovered && presence == CatalogPresence::Missing,
+                |current| current == discovered && presence == CatalogPresence::Active,
+            )
+        };
+        let mut candidate = self.clone();
+        if let ProjectDiscovery::Git { resolved, .. } = &discovery {
+            let identity = resolved.identity;
+            if identity.project_instance_id != instance_id
+                || self
+                    .repositories
+                    .get(&identity.repository_id)
+                    .is_none_or(|repository| {
+                        !shared_locator_matches(
+                            repository.current_git_dir.as_deref(),
+                            &repository.last_known_git_dir,
+                            repository.presence,
+                            &resolved.common_git_dir,
+                        )
+                    })
+                || self.repositories.iter().any(|(other, repository)| {
+                    *other != identity.repository_id
+                        && repository.current_git_dir.as_deref() == Some(&resolved.common_git_dir)
+                })
+                || self
+                    .worktrees
+                    .get(&identity.worktree_id)
+                    .is_none_or(|worktree| {
+                        !shared_locator_matches(
+                            worktree.current_path.as_deref(),
+                            &worktree.last_known_path,
+                            worktree.presence,
+                            &resolved.worktree_root,
+                        )
+                    })
+                || self.worktrees.iter().any(|(other, worktree)| {
+                    *other != identity.worktree_id
+                        && worktree.current_path.as_deref() == Some(&resolved.worktree_root)
+                })
+            {
+                return Err(mismatch());
+            }
+            let repository = candidate
+                .repositories
+                .get_mut(&identity.repository_id)
+                .ok_or_else(mismatch)?;
+            repository.current_git_dir = Some(resolved.common_git_dir.clone());
+            repository.presence = CatalogPresence::Active;
+            let worktree = candidate
+                .worktrees
+                .get_mut(&identity.worktree_id)
+                .ok_or_else(mismatch)?;
+            worktree.current_path = Some(resolved.worktree_root.clone());
+            worktree.presence = CatalogPresence::Active;
+        }
+        let candidate_record = candidate
+            .instances
+            .get_mut(&instance_id)
+            .ok_or_else(mismatch)?;
+        candidate_record.current_path = Some(project_path.to_path_buf());
+        candidate_record.presence = CatalogPresence::Active;
+        candidate
+            .legacy_paths
+            .insert(project_path.to_path_buf(), instance_id);
+        candidate.refresh_project_at_known_locator(instance_id, discovery, None)?;
+        *self = candidate;
+        Ok(instance_id)
+    }
+
     /// Reconcile and persist a project as one in-memory transaction.
     pub async fn register_project_and_save(
         &mut self,
@@ -5029,6 +5243,158 @@ mod tests {
         assert!(catalog.pin_project(&canonical));
         assert!(!catalog.instances[&first_id].pinned);
         assert!(catalog.instances[&second_id].pinned);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn known_locator_refresh_leaves_legacy_aliases_for_explicit_reconciliation() {
+        let fixture = Fixture::new();
+        let project = fixture.project("known");
+        let discovery = ProjectCatalog::discover(project.clone()).await.unwrap();
+        let mut catalog = ProjectCatalog::with_path(fixture.paths().catalog);
+        let instance = catalog
+            .register_project(discovery.clone(), Some("known".into()))
+            .unwrap();
+        let alias = fixture._temp.path().join("unresolved-alias");
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        let legacy = UnresolvedLegacyProject {
+            path: alias.clone(),
+            display_name: Some("old alias".into()),
+            pinned: true,
+            last_seen: Some(UNIX_EPOCH),
+            sources: BTreeSet::from([LegacyLocatorSource::Registry]),
+        };
+        catalog
+            .unresolved_legacy
+            .insert(alias.clone(), legacy.clone());
+        let original_instance = catalog.instances[&instance].clone();
+        catalog
+            .refresh_project_at_known_locator(instance, discovery.clone(), Some("refreshed".into()))
+            .unwrap();
+        assert_eq!(catalog.unresolved_legacy[&alias], legacy);
+        assert_eq!(
+            catalog.instances[&instance].pinned,
+            original_instance.pinned
+        );
+        assert_eq!(
+            catalog.instances[&instance].configuration_revision,
+            original_instance.configuration_revision
+        );
+        assert_eq!(
+            catalog.instances[&instance].display_name.as_deref(),
+            Some("refreshed")
+        );
+
+        // Ordinary explicit registration still reconciles the alias and its
+        // legacy policy; recovery's scoped operation does not replace it.
+        catalog.register_project(discovery, None).unwrap();
+        assert!(!catalog.unresolved_legacy.contains_key(&alias));
+        assert!(catalog.instances[&instance].pinned);
+    }
+
+    #[tokio::test]
+    async fn known_locator_refresh_rejects_changed_shared_git_locator_without_mutation() {
+        let fixture = Fixture::new();
+        let project = fixture.git_project("known-git");
+        let discovery = ProjectCatalog::discover(project.clone()).await.unwrap();
+        let mut catalog = ProjectCatalog::with_path(fixture.paths().catalog);
+        let instance = catalog
+            .register_project(discovery.clone(), Some("known-git".into()))
+            .unwrap();
+        let ProjectDiscovery::Git { resolved, .. } = &discovery else {
+            panic!("Git fixture");
+        };
+        let repository = catalog
+            .repositories
+            .get_mut(&resolved.identity.repository_id)
+            .unwrap();
+        repository.current_git_dir = Some(fixture._temp.path().join("different-git"));
+        let before = catalog.clone();
+        let error = catalog
+            .refresh_project_at_known_locator(instance, discovery, Some("wrong".into()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("known locator or identity relationships")
+        );
+        assert_eq!(catalog, before);
+    }
+
+    #[tokio::test]
+    async fn verified_missing_project_restoration_preserves_policy_and_other_projects() {
+        let fixture = Fixture::new();
+        let project = fixture.git_project("returned-project");
+        let discovery = ProjectCatalog::discover(project.clone()).await.unwrap();
+        let mut catalog = ProjectCatalog::with_path(fixture.paths().catalog);
+        let instance = catalog
+            .register_project(discovery, Some("returned".into()))
+            .unwrap();
+        catalog.instances.get_mut(&instance).unwrap().pinned = true;
+        catalog
+            .replace_configuration_projection(instance, [], [])
+            .unwrap();
+        let other_path = fixture.project("independent");
+        let other = catalog
+            .register_project(
+                ProjectCatalog::discover(other_path).await.unwrap(),
+                Some("independent".into()),
+            )
+            .unwrap();
+        let other_before = catalog.instances[&other].clone();
+        let relocated = fixture._temp.path().join("temporarily-away");
+        std::fs::rename(&project, &relocated).unwrap();
+        catalog.reconcile_missing().unwrap();
+        assert_eq!(
+            catalog.instances[&instance].presence,
+            CatalogPresence::Missing
+        );
+        std::fs::rename(&relocated, &project).unwrap();
+        let returned = ProjectCatalog::discover(project).await.unwrap();
+        let ProjectDiscovery::Git { resolved, .. } = &returned else {
+            panic!("Git fixture");
+        };
+        let repository = resolved.identity.repository_id;
+        let worktree = resolved.identity.worktree_id;
+        catalog
+            .restore_project_at_verified_locator(instance, returned)
+            .unwrap();
+        assert_eq!(
+            catalog.instances[&instance].presence,
+            CatalogPresence::Active
+        );
+        assert!(catalog.instances[&instance].pinned);
+        assert_eq!(catalog.instances[&instance].configuration_revision, 1);
+        assert_eq!(
+            catalog.repositories[&repository].presence,
+            CatalogPresence::Active
+        );
+        assert_eq!(
+            catalog.worktrees[&worktree].presence,
+            CatalogPresence::Active
+        );
+        assert_eq!(catalog.instances[&other], other_before);
+    }
+
+    #[tokio::test]
+    async fn verified_missing_project_restoration_rejects_replacement_identity() {
+        let fixture = Fixture::new();
+        let project = fixture.git_project("replaced-project");
+        let discovery = ProjectCatalog::discover(project.clone()).await.unwrap();
+        let mut catalog = ProjectCatalog::with_path(fixture.paths().catalog);
+        let instance = catalog
+            .register_project(discovery, Some("original".into()))
+            .unwrap();
+        std::fs::rename(&project, fixture._temp.path().join("original-preserved")).unwrap();
+        catalog.reconcile_missing().unwrap();
+        let before = catalog.clone();
+        let replacement = fixture.git_project("replaced-project");
+        let discovery = ProjectCatalog::discover(replacement).await.unwrap();
+        let error = catalog
+            .restore_project_at_verified_locator(instance, discovery)
+            .unwrap_err();
+        assert!(error.to_string().contains("project identity changed"));
+        assert_eq!(catalog, before);
     }
 
     #[tokio::test]

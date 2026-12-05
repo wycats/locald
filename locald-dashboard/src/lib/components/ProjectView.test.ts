@@ -122,6 +122,38 @@ describe('project service rows', () => {
 	});
 });
 
+describe('project verification', () => {
+	it('explains the pending check without claiming the setting is Off or asking for a new start', () => {
+		services.set([]);
+		projectList.set([
+			{
+				...attached,
+				is_running: false,
+				availability: {
+					desired: false,
+					state: 'starting',
+					always_on: false,
+					paused: false,
+					demands: [],
+					reasons: [
+						{
+							code: 'project_verification_pending',
+							message: 'Checking the checkout and previous processes.'
+						}
+					]
+				}
+			}
+		]);
+		const html = view();
+		expect(text(html)).toContain('Checking this project');
+		expect(text(html)).toContain('Checking the checkout and previous processes.');
+		expect(text(html)).toContain('Pause');
+		expect(text(html)).not.toContain('Keep available Off');
+		expect(text(html)).not.toContain('locald up');
+		expect(text(html)).not.toContain('Resume project');
+	});
+});
+
 describe('project header', () => {
 	const availability = (
 		overrides: Partial<ProjectAvailabilityStatus>

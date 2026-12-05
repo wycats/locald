@@ -260,6 +260,110 @@ pub(crate) fn inspect_git_project_identity(
     ))
 }
 
+/// Result of read-only catalog locator verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocatorVerification {
+    /// The canonical directory exists and matches the expected catalog identity.
+    Verified,
+    /// Something exists at or resolves differently from the expected locator/identity.
+    Mismatch,
+    /// No entry exists at the recorded locator.
+    Missing,
+}
+
+/// Classify a catalog locator without creating identity markers or adopting a
+/// different checkout.
+///
+/// `None` means the catalog records a non-Git directory.
+/// Native filesystem and Git calls may block; the daemon runs this operation
+/// in an owned, bounded child process rather than on its async executor.
+pub fn classify_project_locator(
+    project_root: &Path,
+    expected_git_instance: Option<ProjectInstanceId>,
+) -> Result<LocatorVerification, IdentityError> {
+    match fs::symlink_metadata(project_root) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Ok(LocatorVerification::Mismatch);
+            }
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(LocatorVerification::Missing);
+        }
+        Err(source) => {
+            return Err(IdentityError::CanonicalizeProjectRoot {
+                path: project_root.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let canonical = match fs::canonicalize(project_root) {
+        Ok(canonical) => canonical,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(LocatorVerification::Missing);
+        }
+        Err(source) => {
+            return Err(IdentityError::CanonicalizeProjectRoot {
+                path: project_root.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if canonical != project_root || !canonical.is_dir() {
+        return Ok(LocatorVerification::Mismatch);
+    }
+    match resolve_git_layout(&canonical) {
+        Err(IdentityError::NotGit { .. }) => Ok(if expected_git_instance.is_none() {
+            LocatorVerification::Verified
+        } else {
+            LocatorVerification::Mismatch
+        }),
+        Err(error) => Err(error),
+        Ok(_) => match expected_git_instance {
+            Some(expected) => Ok(
+                if inspect_git_project_identity(&canonical)?
+                    .is_some_and(|identity| identity.project_instance_id == expected)
+                {
+                    LocatorVerification::Verified
+                } else {
+                    LocatorVerification::Mismatch
+                },
+            ),
+            None => Ok(LocatorVerification::Mismatch),
+        },
+    }
+}
+
+/// Verify a catalog locator without creating identity markers or adopting a
+/// different checkout.
+///
+/// `None` means the catalog records a non-Git directory.
+/// Native filesystem and Git calls may block; the daemon runs this operation
+/// in an owned, bounded child process rather than on its async executor.
+pub fn verify_project_locator(
+    project_root: &Path,
+    expected_git_instance: Option<ProjectInstanceId>,
+) -> Result<bool, IdentityError> {
+    let canonical = fs::canonicalize(project_root).map_err(|source| {
+        IdentityError::CanonicalizeProjectRoot {
+            path: project_root.to_path_buf(),
+            source,
+        }
+    })?;
+    if canonical != project_root || !canonical.is_dir() {
+        return Ok(false);
+    }
+    match resolve_git_layout(&canonical) {
+        Err(IdentityError::NotGit { .. }) => Ok(expected_git_instance.is_none()),
+        Err(error) => Err(error),
+        Ok(_) => match expected_git_instance {
+            Some(expected) => Ok(inspect_git_project_identity(&canonical)?
+                .is_some_and(|identity| identity.project_instance_id == expected)),
+            None => Ok(false),
+        },
+    }
+}
+
 #[derive(Debug)]
 struct GitLayout {
     common_git_dir: PathBuf,
@@ -673,6 +777,91 @@ mod tests {
 
     fn path_str(path: &Path) -> &str {
         path.to_str().expect("test path is UTF-8")
+    }
+
+    #[test]
+    fn locator_verification_never_creates_identity_or_adopts_a_replacement() {
+        let fixture = GitFixture::new();
+        let path = fs::canonicalize(&fixture.root).unwrap();
+        let expected = ProjectInstanceId::random();
+        assert!(!verify_project_locator(&path, Some(expected)).unwrap());
+        assert!(!path.join(".git/locald").exists());
+        assert!(!verify_project_locator(&path, None).unwrap());
+        let resolved = resolve_git_project_identity(&path).unwrap();
+        assert!(
+            verify_project_locator(&path, Some(resolved.identity.project_instance_id)).unwrap()
+        );
+        assert!(!verify_project_locator(&path, Some(expected)).unwrap());
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-b", "main"]);
+        assert!(
+            !verify_project_locator(&path, Some(resolved.identity.project_instance_id)).unwrap()
+        );
+        assert!(!path.join(".git/locald").exists());
+    }
+
+    #[test]
+    fn classify_project_locator_distinguishes_missing_mismatch_and_verified() {
+        let dir = TempDir::new().unwrap();
+        let canonical_root = fs::canonicalize(dir.path()).unwrap();
+        let absent = canonical_root.join("gone/nested");
+        assert_eq!(
+            classify_project_locator(&absent, None).unwrap(),
+            LocatorVerification::Missing
+        );
+        assert_eq!(
+            classify_project_locator(&absent, Some(ProjectInstanceId::random())).unwrap(),
+            LocatorVerification::Missing
+        );
+
+        let non_git = canonical_root.join("plain");
+        fs::create_dir(&non_git).unwrap();
+        assert_eq!(
+            classify_project_locator(&non_git, None).unwrap(),
+            LocatorVerification::Verified
+        );
+        assert_eq!(
+            classify_project_locator(&non_git, Some(ProjectInstanceId::random())).unwrap(),
+            LocatorVerification::Mismatch
+        );
+
+        let file = canonical_root.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            classify_project_locator(&file, None).unwrap(),
+            LocatorVerification::Mismatch
+        );
+
+        #[cfg(unix)]
+        {
+            let dangling = canonical_root.join("dangling-link");
+            std::os::unix::fs::symlink(canonical_root.join("no-target"), &dangling).unwrap();
+            assert_eq!(
+                classify_project_locator(&dangling, None).unwrap(),
+                LocatorVerification::Mismatch
+            );
+
+            let live_link = canonical_root.join("live-link");
+            std::os::unix::fs::symlink(&non_git, &live_link).unwrap();
+            assert_eq!(
+                classify_project_locator(&live_link, None).unwrap(),
+                LocatorVerification::Mismatch
+            );
+        }
+
+        let fixture = GitFixture::new();
+        let git_path = fs::canonicalize(&fixture.root).unwrap();
+        let resolved = resolve_git_project_identity(&git_path).unwrap();
+        assert_eq!(
+            classify_project_locator(&git_path, Some(resolved.identity.project_instance_id))
+                .unwrap(),
+            LocatorVerification::Verified
+        );
+        assert_eq!(
+            classify_project_locator(&git_path, Some(ProjectInstanceId::random())).unwrap(),
+            LocatorVerification::Mismatch
+        );
     }
 
     #[test]

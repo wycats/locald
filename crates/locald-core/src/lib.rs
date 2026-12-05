@@ -120,8 +120,8 @@ pub mod resolver;
 pub mod worktree;
 #[doc(inline)]
 pub use identity::{
-    IdentityError, ProjectId, ProjectIdentity, ProjectInstanceId, RepositoryId,
-    ResolvedProjectIdentity, WorktreeId, resolve_git_project_identity,
+    IdentityError, LocatorVerification, ProjectId, ProjectIdentity, ProjectInstanceId,
+    RepositoryId, ResolvedProjectIdentity, WorktreeId, resolve_git_project_identity,
 };
 #[doc(inline)]
 pub use resolver::ServiceResolver;

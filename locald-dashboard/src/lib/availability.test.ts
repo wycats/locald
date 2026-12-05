@@ -23,6 +23,24 @@ function status(overrides: Partial<ProjectAvailabilityStatus> = {}): ProjectAvai
 }
 
 describe('project availability presentation', () => {
+	it('keeps an unverified setting unknown while allowing Pause without offering Resume', () => {
+		const pending = status({
+			state: 'starting',
+			desired: false,
+			always_on: false,
+			reasons: [{ code: 'project_verification_pending', message: 'Checking the checkout.' }]
+		});
+		expect(availabilityLabel(pending)).toBe('Checking');
+		expect(keepAvailable(pending, { now: 0, current: true })).toMatchObject({
+			enabled: null,
+			changeable: false
+		});
+		expect(projectCanPause(pending)).toBe(true);
+		expect(projectCanResume(pending)).toBe(false);
+		expect(availabilityLabel({ ...pending, last_error: 'Previous ownership is uncertain.' })).toBe(
+			'Needs attention'
+		);
+	});
 	it('uses daemon lifecycle state and reasons', () => {
 		const availability = status({
 			state: 'cooling_down',

@@ -465,8 +465,26 @@ pub fn run_internal_postgres_setup(
         .map_err(|error| CliError::expected(format!("Postgres setup failed: {error:#}")))
 }
 
+pub fn run_internal_project_verification(
+    path: &std::path::Path,
+    git_instance: Option<locald_core::ProjectInstanceId>,
+) -> CliResult<()> {
+    let outcome = locald_core::identity::classify_project_locator(path, git_instance)
+        .map_err(|error| CliError::expected(format!("checkout verification failed: {error}")))?;
+    let label = match outcome {
+        locald_core::LocatorVerification::Verified => "verified",
+        locald_core::LocatorVerification::Mismatch => "mismatch",
+        locald_core::LocatorVerification::Missing => "missing",
+    };
+    println!("{label}");
+    Ok(())
+}
+
 pub fn run(cli: Cli) -> CliResult<()> {
     match &cli.command {
+        Commands::VerifyProject { path, git_instance } => {
+            run_internal_project_verification(path, *git_instance)?;
+        }
         Commands::PostgresSetup {
             version,
             port,

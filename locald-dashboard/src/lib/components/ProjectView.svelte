@@ -18,6 +18,7 @@
 		keepAvailable,
 		projectCanPause,
 		projectCanResume,
+		projectVerificationPending,
 		transitionLabel
 	} from '$lib/availability';
 	import type { ProjectListEntry } from '$lib/api';
@@ -240,7 +241,16 @@
 		{/if}
 	</header>
 	<div class="project-content">
-		{#if project?.availability?.state === 'missing'}
+		{#if projectVerificationPending(project?.availability)}
+			<div class="project-notice">
+				<strong
+					>{project?.availability?.last_error
+						? 'Startup checks need attention'
+						: 'Checking this project'}</strong
+				>
+				<p>{availabilityExplanation}</p>
+			</div>
+		{:else if project?.availability?.state === 'missing'}
 			<div class="project-notice">
 				<strong>Checkout missing</strong>
 				<p>
