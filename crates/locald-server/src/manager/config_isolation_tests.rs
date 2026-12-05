@@ -314,6 +314,14 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         .await
         .unwrap();
     manager.shutdown().await.unwrap();
+    // Mock controllers persist synthetic PIDs (70..) without spawning real OS
+    // processes; clear state.json to represent a clean shutdown so Linux
+    // kernel threads at those PIDs are not misread as lingering children.
+    manager
+        .state_manager
+        .save(&locald_core::state::ServerState::default())
+        .await
+        .unwrap();
 
     // Mark the 12 historical checkouts Missing in the persisted catalog and
     // remove their directories, mirroring everyday agent-worktree churn.
