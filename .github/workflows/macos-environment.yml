@@ -20,8 +20,8 @@ jobs:
       - name: Download the verified candidate
         uses: actions/download-artifact@v4
         with:
-          name: locald-macos-aarch64-47453942487-1
-          run-id: 47453942487
+          name: locald-macos-aarch64-47456092970-1
+          run-id: 47456092970
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/locald-candidate
       - name: Download the unchanged everyday release
