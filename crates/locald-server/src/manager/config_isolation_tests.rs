@@ -186,9 +186,9 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
     manager.set_host_syncer(Arc::new(NoopHostSyncer));
     manager.factories.insert(
         0,
-        Arc::new(RetryPrepareFactory {
-            failure_consumed: Arc::new(AtomicBool::new(true)),
-            stop_count: Arc::new(AtomicUsize::new(0)),
+        Arc::new(LifecycleRecordingFactory {
+            events: Arc::new(StdMutex::new(Vec::new())),
+            creations: AtomicUsize::new(0),
         }),
     );
 
@@ -346,9 +346,9 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
     .await;
     reopened.factories.insert(
         0,
-        Arc::new(RetryPrepareFactory {
-            failure_consumed: Arc::new(AtomicBool::new(true)),
-            stop_count: Arc::new(AtomicUsize::new(0)),
+        Arc::new(LifecycleRecordingFactory {
+            events: Arc::new(StdMutex::new(Vec::new())),
+            creations: AtomicUsize::new(0),
         }),
     );
     reopened
@@ -503,9 +503,9 @@ async fn config_discovery_succeeds_while_checkout_verification_slots_are_saturat
     let mut manager = unregistered_availability_manager(directory.path());
     manager.factories.insert(
         0,
-        Arc::new(RetryPrepareFactory {
-            failure_consumed: Arc::new(AtomicBool::new(true)),
-            stop_count: Arc::new(AtomicUsize::new(0)),
+        Arc::new(LifecycleRecordingFactory {
+            events: Arc::new(StdMutex::new(Vec::new())),
+            creations: AtomicUsize::new(0),
         }),
     );
 

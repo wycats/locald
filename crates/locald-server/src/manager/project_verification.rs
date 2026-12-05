@@ -281,7 +281,11 @@ impl ProcessManager {
     ) -> Result<Option<PathBuf>> {
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
-        let Some(record) = self.registry.lock().await.instances.get(&instance_id).cloned() else {
+        let record = {
+            let registry = self.registry.lock().await;
+            registry.instances.get(&instance_id).cloned()
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
         if record.presence != CatalogPresence::Missing || record.current_path.is_some() {
