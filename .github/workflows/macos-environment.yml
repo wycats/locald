@@ -2,7 +2,7 @@ name: Disposable Mac upgrade and rollback
 
 on:
   push:
-    branches: ["wycats/macos-rehearsal-qualification-20261203"]
+    branches: ["wycats/project-isolation-rehearsal-20261204"]
 
 permissions:
   contents: read
@@ -11,14 +11,17 @@ permissions:
 jobs:
   qualify:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "25"
       - name: Download the verified candidate
         uses: actions/download-artifact@v4
         with:
-          name: locald-macos-aarch64-47240191319-1
-          run-id: 47240191319
+          name: locald-macos-aarch64-47453942487-1
+          run-id: 47453942487
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/locald-candidate
       - name: Download the unchanged everyday release
@@ -28,7 +31,7 @@ jobs:
           run-id: 46822565197
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/locald-old
-      - name: Rehearse real upgrade and rollback in this disposable OS
+      - name: Rehearse real upgrade, isolation, and rollback in this disposable OS
         run: |
           python3 -B scripts/ci/rehearse_macos_upgrade.py \
             --old "$RUNNER_TEMP/locald-old" \

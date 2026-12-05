@@ -1,8 +1,11 @@
-"""Rehearse real installation changes only inside a fresh hosted Mac.
+"""Rehearse real installation changes, project isolation, and teardown inside a fresh hosted Mac.
 
-The unmodified old/candidate artifacts exercise normal setup and downgrade.
-A separately identified constructor-stalled image exercises the candidate's
-supervisor. Never copy real project state, CA keys, or PIDs into this fixture.
+The unmodified old/candidate artifacts exercise normal setup, upgrade, Node `locald try`,
+ordinary rollback, scale with >8 catalogued checkouts (including earlier-sorting Missing
+checkouts), FIFO-held checkout verification (saved & unsaved), uncertain previous-process
+ownership (saved & unsaved), unresolved shared publication journals, and clean teardown.
+A separately identified constructor-stalled image exercises the candidate's supervisor.
+Never copy real project state, CA keys, or PIDs into this fixture.
 """
 import argparse
 import fcntl
@@ -27,10 +30,10 @@ INPUTS = {
             "15a9726a9433158625fc3fe43fdc7bf247c09b57",
             "e3476aa11147abe5c6c3be3163c6039aa0ce5beee0577ef0538ca8567267b0fa",
             "5262871481de81ba8b8976841ea1d3ca7842d073c969f15cd84d861cd71c6bfd"),
-    "candidate": ("d23cde649c666f984fedaf89e02bd713db6a57f8",
-                  "754769acdd6f6463cacffdfdc5327773b2e14680",
-                  "6781b8e083198bac72abdb67766cb14e50a8de3f1ef2aa4262d3c68c535a4065",
-                  "b172e38a856f953ea1f482e8f23db62a6b1186685a217164a23c61fbc7a0f730"),
+    "candidate": ("4399867b407c662acc4032becb1aa2939fcbf159",
+                  "4ada0d1b56b45002bd6383d846d58936df1e2eb7",
+                  "bc3af4a2ab1e4147e7d3d5a6f9567f2e2b7a69504fae98625740d57a31fc7870",
+                  "fd0dfe17e0e076245cb6d11ed7ff844a412901b08247809b2640fb72b1e875c1"),
 }
 
 
@@ -82,6 +85,7 @@ def main():
     setup_attempted = False
     agent_loaded = False
     sentinel = None
+    unowned_children = []
     binaries = {}
     fixtures = {}
     saved_hashes = {}
@@ -278,6 +282,9 @@ def main():
     def app_states():
         return {s["path"]: s for s in api("state") if s.get("pid")}
 
+    def projects_by_path():
+        return {p["project_path"]: p for p in api("projects")}
+
     def verify(label, running, old=False):
         nonlocal last_identity
         def ready():
@@ -294,27 +301,29 @@ def main():
         assert identity["daemon"]["executable"] == str(installed)
         assert sha(installed) == INPUTS[installed_kind][2]
         last_identity = identity["daemon"]
-        projects = {p["project_path"]: p for p in api("projects")}
+        projects = projects_by_path()
         for name in paused:
             assert str(fixtures[name]) not in states, "Paused app started: " + name
-            assert projects[str(fixtures[name])]["availability"]["paused"]
+            assert projects[str(fixtures[name])]["availability"]["paused"], "Paused policy lost: " + name
         for name in drafts:
-            assert projects[str(fixtures[name])]["availability"]["always_on"]
+            assert projects[str(fixtures[name])]["availability"]["always_on"], "Draft always_on lost: " + name
         if not old:
             for name in drafts:
                 p = projects[str(fixtures[name])]
-                assert p.get("draft"), "Draft identity lost"
-                assert p["availability"]["always_on"], "Draft keep-available policy lost"
+                assert p.get("draft"), "Draft identity lost: " + name
+                assert p["availability"]["always_on"], "Draft keep-available policy lost: " + name
         unchanged()
         check(label, running=list(running), servicePids={n: states[str(fixtures[n])]["pid"] for n in running},
               paused=sorted(paused), oldRelease=old, daemon=last_identity,
               installedSha256=INPUTS[installed_kind][2])
         return states
 
-    def fixture(name, saved=False, delay=0):
+    def fixture(name, saved=False, delay=0, git_repo=False, pin=True, track_draft=True):
         directory = root / name
         directory.mkdir()
         fixtures[name] = directory
+        if git_repo:
+            run(name + "-git-init", ["/usr/bin/git", "init", "--quiet"], 10, cwd=directory)
         (directory / "server.py").write_text(
             "import http.server,socketserver,os,time,faulthandler\n"
             "faulthandler.dump_traceback_later(10, repeat=False)\n"
@@ -338,10 +347,30 @@ def main():
                 f'[project]\nname = "{name}"\n[services.web]\ncommand = {json.dumps(command)}\n')
             saved_hashes[name] = sha(directory / "locald.toml")
             run(name + "-up", [str(installed), "up", str(directory)], 30)
-            run(name + "-pin", [str(installed), "pin", str(directory)], 10)
+            if pin:
+                run(name + "-pin", [str(installed), "pin", str(directory)], 10)
         else:
-            drafts.add(name)
+            if track_draft:
+                drafts.add(name)
             run(name + "-try", [str(installed), "try", command], 30, cwd=directory)
+
+    def node_try_fixture(name):
+        directory = root / name
+        directory.mkdir()
+        fixtures[name] = directory
+        (directory / "server.mjs").write_text(
+            'import http from "node:http";\n'
+            'const port = Number(process.env.PORT);\n'
+            'const server = http.createServer((_req, res) => {\n'
+            '  res.writeHead(200, { "content-type": "text/plain" });\n'
+            f'  res.end({json.dumps("fixture:" + name + chr(10))});\n'
+            '});\n'
+            'server.listen(port, "127.0.0.1", () => {\n'
+            '  console.log("node fixture listening on", port);\n'
+            '});\n')
+        drafts.add(name)
+        # Bare `node` intentionally exercises trusted_launch_path across LaunchAgent restarts.
+        run(name + "-try", [str(installed), "try", "node", "server.mjs"], 30, cwd=directory)
 
     def retain(label):
         run(label + "-logs", [str(installed), "logs"], 10, cwd=root)
@@ -352,7 +381,8 @@ def main():
         target.mkdir()
         if Path("/tmp/locald.log").is_file():
             shutil.copy2("/tmp/locald.log", target / "legacy-daemon.log")
-        for name in ("catalog.json", "state.json", "drafts", "instances", "daemon"):
+        for name in ("catalog.json", "state.json", "catalog-publication.json",
+                     "lifecycle-transaction.json", "drafts", "instances", "daemon"):
             source = data / name
             if source.is_dir():
                 # Preserve regular fixture records/logs only, never live sockets.
@@ -367,11 +397,20 @@ def main():
     def draft_hashes():
         return {str(p.relative_to(data)): sha(p) for p in (data / "drafts").glob("*.json")}
 
+    def reason_codes(project_entry):
+        availability = project_entry.get("availability") or {}
+        return [r.get("code") for r in availability.get("reasons", [])]
+
     try:
         run("gui-domain", ["/bin/launchctl", "print", f"gui/{os.getuid()}"])
         run("privileged-ports", ["sudo", "-n", sys.executable, "-c",
             "import socket; a=socket.socket();b=socket.socket();"
             "a.bind(('0.0.0.0',80));b.bind(('0.0.0.0',443))"])
+        node_bin = shutil.which("node")
+        assert node_bin, "Node.js must be installed on PATH for Case E real Node locald try"
+        node_ver = run("node-version", [node_bin, "--version"], 10)
+        report["node"] = {"path": node_bin, "version": node_ver.stdout.strip()}
+
         for kind in ("old", "candidate"):
             source = getattr(args, kind)
             commit, tree, binary_sha, archive_sha = INPUTS[kind]
@@ -393,8 +432,11 @@ def main():
             binaries[kind] = binary
             report["inputs"][kind] = m
             run(kind + "-signature", ["/usr/bin/codesign", "--verify", "--strict", str(binary)])
+
         sentinel = subprocess.Popen(["/bin/sleep", "1800"])
         report["sentinelPid"] = sentinel.pid
+
+        # ── Baseline old release & upgrade within 60s ─────────────────────────
         install("baseline-old", "old")
         ca_hash = sha(support / "certs/rootCA.pem")
         fixture("saved-fast", saved=True)
@@ -405,6 +447,7 @@ def main():
         saved_running = ["saved-fast", "saved-delayed"]
         verify("old-baseline", saved_running, old=True)
         retain("before-upgrade")
+
         started = time.monotonic()
         deadline = started + 60
         bootout("upgrade")
@@ -415,6 +458,8 @@ def main():
         report["measurements"]["upgradeSeconds"] = round(time.monotonic() - started, 3)
         assert time.monotonic() < deadline
         deadline = None
+
+        # ── Case E: Drafts, save-without-restart, and real Node `locald try` ──
         fixture("draft-running")
         fixture("draft-paused")
         run("draft-pause", [str(installed), "stop"], cwd=fixtures["draft-paused"])
@@ -426,15 +471,26 @@ def main():
         drafts.remove("save-later")
         saved_hashes["save-later"] = sha(fixtures["save-later"] / "locald.toml")
         saved_running.append("save-later")
-        all_running = saved_running + ["draft-running"]
-        verify("candidate-drafts-and-save", all_running)
+
+        node_try_fixture("try-node")
+        node_try_fixture("try-node-paused")
+        run("try-node-pause", [str(installed), "stop"], cwd=fixtures["try-node-paused"])
+        paused.add("try-node-paused")
+        node_logs = run("try-node-logs", [str(installed), "logs"], 10, cwd=fixtures["try-node"])
+        assert "node fixture listening" in (node_logs.stdout + node_logs.stderr), \
+            "Node try-node output missing from locald logs"
+
+        all_running = saved_running + ["draft-running", "try-node"]
+        verify("candidate-drafts-save-and-node-try", all_running)
         bootout("candidate-restart")
         stop("candidate-restart", binaries["candidate"])
         run("candidate-restart-up", [str(installed), "up"], cwd=root)
-        verify("candidate-restart-recovers-unsaved", all_running)
+        verify("candidate-restart-recovers-unsaved-and-node", all_running)
+
+        # ── Case F: Ordinary rollback & stuck-launch rollback against old ─────
         retain("before-rollback")
         original_drafts = draft_hashes()
-        assert len(original_drafts) >= 2
+        assert len(original_drafts) >= 4
         started = time.monotonic()
         deadline = started + 60
         stop("normal-rollback", binaries["candidate"])
@@ -445,10 +501,12 @@ def main():
         assert time.monotonic() < deadline
         assert draft_hashes() == original_drafts, "Old release rewrote draft records"
         deadline = None
+
         bootout("return-to-candidate")
         stop("old-before-return", binaries["old"], lifecycle=False)
         install("return-to-candidate", "candidate")
-        verify("returned-drafts-recover", all_running)
+        verify("returned-drafts-and-node-recover", all_running)
+
         # Hold the installed agent, then manually relaunch the exact candidate.
         # This lets the artifact's own persistent supervisor own the later exec.
         bootout("fault-preparation")
@@ -492,11 +550,361 @@ def main():
         assert time.monotonic() < deadline
         assert draft_hashes() == original_drafts
         deadline = None
-        bootout("final-return")
-        stop("old-before-final-return", binaries["old"], lifecycle=False)
-        install("final-return", "candidate")
-        verify("final-drafts-and-pause", all_running)
+
+        bootout("return-for-isolation-cases")
+        stop("old-before-isolation-cases", binaries["old"], lifecycle=False)
+        install("return-for-isolation-cases", "candidate")
+        verify("baseline-for-isolation-cases", all_running)
+
+        # ── Case A: Scale (> 8 instances) with historical Missing checkouts ───
+        # Register 10 additional checkouts (mix of saved/unsaved, paused/always-on,
+        # Git/non-Git), bringing total catalogued projects to 18 (> 2x INSPECTION_LIMIT=8).
+        scale_specs = [
+            ("scale-missing-00", True,  True,  True,  False),  # saved, pinned, paused
+            ("scale-missing-01", True,  True,  True,  False),  # saved, pinned, paused
+            ("scale-missing-02", True,  True,  False, False),  # saved, pinned, always-on
+            ("scale-missing-03", True,  False, True,  False),  # saved, unpinned, paused
+            ("scale-missing-04", True,  True,  False, False),  # saved, pinned, always-on
+            ("scale-missing-05", False, True,  True,  False),  # draft, paused
+            ("scale-missing-06", False, True,  True,  False),  # draft, paused
+            ("scale-missing-07", False, True,  False, False),  # draft, always-on
+            ("scale-missing-08", True,  True,  True,  True),   # git saved, paused
+            ("scale-missing-09", False, True,  False, True),   # git draft, always-on
+        ]
+        scale_expected_policy = {}
+        for s_name, is_saved, is_pinned, is_paused, is_git in scale_specs:
+            fixture(s_name, saved=is_saved, git_repo=is_git, pin=is_pinned, track_draft=False)
+            if is_paused:
+                run(s_name + "-pause", [str(installed), "stop"], cwd=fixtures[s_name])
+        projects_before_scale = projects_by_path()
+        for s_name, is_saved, _, _, _ in scale_specs:
+            avail = projects_before_scale[str(fixtures[s_name])]["availability"]
+            scale_expected_policy[s_name] = {
+                "always_on": bool(avail["always_on"]),
+                "paused": bool(avail["paused"]),
+            }
+            saved_hashes.pop(s_name, None)
+
+        bootout("case-a-prepare-missing")
+        stop("case-a-prepare-missing", binaries["candidate"])
+        catalog_path = data / "catalog.json"
+        catalog = json.loads(catalog_path.read_text())
+        scale_paths = {str(fixtures[s_name]) for s_name, *_ in scale_specs}
+        missing_instance_ids = []
+        active_instance_ids = []
+        for iid, rec in catalog["instances"].items():
+            path = rec.get("current_path") or rec.get("last_known_path")
+            if path in scale_paths:
+                rec["current_path"] = None
+                rec["presence"] = "missing"
+                missing_instance_ids.append(iid)
+                origin = rec.get("origin") or {}
+                if origin.get("kind") == "git":
+                    wid = origin.get("worktree_id")
+                    if wid and wid in catalog.get("worktrees", {}):
+                        wt = catalog["worktrees"][wid]
+                        wt["current_path"] = None
+                        wt["presence"] = "missing"
+                        rid = wt.get("repository_id")
+                        if rid and rid in catalog.get("repositories", {}):
+                            catalog["repositories"][rid]["current_git_dir"] = None
+                            catalog["repositories"][rid]["presence"] = "missing"
+            elif rec.get("presence") == "active":
+                active_instance_ids.append(iid)
+        assert len(missing_instance_ids) == len(scale_specs), \
+            f"Expected {len(scale_specs)} scale instances, found {len(missing_instance_ids)}"
+        assert len(catalog["instances"]) >= 18, \
+            f"Expected >= 18 catalog instances, found {len(catalog['instances'])}"
+        catalog_path.write_text(json.dumps(catalog, indent=2) + "\n")
+        for s_name, *_ in scale_specs:
+            shutil.rmtree(fixtures[s_name])
+
+        earliest_active_uuid = min(active_instance_ids)
+        missing_before_earliest_active = sum(1 for m in missing_instance_ids if m < earliest_active_uuid)
+        sorted_uuids = sorted(catalog["instances"].keys())
+        active_positions_in_uuid_order = {
+            catalog["instances"][iid]["display_name"]: sorted_uuids.index(iid)
+            for iid in active_instance_ids
+        }
+
+        started = time.monotonic()
+        deadline = started + 60
+        run("case-a-scale-up", [str(installed), "up"], cwd=root)
+        verify("case-a-scale-active-recover", all_running)
+        scale_elapsed = round(time.monotonic() - started, 3)
+        deadline = None
+
+        # Every Missing checkout must settle to state == "missing" without pending/error.
+        def all_scale_missing_verified():
+            projs = projects_by_path()
+            for s_name, *_ in scale_specs:
+                entry = projs.get(str(fixtures[s_name]))
+                if not entry:
+                    return None
+                avail = entry.get("availability") or {}
+                if avail.get("state") != "missing":
+                    return None
+                if "project_verification_pending" in reason_codes(entry):
+                    return None
+            return projs
+
+        projs_after_scale = until("case-a-missing-settled", all_scale_missing_verified, 15)
+        for s_name, *_ in scale_specs:
+            entry = projs_after_scale[str(fixtures[s_name])]
+            avail = entry["availability"]
+            assert avail["state"] == "missing", f"{s_name}: expected missing, got {avail}"
+            assert avail.get("last_error") is None, f"{s_name}: unexpected error {avail.get('last_error')}"
+            assert "project_verification_pending" not in reason_codes(entry)
+            exp = scale_expected_policy[s_name]
+            assert bool(avail["always_on"]) == exp["always_on"], f"{s_name}: always_on mismatch"
+            assert bool(avail["paused"]) == exp["paused"], f"{s_name}: paused mismatch"
+
+        daemon_logs_text = "\n".join(p.read_text(errors="replace") for p in (data / "daemon").glob("launch-*.log"))
+        assert "checkout verification is busy" not in daemon_logs_text, \
+            "Found 'checkout verification is busy' in daemon logs during scale startup"
+        report["measurements"]["caseAScaleRecoverySeconds"] = scale_elapsed
+        check("case-a-scale-missing-verified",
+              totalCatalogInstances=len(catalog["instances"]),
+              missingCount=len(missing_instance_ids),
+              activeCount=len(active_instance_ids),
+              missingSortingBeforeEarliestActive=missing_before_earliest_active,
+              activeUuidPositions=active_positions_in_uuid_order,
+              recoverySeconds=scale_elapsed)
+
+        # ── Case B: FIFO-held checkout verification (saved & unsaved parity) ──
+        fixture("fifo-saved", saved=True, git_repo=True)
+        fixture("fifo-unsaved", saved=False, git_repo=True, track_draft=False)
+        verify("case-b-fixtures-ready", all_running + ["fifo-saved", "fifo-unsaved"])
+        for fifo_mode, fifo_name in (("saved", "fifo-saved"), ("unsaved", "fifo-unsaved")):
+            fifo_dir = fixtures[fifo_name]
+            marker_file = fifo_dir / ".git/locald/repository-id"
+            assert marker_file.is_file(), f"{fifo_name}: expected Git identity marker at {marker_file}"
+            saved_marker_bytes = marker_file.read_bytes()
+
+            bootout(f"case-b-{fifo_mode}-prepare")
+            stop(f"case-b-{fifo_mode}-prepare", binaries["candidate"])
+            marker_file.unlink()
+            os.mkfifo(marker_file)
+
+            unrelated_fast = ["saved-fast", "draft-running", "try-node"]
+            t0 = time.monotonic()
+            run(f"case-b-{fifo_mode}-up", [str(installed), "up"], cwd=root)
+
+            # Qualify FIFO actually blocks __verify-project AND unrelated apps recover BEFORE the 5s timeout.
+            def unrelated_ready_while_fifo_held():
+                states = app_states()
+                for uname in unrelated_fast:
+                    item = states.get(str(fixtures[uname]))
+                    if not item or get(item["url"]) != "fixture:" + uname + "\n":
+                        return None
+                projs = projects_by_path()
+                f_entry = projs.get(str(fifo_dir))
+                if not f_entry:
+                    return None
+                f_avail = f_entry.get("availability") or {}
+                if "project_verification_pending" not in reason_codes(f_entry):
+                    return None
+                if f_avail.get("last_error") is not None:
+                    raise RuntimeError(
+                        f"{fifo_name} failed early instead of blocking on FIFO: {f_avail.get('last_error')}"
+                    )
+                if str(fifo_dir) in states:
+                    raise RuntimeError(f"{fifo_name} started while FIFO held verification")
+                return states
+
+            until(f"case-b-{fifo_mode}-unrelated-before-timeout", unrelated_ready_while_fifo_held, 4.5)
+            unrelated_elapsed = round(time.monotonic() - t0, 3)
+
+            # Pause must succeed promptly while checkout verification is still held.
+            pause_start = time.monotonic()
+            run(f"case-b-{fifo_mode}-pause-while-pending", [str(installed), "stop"], 3, cwd=fifo_dir)
+            pause_elapsed = round(time.monotonic() - pause_start, 3)
+
+            # Wait for the 5s subprocess timeout to fire cleanly and reap __verify-project.
+            def fifo_timed_out():
+                projs = projects_by_path()
+                f_entry = projs.get(str(fifo_dir)) or {}
+                err = (f_entry.get("availability") or {}).get("last_error") or ""
+                if "timed out" in err.lower():
+                    return err
+                return None
+
+            timeout_error = until(f"case-b-{fifo_mode}-subprocess-timeout", fifo_timed_out, 10)
+            pgrep = run(f"case-b-{fifo_mode}-no-leaked-verifier",
+                        ["/usr/bin/pgrep", "-f", "__verify-project"], 5, required=False)
+            assert pgrep.returncode == 1, f"Leaked __verify-project process remained: {pgrep.stdout}"
+
+            # Replacement Git repo at the same path must NOT be adopted or clear Pause.
+            bootout(f"case-b-{fifo_mode}-replacement")
+            stop(f"case-b-{fifo_mode}-replacement", binaries["candidate"])
+            saved_hashes.pop(fifo_name, None)
+            backup_dir = root / (fifo_name + ".orig")
+            fifo_dir.rename(backup_dir)
+            fifo_dir.mkdir()
+            run(f"case-b-{fifo_mode}-replacement-git-init", ["/usr/bin/git", "init", "--quiet"], 10, cwd=fifo_dir)
+            run(f"case-b-{fifo_mode}-replacement-up", [str(installed), "up"], cwd=root)
+            verify(f"case-b-{fifo_mode}-replacement-unrelated-recover", all_running)
+            projs_rep = projects_by_path()
+            rep_entry = projs_rep[str(fifo_dir)]
+            assert "project_verification_pending" in reason_codes(rep_entry), \
+                f"{fifo_name}: replacement Git repo cleared pending unexpectedly: {rep_entry}"
+            assert str(fifo_dir) not in app_states(), f"{fifo_name}: replacement Git repo started"
+            assert not (fifo_dir / ".git/locald").exists(), \
+                f"{fifo_name}: locald wrote markers into unrelated replacement Git repo"
+
+            # Restore original checkout & regular marker; verify durable Pause held.
+            bootout(f"case-b-{fifo_mode}-restore")
+            stop(f"case-b-{fifo_mode}-restore", binaries["candidate"])
+            shutil.rmtree(fifo_dir)
+            backup_dir.rename(fifo_dir)
+            marker_file.unlink()
+            marker_file.write_bytes(saved_marker_bytes)
+            if fifo_mode == "saved":
+                saved_hashes[fifo_name] = sha(fifo_dir / "locald.toml")
+            run(f"case-b-{fifo_mode}-restore-up", [str(installed), "up"], cwd=root)
+            paused.add(fifo_name)
+            verify(f"case-b-{fifo_mode}-pause-survived", all_running)
+            restored_entry = projects_by_path()[str(fifo_dir)]
+            assert "project_verification_pending" not in reason_codes(restored_entry)
+            assert restored_entry["availability"]["state"] == "paused"
+            assert restored_entry["availability"]["paused"] is True
+
+            check(f"case-b-fifo-{fifo_mode}-verified",
+                  unrelatedRecoveredSeconds=unrelated_elapsed,
+                  pauseWhilePendingSeconds=pause_elapsed,
+                  timeoutError=timeout_error)
+
+        # ── Case C: Uncertain previous-process ownership (saved & unsaved) ────
+        fixture("uncertain-saved", saved=True)
+        fixture("uncertain-unsaved", saved=False, track_draft=False)
+        verify("case-c-fixtures-ready", all_running + ["uncertain-saved", "uncertain-unsaved"])
+        def live_state_entries_for_uncertain():
+            doc = json.loads((data / "state.json").read_text())
+            found = {}
+            for uname in ("uncertain-saved", "uncertain-unsaved"):
+                target_path = str(fixtures[uname])
+                matches = [s for s in doc.get("services", []) if s.get("path") == target_path]
+                if not matches:
+                    return None
+                found[uname] = matches[0]
+            return found
+
+        captured_entries = until("case-c-live-state-json", live_state_entries_for_uncertain, 5)
+
+        unowned_saved = subprocess.Popen(["/bin/sleep", "1800"], start_new_session=True)
+        unowned_unsaved = subprocess.Popen(["/bin/sleep", "1800"], start_new_session=True)
+        unowned_children.extend([unowned_saved, unowned_unsaved])
+
+        bootout("case-c-inject")
+        stop("case-c-inject", binaries["candidate"])
+        injected_services = []
+        for uname, proc in (("uncertain-saved", unowned_saved), ("uncertain-unsaved", unowned_unsaved)):
+            entry = dict(captured_entries[uname])
+            entry["pid"] = proc.pid
+            entry.pop("process_identity", None)
+            entry["status"] = "Running"
+            injected_services.append(entry)
+        (data / "state.json").write_text(json.dumps({"services": injected_services}, indent=2) + "\n")
+
+        run("case-c-up", [str(installed), "up"], cwd=root)
+        verify("case-c-unrelated-recover", all_running)
+        projs_c = projects_by_path()
+        states_c = app_states()
+        for uname, proc in (("uncertain-saved", unowned_saved), ("uncertain-unsaved", unowned_unsaved)):
+            upath = str(fixtures[uname])
+            assert upath not in states_c, f"{uname} started despite uncertain previous process"
+            uentry = projs_c[upath]
+            assert "project_verification_pending" in reason_codes(uentry), f"{uname} cleared pending"
+            uerr = (uentry.get("availability") or {}).get("last_error") or ""
+            assert uerr, f"{uname} missing retained ownership uncertainty error"
+            assert proc.poll() is None, f"Unowned child for {uname} (pid={proc.pid}) was signalled"
+
+        # Retained state.json must still keep both unowned PIDs even after unrelated apps persisted.
+        persisted_after_c = json.loads((data / "state.json").read_text())
+        persisted_pids = {s.get("pid") for s in persisted_after_c.get("services", [])}
+        assert unowned_saved.pid in persisted_pids and unowned_unsaved.pid in persisted_pids, \
+            f"Retained uncertain PIDs lost from state.json: {persisted_pids}"
+
+        # Pause must report uncertainty (non-zero), preserve unowned children, and record durable Pause.
+        for uname, proc in (("uncertain-saved", unowned_saved), ("uncertain-unsaved", unowned_unsaved)):
+            res = run(f"case-c-pause-{uname}", [str(installed), "stop"], 10,
+                      cwd=fixtures[uname], required=False)
+            assert res.returncode != 0, f"Pause on uncertain {uname} unexpectedly succeeded"
+            assert proc.poll() is None, f"Pause signalled unowned child for {uname}"
+
+        # Clear injected uncertain ownership & verify durable Pause took effect cleanly.
+        bootout("case-c-recover")
+        stop("case-c-recover", binaries["candidate"])
+        (data / "state.json").write_text(json.dumps({"services": []}, indent=2) + "\n")
+        for proc in (unowned_saved, unowned_unsaved):
+            proc.terminate()
+            proc.wait(timeout=3)
+        unowned_children.clear()
+        run("case-c-clean-up", [str(installed), "up"], cwd=root)
+        paused.add("uncertain-saved")
+        paused.add("uncertain-unsaved")
+        verify("case-c-durable-pause-after-clear", all_running)
+        check("case-c-uncertain-ownership-verified",
+              savedUnownedPid=unowned_saved.pid,
+              unsavedUnownedPid=unowned_unsaved.pid)
+
+        # ── Case D: Unresolved shared publication journal ─────────────────────
+        active_urls_before_d = {n: app_states()[str(fixtures[n])]["url"] for n in all_running}
+        bootout("case-d-journal")
+        stop("case-d-journal", binaries["candidate"])
+        catalog_sha_before = sha(data / "catalog.json")
+        pub_journal = data / "catalog-publication.json"
+        pub_journal.write_text('{"version": 1, "phase": "prepared", "rehearsal_unresolved": true}\n')
+        pub_journal_sha = sha(pub_journal)
+
+        blocked_up = run("case-d-blocked-up", [str(installed), "up"], 20, cwd=root, required=False)
+        assert blocked_up.returncode != 0, "Daemon unexpectedly started with unresolved publication journal"
+        assert sha(pub_journal) == pub_journal_sha, "Unresolved publication journal was modified"
+        assert sha(data / "catalog.json") == catalog_sha_before, "Catalog changed while journal unresolved"
+        for aname, aurl in active_urls_before_d.items():
+            try:
+                get(aurl)
+                raise AssertionError(f"App {aname} ({aurl}) was reachable despite unresolved publication journal")
+            except (RuntimeError, subprocess.SubprocessError):
+                pass
+        # Shutdown remains clean and releases locks while journal is unresolved.
+        run("case-d-shutdown-while-blocked", [str(installed), "server", "shutdown"], 10, required=False)
+        until("case-d-locks-released", released, 5)
+        pub_journal.unlink()
+        run("case-d-recover-up", [str(installed), "up"], cwd=root)
+        verify("case-d-recovered-after-journal-cleared", all_running)
+        check("case-d-publication-journal-verified", blockedExitCode=blocked_up.returncode)
+
+        # ── Final LaunchAgent state + Case G: Clean removal (`admin teardown`) ─
+        # Reload LaunchAgent + helper cleanly before testing full `admin teardown`.
+        bootout("before-teardown")
+        stop("before-teardown", binaries["candidate"])
+        install("before-teardown", "candidate")
+        verify("final-candidate-under-launch-agent", all_running)
         retain("final-candidate")
+        # Collect active PIDs before teardown so we verify teardown stopped all of them.
+        pre_teardown_pids = [s["pid"] for s in api("state") if s.get("pid")]
+        run("case-g-admin-teardown", ["/usr/bin/sudo", "-n", str(installed), "admin", "teardown"], 30)
+        agent_loaded = False
+        assert not plist.exists(), "LaunchAgent plist survived admin teardown"
+        assert not Path("/Library/PrivilegedHelperTools/com.locald.helper").exists(), \
+            "Privileged helper survived admin teardown"
+        assert not (data / "publisher-installation-v1.json").exists(), \
+            "Publisher installation record survived admin teardown"
+        assert not (data / "run/publisher-v1.sock").exists(), \
+            "Publisher socket survived admin teardown"
+        assert not Path("/tmp/locald.sock").exists(), \
+            "Command socket survived admin teardown"
+        td_obs = run("case-g-launchctl-check", ["/bin/launchctl", "print", service], 5, required=False)
+        assert td_obs.returncode != 0 and "Could not find service" in td_obs.stderr, \
+            f"LaunchAgent still loaded after teardown: {td_obs.stdout} {td_obs.stderr}"
+        until("case-g-teardown-quiesced",
+              lambda: released() and all(not alive(p) for p in pre_teardown_pids), 5)
+        assert sentinel.poll() is None, "Unrelated sentinel was killed by admin teardown"
+        check("case-g-admin-teardown-clean",
+              stoppedServicePids=pre_teardown_pids,
+              sentinelSurvived=True)
+
         report["status"] = "passed"
     except Exception as error:
         report["status"] = "failed"
@@ -526,6 +934,13 @@ def main():
             report["diagnosticError"] = str(diagnostic_error)
     finally:
         deadline = None
+        for proc in unowned_children:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         if setup_attempted:
             try:
                 # Setup may have bootstrapped the known trial agent before its
