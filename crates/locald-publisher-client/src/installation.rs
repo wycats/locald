@@ -644,6 +644,7 @@ fn collect_evidence(
 ) -> Result<Vec<InstallationEvidence>, InstallationError> {
     let mut paths = vec![
         context.command_socket_evidence.clone(),
+        context.data_dir.join("locald-agent.app"),
         context.data_dir.join("locald-agent"),
         context.data_dir.join(PUBLISHER_SOCKET_RELATIVE_PATH),
     ];
@@ -651,6 +652,7 @@ fn collect_evidence(
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = &context.home {
+            paths.push(home.join("Library/Application Support/locald/locald-agent.app"));
             paths.push(home.join("Library/Application Support/locald/locald-agent"));
             paths.push(home.join("Library/LaunchAgents/com.locald.agent.plist"));
         }
@@ -1225,6 +1227,22 @@ mod tests {
         assert!(matches!(
             probe_installation_with(&context, &discovery(&context)),
             Err(InstallationError::EvidenceInspection { .. })
+        ));
+    }
+
+    #[test]
+    fn agent_bundle_without_record_is_installation_evidence() {
+        let root = TempDir::new().expect("tempdir");
+        let context = context(&root);
+        let bundle = context.data_dir.join("locald-agent.app");
+        fs::create_dir_all(&bundle).expect("create agent bundle evidence");
+
+        let error = probe_installation_with(&context, &discovery(&context))
+            .expect_err("agent bundle without record must fail closed");
+        assert!(matches!(
+            error,
+            InstallationError::MissingRecord { evidence }
+                if evidence.contains(&InstallationEvidence::Path(bundle))
         ));
     }
 }
