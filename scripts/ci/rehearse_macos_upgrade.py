@@ -289,10 +289,16 @@ def main():
         nonlocal last_identity
         def ready():
             states = app_states()
+            projects = None if old else projects_by_path()
             for name in running:
-                item = states.get(str(fixtures[name]))
+                path = str(fixtures[name])
+                item = states.get(path)
                 if not item or get(item["url"]) != "fixture:" + name + "\n":
                     return False
+                if not old:
+                    avail = (projects.get(path) or {}).get("availability") or {}
+                    if avail.get("state") != "ready" or avail.get("last_error") is not None:
+                        return False
             return states
         states = until(label, ready, timeout)
         identity = json.loads(run(label + "-identity", [str(installed), "debug", "identity", "--json"],
