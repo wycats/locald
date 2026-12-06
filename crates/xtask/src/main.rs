@@ -17,6 +17,7 @@ mod docs;
 mod e2e;
 mod fast;
 mod fix;
+mod package_macos;
 mod sandbox;
 mod util;
 mod verify;
@@ -138,6 +139,29 @@ enum CiCommands {
         #[arg(default_value = "origin/main")]
         base: String,
     },
+    /// Stage and package verified macOS release artifacts
+    PackageMacos {
+        #[command(subcommand)]
+        command: PackageMacosCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackageMacosCommands {
+    /// Stage and record provenance of the smoke-tested macOS binary
+    Stage {
+        #[arg(long)]
+        binary: PathBuf,
+        #[arg(long)]
+        stage: PathBuf,
+    },
+    /// Package a staged macOS binary into a tarball with SHA256SUMS
+    Package {
+        #[arg(long)]
+        stage: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -236,6 +260,14 @@ fn main() -> Result<()> {
             } => ci::watch(&sh, run_id, branch, workflow, interval)?,
             CiCommands::Logs { watch } => ci::logs(&sh, watch)?,
             CiCommands::Tripwire { base } => ci::tripwire(&sh, base)?,
+            CiCommands::PackageMacos { command } => match command {
+                PackageMacosCommands::Stage { binary, stage } => {
+                    package_macos::stage_binary(&binary, &stage)?
+                }
+                PackageMacosCommands::Package { stage, output } => {
+                    package_macos::package_binary(&stage, &output)?
+                }
+            },
         },
         Commands::Sandbox { command } => match command {
             SandboxCommands::Run { sandbox, args } => sandbox::run(&sh, sandbox, args)?,

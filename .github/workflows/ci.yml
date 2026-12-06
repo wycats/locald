@@ -81,7 +81,6 @@ jobs:
               - 'clippy.toml'
               - 'rust-toolchain*'
               - '.cargo/**'
-              - 'scripts/ci/**'
               - '.github/workflows/**'
             web:
               - 'locald-dashboard/**'
@@ -465,10 +464,6 @@ jobs:
         if: ${{ steps.gate.outputs.run != 'true' }}
         run: echo "No Rust or embedded dashboard/docs changes; skipping macOS build."
 
-      - name: Test artifact packaging contract
-        if: ${{ steps.gate.outputs.run == 'true' }}
-        run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py'
-
       - name: Install Rust
         if: ${{ steps.gate.outputs.run == 'true' }}
         uses: dtolnay/rust-toolchain@stable
@@ -478,6 +473,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "ci-${{ runner.os }}"
+
+      - name: Test artifact packaging contract
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        run: cargo test --locked -p xtask
 
       - name: Cache built embedded UI assets
         if: ${{ steps.gate.outputs.run == 'true' }}
@@ -568,7 +567,7 @@ jobs:
 
       - name: Preserve smoke-tested stable binary
         if: ${{ steps.gate.outputs.run == 'true' }}
-        run: python3 scripts/ci/package_macos.py stage --binary target/release/locald --stage "$RUNNER_TEMP/locald-macos-stable"
+        run: cargo run --locked -p xtask -- ci package-macos stage --binary target/release/locald --stage "$RUNNER_TEMP/locald-macos-stable"
 
       - name: Run unit tests (stable features)
         if: ${{ steps.gate.outputs.run == 'true' }}
@@ -599,7 +598,7 @@ jobs:
 
       - name: Package verified macOS binary
         if: ${{ steps.gate.outputs.run == 'true' }}
-        run: python3 scripts/ci/package_macos.py package --stage "$RUNNER_TEMP/locald-macos-stable" --output "$RUNNER_TEMP/locald-macos-artifact"
+        run: cargo run --locked -p xtask -- ci package-macos package --stage "$RUNNER_TEMP/locald-macos-stable" --output "$RUNNER_TEMP/locald-macos-artifact"
 
       - name: Upload verified macOS binary
         if: ${{ steps.gate.outputs.run == 'true' }}
