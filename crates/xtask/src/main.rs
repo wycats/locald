@@ -3,8 +3,10 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use xshell::Shell;
 
+mod agent_bundle;
 mod assets;
 mod check;
 mod ci;
@@ -84,6 +86,33 @@ enum Commands {
     },
     /// Run coverage
     Coverage,
+    /// Assemble and pack locald-agent.app for signed macOS releases
+    AgentBundle {
+        #[command(subcommand)]
+        command: AgentBundleCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentBundleCommands {
+    /// Assemble an unsigned locald-agent.app bundle directory
+    Assemble {
+        #[arg(long)]
+        binary: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        build_version: Option<String>,
+    },
+    /// Pack a signed/stapled locald-agent.app directory into a deterministic tar archive
+    Pack {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -216,6 +245,15 @@ fn main() -> Result<()> {
             DevCommands::Install => dev::install(&sh)?,
         },
         Commands::Coverage => coverage::run(&sh)?,
+        Commands::AgentBundle { command } => match command {
+            AgentBundleCommands::Assemble {
+                binary,
+                output,
+                version,
+                build_version,
+            } => agent_bundle::assemble(&binary, &output, &version, build_version.as_deref())?,
+            AgentBundleCommands::Pack { bundle, output } => agent_bundle::pack(&bundle, &output)?,
+        },
     }
 
     Ok(())

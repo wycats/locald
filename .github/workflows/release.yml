@@ -287,7 +287,7 @@ jobs:
           pass1_dir="$RUNNER_TEMP/pass1"
           mkdir -p "$pass1_dir"
 
-          python3 scripts/ci/package_agent_bundle.py assemble \
+          cargo run --locked -p xtask -- agent-bundle assemble \
             --binary "$agent_bin" \
             --output "$pass1_dir/locald-agent.app" \
             --version "${GITHUB_REF_NAME#v}"
@@ -323,7 +323,7 @@ jobs:
             --issuer "$APPLE_NOTARY_ISSUER_ID" \
             --wait
 
-          python3 scripts/ci/package_agent_bundle.py pack \
+          cargo run --locked -p xtask -- agent-bundle pack \
             --bundle "$pass1_dir/locald-agent.app" \
             --output "$pass1_dir/locald-agent.app.tar"
 
