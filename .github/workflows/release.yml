@@ -13,10 +13,31 @@ permissions:
 
 jobs:
   # ==========================================================================
+  # Verify tag matches crates/locald-cli/Cargo.toml package version
+  # ==========================================================================
+  verify-tag:
+    name: Verify Release Tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert git tag matches crates/locald-cli/Cargo.toml
+        run: |
+          set -euo pipefail
+          pkg_version="$(grep -E '^version = ' crates/locald-cli/Cargo.toml | head -n 1 | cut -d '"' -f 2)"
+          expected_tag="v${pkg_version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "Error: pushed tag '${GITHUB_REF_NAME}' does not match crates/locald-cli/Cargo.toml version '${expected_tag}'." >&2
+            exit 1
+          fi
+          echo "Verified release tag ${GITHUB_REF_NAME} matches crates/locald-cli/Cargo.toml."
+
+  # ==========================================================================
   # Build Linux binaries (x86_64 and ARM64)
   # ==========================================================================
   build-linux:
     name: Build Linux (${{ matrix.target }})
+    needs: [verify-tag]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -90,11 +111,287 @@ jobs:
             ${{ matrix.artifact_name }}.tar.gz.sha256
 
   # ==========================================================================
+  # Build, sign, and notarize macOS binaries (ARM64 and x86_64)
+  # ==========================================================================
+  build-macos:
+    name: Build macOS (${{ matrix.target }})
+    needs: [verify-tag]
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            artifact_name: locald-macos-aarch64
+            expected_arch: arm64
+            cross: false
+          - target: x86_64-apple-darwin
+            artifact_name: locald-macos-x86_64
+            expected_arch: x86_64
+            cross: true
+    steps:
+      - name: Fail closed if Apple signing/notarization secrets are missing
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var in \
+            APPLE_DEVELOPER_ID_CERT_P12 \
+            APPLE_DEVELOPER_ID_CERT_PASSWORD \
+            APPLE_NOTARY_KEY_P8 \
+            APPLE_NOTARY_KEY_ID \
+            APPLE_NOTARY_ISSUER_ID; do
+            if [ -z "${!var:-}" ]; then
+              echo "Error: required release secret ${var} is not configured." >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ runner.os }}-${{ matrix.target }}"
+
+      - name: Cache built embedded UI assets
+        id: ui-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            locald-dashboard/build
+            locald-docs/dist
+          key: embedded-ui-v1-${{ hashFiles('locald-dashboard/**', 'locald-docs/**', 'docs/design/**', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+
+      - name: Refresh cached embedded UI timestamps
+        if: ${{ steps.ui-cache.outputs.cache-hit == 'true' }}
+        run: find locald-dashboard/build locald-docs/dist -type f -exec touch {} +
+
+      - name: Setup Node.js
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "25"
+
+      - name: Install pnpm
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: pnpm/action-setup@v2
+        with:
+          version: 10
+
+      - name: Get pnpm store directory
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        id: pnpm-store
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-store-macos-${{ hashFiles('locald-dashboard/pnpm-lock.yaml', 'locald-docs/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-macos-
+
+      - name: Build embedded UI assets
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm -C locald-dashboard install --frozen-lockfile
+          pnpm -C locald-dashboard build
+          pnpm -C locald-docs install --frozen-lockfile
+          pnpm -C locald-docs build
+
+      - name: Configure ephemeral signing Keychain and notary key
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/locald-signing.keychain-db"
+          CERT_P12_PATH="$RUNNER_TEMP/cert.p12"
+          NOTARY_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$CERT_P12_PATH"
+          chmod 600 "$CERT_P12_PATH"
+
+          if printf '%s' "$APPLE_NOTARY_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$APPLE_NOTARY_KEY_P8" > "$NOTARY_KEY_PATH"
+          else
+            printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$NOTARY_KEY_PATH"
+          fi
+          chmod 600 "$NOTARY_KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_P12_PATH" \
+            -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$KEYCHAIN_PASS" \
+            "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/Developer ID Application:/ { print $2; exit }')"
+          if [ -z "$SIGN_IDENTITY" ]; then
+            echo "Error: no Developer ID Application identity found in imported certificate." >&2
+            exit 1
+          fi
+
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
+          echo "SIGN_IDENTITY=$SIGN_IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Pass 1 - Build, sign, notarize, and pack locald-agent.app and locald-helper
+        env:
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p locald-agent -p locald-helper --target ${{ matrix.target }}
+
+          agent_bin="target/${{ matrix.target }}/release/locald-agent"
+          helper_bin="target/${{ matrix.target }}/release/locald-helper"
+
+          if [ "$(/usr/bin/lipo -archs "$agent_bin")" != "${{ matrix.expected_arch }}" ]; then
+            echo "Error: expected ${{ matrix.expected_arch }} for $agent_bin" >&2
+            exit 1
+          fi
+          if [ "$(/usr/bin/lipo -archs "$helper_bin")" != "${{ matrix.expected_arch }}" ]; then
+            echo "Error: expected ${{ matrix.expected_arch }} for $helper_bin" >&2
+            exit 1
+          fi
+
+          pass1_dir="$RUNNER_TEMP/pass1"
+          mkdir -p "$pass1_dir"
+
+          cargo run --locked -p xtask -- agent-bundle assemble \
+            --binary "$agent_bin" \
+            --output "$pass1_dir/locald-agent.app" \
+            --version "${GITHUB_REF_NAME#v}"
+          cp "$helper_bin" "$pass1_dir/locald-helper"
+          chmod 755 "$pass1_dir/locald-helper"
+
+          codesign --force --deep --options runtime --timestamp \
+            --keychain "$KEYCHAIN_PATH" \
+            --sign "$SIGN_IDENTITY" \
+            "$pass1_dir/locald-agent.app"
+          codesign --verify --deep --strict --verbose=2 "$pass1_dir/locald-agent.app"
+
+          codesign --force --options runtime --timestamp \
+            --identifier com.locald.helper \
+            --keychain "$KEYCHAIN_PATH" \
+            --sign "$SIGN_IDENTITY" \
+            "$pass1_dir/locald-helper"
+          codesign --verify --deep --strict --verbose=2 "$pass1_dir/locald-helper"
+
+          ditto -c -k --keepParent "$pass1_dir/locald-agent.app" "$pass1_dir/locald-agent.app.zip"
+          xcrun notarytool submit "$pass1_dir/locald-agent.app.zip" \
+            --key "$NOTARY_KEY_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait
+          xcrun stapler staple "$pass1_dir/locald-agent.app"
+          xcrun stapler validate "$pass1_dir/locald-agent.app"
+
+          ditto -c -k "$pass1_dir/locald-helper" "$pass1_dir/locald-helper.zip"
+          xcrun notarytool submit "$pass1_dir/locald-helper.zip" \
+            --key "$NOTARY_KEY_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait
+
+          cargo run --locked -p xtask -- agent-bundle pack \
+            --bundle "$pass1_dir/locald-agent.app" \
+            --output "$pass1_dir/locald-agent.app.tar"
+
+      - name: Pass 2 - Build, sign, notarize, and package locald
+        env:
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          pass1_dir="$RUNNER_TEMP/pass1"
+          export LOCALD_PREBUILT_AGENT_BUNDLE="$pass1_dir/locald-agent.app.tar"
+          export LOCALD_PREBUILT_SIGNED_HELPER_PATH="$pass1_dir/locald-helper"
+
+          cargo build --locked --release -p locald-cli --bin locald --features channel-stable --target ${{ matrix.target }}
+
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/locald" dist/locald
+          chmod 755 dist/locald
+
+          if [ "$(/usr/bin/lipo -archs dist/locald)" != "${{ matrix.expected_arch }}" ]; then
+            echo "Error: expected ${{ matrix.expected_arch }} for dist/locald" >&2
+            exit 1
+          fi
+
+          codesign --force --options runtime --timestamp \
+            --identifier com.locald.locald \
+            --keychain "$KEYCHAIN_PATH" \
+            --sign "$SIGN_IDENTITY" \
+            dist/locald
+          codesign --verify --deep --strict --verbose=2 dist/locald
+
+          if [ "${{ matrix.cross }}" != "true" ]; then
+            ./dist/locald --version
+            ./dist/locald --help
+          fi
+
+          ditto -c -k dist/locald "$RUNNER_TEMP/locald-notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/locald-notarize.zip" \
+            --key "$NOTARY_KEY_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait
+
+          tar -czvf "${{ matrix.artifact_name }}.tar.gz" -C dist locald
+          shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.artifact_name }}.tar.gz
+            ${{ matrix.artifact_name }}.tar.gz.sha256
+
+      - name: Clean up ephemeral signing credentials
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "${KEYCHAIN_PATH}" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "$RUNNER_TEMP/notary-key.p8" "$RUNNER_TEMP/cert.p12"
+
+  # ==========================================================================
   # Create GitHub Release
   # ==========================================================================
   create-release:
     name: Create Release
-    needs: [build-linux]
+    needs: [verify-tag, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -122,12 +419,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: locald ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             ## Installation
 
-            ### Quick install (Linux)
+            ### Quick install (macOS & Linux)
             ```bash
             curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
+            sudo ~/.local/bin/locald admin setup
+            ```
+            Then start using `locald` in any project:
+            ```bash
+            cd your-project
+            locald try 'pnpm dev --port "$PORT"'
             ```
 
             ### Using cargo-binstall
@@ -136,8 +440,14 @@ jobs:
             ```
 
             ### Manual download
-            Download the appropriate binary for your platform below, extract, and run:
+            Download the appropriate archive for your platform below, extract, and run:
             ```bash
+            # macOS (Apple Silicon / Intel)
+            tar -xzf locald-macos-aarch64.tar.gz
+            install -m 755 locald ~/.local/bin/locald
+            sudo ~/.local/bin/locald admin setup
+
+            # Linux
             tar -xzf locald-linux-x86_64.tar.gz
             sudo install -m 755 locald /usr/local/bin/
             sudo install -m 4755 locald-shim /usr/local/bin/

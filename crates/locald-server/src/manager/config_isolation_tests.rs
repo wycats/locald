@@ -252,14 +252,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
 
     let missing_git_path = root.join("missing-always-on-git");
     std::fs::create_dir(&missing_git_path).unwrap();
-    assert!(
-        std::process::Command::new("/usr/bin/git")
-            .args(["init", "--quiet"])
-            .current_dir(&missing_git_path)
-            .status()
-            .unwrap()
-            .success()
-    );
+    super::git(&missing_git_path, &["init", "--quiet"]);
     write_availability_worker_config(
         &missing_git_path,
         "missing-always-on-git",
@@ -456,14 +449,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         &["web"],
     );
     std::fs::create_dir(&missing_git_path).unwrap();
-    assert!(
-        std::process::Command::new("/usr/bin/git")
-            .args(["init", "--quiet"])
-            .current_dir(&missing_git_path)
-            .status()
-            .unwrap()
-            .success()
-    );
+    super::git(&missing_git_path, &["init", "--quiet"]);
     write_availability_worker_config(
         &missing_git_path,
         "missing-always-on-git",
@@ -545,14 +531,7 @@ async fn shutdown_clears_config_watchers_and_ignores_late_reloads() {
     let root = std::fs::canonicalize(directory.path()).expect("canonicalize watcher root");
     let path = root.join("watched-git");
     std::fs::create_dir(&path).unwrap();
-    assert!(
-        std::process::Command::new("/usr/bin/git")
-            .args(["init", "--quiet"])
-            .current_dir(&path)
-            .status()
-            .unwrap()
-            .success()
-    );
+    super::git(&path, &["init", "--quiet"]);
     write_availability_worker_config(&path, "watched-git", "watched-git.localhost", &["web"]);
 
     let mut manager = unregistered_availability_manager(&root);
@@ -573,14 +552,7 @@ async fn shutdown_clears_config_watchers_and_ignores_late_reloads() {
 
     std::fs::remove_dir_all(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    assert!(
-        std::process::Command::new("/usr/bin/git")
-            .args(["init", "--quiet"])
-            .current_dir(&path)
-            .status()
-            .unwrap()
-            .success()
-    );
+    super::git(&path, &["init", "--quiet"]);
     write_availability_worker_config(&path, "watched-git", "watched-git.localhost", &["web"]);
 
     manager.reload_config(path.clone()).await.unwrap();

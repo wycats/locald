@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const AGENT_LABEL: &str = "com.locald.agent";
-const AGENT_BYTES: &[u8] = include_bytes!(env!("LOCALD_EMBEDDED_AGENT_PATH"));
+pub(crate) const AGENT_BUNDLE_BYTES: &[u8] =
+    include_bytes!(env!("LOCALD_EMBEDDED_AGENT_BUNDLE_PATH"));
 const HELPER_BYTES: &[u8] = include_bytes!(env!("LOCALD_EMBEDDED_HELPER_PATH"));
 const DAEMON_QUIESCENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const DAEMON_QUIESCENCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
@@ -41,7 +42,9 @@ struct SetupOwner {
 #[derive(Debug, Clone)]
 struct InstallationPaths {
     certs: PathBuf,
-    agent: PathBuf,
+    agent_bundle: PathBuf,
+    agent_executable: PathBuf,
+    legacy_agent_binary: PathBuf,
     launch_agent: PathBuf,
     publisher_installation: PathBuf,
     daemon: PathBuf,
@@ -63,9 +66,14 @@ impl InstallationPaths {
             .join("Library")
             .join("Application Support")
             .join("locald");
+        let agent_bundle = data.join(locald_utils::agent::AGENT_BUNDLE_NAME);
+        let agent_executable = agent_bundle.join(locald_utils::agent::AGENT_EXECUTABLE_REL_PATH);
+        let legacy_agent_binary = data.join(locald_utils::agent::AGENT_LEGACY_BINARY_NAME);
         Self {
             certs: data.join("certs"),
-            agent: data.join("locald-agent"),
+            agent_bundle,
+            agent_executable,
+            legacy_agent_binary,
             launch_agent: owner
                 .home
                 .join("Library/LaunchAgents/com.locald.agent.plist"),
@@ -207,14 +215,14 @@ pub(super) struct MacOsTeardownTransaction {
 }
 
 impl MacOsTeardownTransaction {
-    /// Remove the owner-controlled menu bar agent binary while daemon restart
-    /// remains fenced.
+    /// Remove the owner-controlled menu bar agent bundle and any legacy bare
+    /// agent binary while daemon restart remains fenced.
     pub(super) fn remove_agent_binary(&self) -> Result<()> {
-        let path = self
-            .owner
-            .home
-            .join("Library/Application Support/locald/locald-agent");
-        remove_owner_regular_file(&self.owner, &path, "menu bar agent")
+        let data = self.owner.home.join("Library/Application Support/locald");
+        let bundle_path = data.join(locald_utils::agent::AGENT_BUNDLE_NAME);
+        let legacy_path = data.join(locald_utils::agent::AGENT_LEGACY_BINARY_NAME);
+        remove_owner_directory_tree(&self.owner, &bundle_path, "menu bar agent bundle")?;
+        remove_owner_regular_file(&self.owner, &legacy_path, "legacy menu bar agent")
     }
 
     /// Remove the authoritative record last and complete the transaction.
@@ -614,7 +622,7 @@ pub fn run_setup() -> Result<()> {
     run_setup_with(
         &owner,
         &paths,
-        AGENT_BYTES,
+        AGENT_BUNDLE_BYTES,
         HELPER_BYTES,
         &authority,
         &SystemPlatform,
@@ -636,7 +644,7 @@ pub fn run_setup() -> Result<()> {
 fn run_setup_with(
     owner: &SetupOwner,
     paths: &InstallationPaths,
-    agent_bytes: &[u8],
+    agent_bundle_bytes: &[u8],
     helper_bytes: &[u8],
     authority: &HelperAuthority,
     platform: &impl SetupPlatform,
@@ -654,21 +662,30 @@ fn run_setup_with(
         .context("could not remove redundant .localhost hosts-file entries")?;
 
     let agent_directory = ensure_directory(
-        paths.agent.parent().context("agent path has no parent")?,
+        paths
+            .agent_bundle
+            .parent()
+            .context("agent bundle path has no parent")?,
         owner.uid,
         owner.gid,
         0o700,
     )
     .context("could not repair the locald application-support directory")?;
-    atomic_install_file_at(
+    atomic_install_agent_bundle_at(
         &agent_directory,
-        &paths.agent,
-        agent_bytes,
-        0o755,
+        &paths.agent_bundle,
+        agent_bundle_bytes,
         owner.uid,
         owner.gid,
     )
-    .context("could not install the embedded menu bar agent")?;
+    .context("could not install the embedded menu bar agent bundle")?;
+    remove_owner_regular_file_at(
+        &agent_directory,
+        &paths.legacy_agent_binary,
+        owner.uid,
+        "legacy menu bar agent",
+    )
+    .context("could not remove the legacy standalone menu bar agent")?;
     let launch_agent_directory = ensure_directory(
         paths
             .launch_agent
@@ -679,7 +696,7 @@ fn run_setup_with(
         0o755,
     )
     .context("could not repair the user's LaunchAgents directory")?;
-    let plist = render_launch_agent_plist(&paths.agent, &paths.daemon);
+    let plist = render_launch_agent_plist(&paths.agent_executable, &paths.daemon);
     atomic_install_file_at(
         &launch_agent_directory,
         &paths.launch_agent,
@@ -844,14 +861,13 @@ fn collect_report_for(caller: ReportCaller, _verbose: bool) -> Result<DoctorRepo
                 &mut problems,
                 "macos.agent.binary",
                 "Embedded menu bar agent is installed with exact integrity",
-                validate_file(
-                    &paths.agent,
-                    AGENT_BYTES,
+                locald_utils::agent::verify_bundle_integrity(
+                    &paths.agent_bundle,
+                    AGENT_BUNDLE_BYTES,
                     owner_result
                         .as_ref()
                         .ok()
                         .map(|owner| (owner.uid, owner.gid)),
-                    0o755,
                 ),
             );
             push_check(
@@ -1204,7 +1220,7 @@ fn validate_launch_agent(
     paths: &InstallationPaths,
     owner: Option<(u32, u32)>,
 ) -> Result<()> {
-    let expected = render_launch_agent_plist(&paths.agent, &paths.daemon);
+    let expected = render_launch_agent_plist(&paths.agent_executable, &paths.daemon);
     validate_file(path, expected.as_bytes(), owner, 0o644)
         .context("LaunchAgent plist does not target the installed components")
 }
@@ -1662,18 +1678,6 @@ fn remove_owner_regular_file(owner: &SetupOwner, path: &Path, role: &str) -> Res
     let Some(directory) = open_existing_directory(parent)? else {
         return Ok(());
     };
-    let name = path
-        .file_name()
-        .context("publisher installation record has no file name")?;
-    let metadata =
-        match nix::sys::stat::fstatat(&directory, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
-            Ok(metadata) => metadata,
-            Err(nix::errno::Errno::ENOENT) => return Ok(()),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not inspect {} safely", path.display()));
-            }
-        };
     let directory_metadata = nix::sys::stat::fstat(&directory)
         .with_context(|| format!("could not inspect {}", parent.display()))?;
     anyhow::ensure!(
@@ -1683,17 +1687,439 @@ fn remove_owner_regular_file(owner: &SetupOwner, path: &Path, role: &str) -> Res
         "{role} directory at {} is not owned by the setup user",
         parent.display()
     );
+    remove_owner_regular_file_at(&directory, path, owner.uid, role)
+}
+
+fn remove_owner_regular_file_at(
+    directory: &OwnedFd,
+    path: &Path,
+    owner_uid: u32,
+    role: &str,
+) -> Result<()> {
+    let name = path
+        .file_name()
+        .with_context(|| format!("{role} has no file name"))?;
+    let metadata =
+        match nix::sys::stat::fstatat(directory, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(metadata) => metadata,
+            Err(nix::errno::Errno::ENOENT) => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not inspect {} safely", path.display()));
+            }
+        };
     anyhow::ensure!(
         nix::sys::stat::SFlag::from_bits_truncate(metadata.st_mode)
             == nix::sys::stat::SFlag::S_IFREG
-            && metadata.st_uid == owner.uid,
+            && metadata.st_uid == owner_uid,
         "{role} at {} is not an owner-controlled regular file",
         path.display()
     );
-    nix::unistd::unlinkat(&directory, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
+    nix::unistd::unlinkat(directory, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
         .with_context(|| format!("could not remove {} safely", path.display()))?;
-    nix::unistd::fsync(&directory)
+    nix::unistd::fsync(directory)
         .with_context(|| format!("could not synchronize removal of {}", path.display()))
+}
+
+fn remove_owner_directory_tree(owner: &SetupOwner, path: &Path, role: &str) -> Result<()> {
+    use std::os::fd::AsFd;
+
+    let parent = path
+        .parent()
+        .with_context(|| format!("{role} has no parent"))?;
+    let Some(directory) = open_existing_directory(parent)? else {
+        return Ok(());
+    };
+    let directory_metadata = nix::sys::stat::fstat(&directory)
+        .with_context(|| format!("could not inspect {}", parent.display()))?;
+    anyhow::ensure!(
+        nix::sys::stat::SFlag::from_bits_truncate(directory_metadata.st_mode)
+            == nix::sys::stat::SFlag::S_IFDIR
+            && directory_metadata.st_uid == owner.uid,
+        "{role} directory at {} is not owned by the setup user",
+        parent.display()
+    );
+    let name = path
+        .file_name()
+        .with_context(|| format!("{role} has no directory name"))?;
+    remove_dir_tree_at(directory.as_fd(), name, owner.uid, role)
+}
+
+fn remove_dir_tree_at(
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+    owner_uid: u32,
+    role: &str,
+) -> Result<()> {
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let metadata =
+        match nix::sys::stat::fstatat(parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(metadata) => metadata,
+            Err(nix::errno::Errno::ENOENT) => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "could not inspect {role} `{}` safely",
+                        Path::new(name).display()
+                    )
+                });
+            }
+        };
+    anyhow::ensure!(
+        nix::sys::stat::SFlag::from_bits_truncate(metadata.st_mode)
+            == nix::sys::stat::SFlag::S_IFDIR
+            && metadata.st_uid == owner_uid,
+        "{role} `{}` is not an owner-controlled directory",
+        Path::new(name).display()
+    );
+
+    let flags = nix::fcntl::OFlag::O_RDONLY
+        | nix::fcntl::OFlag::O_DIRECTORY
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_CLOEXEC;
+    let fd = nix::fcntl::openat(parent, name, flags, nix::sys::stat::Mode::empty())
+        .with_context(|| format!("could not open {role} `{}`", Path::new(name).display()))?;
+    let opened = nix::sys::stat::fstat(&fd).with_context(|| {
+        format!(
+            "could not verify opened {role} `{}`",
+            Path::new(name).display()
+        )
+    })?;
+    anyhow::ensure!(
+        opened.st_dev == metadata.st_dev
+            && opened.st_ino == metadata.st_ino
+            && opened.st_uid == owner_uid,
+        "{role} `{}` changed while opening safely",
+        Path::new(name).display()
+    );
+
+    let mut dir = nix::dir::Dir::from_fd(fd)
+        .with_context(|| format!("could not read {role} `{}`", Path::new(name).display()))?;
+    let mut children = Vec::new();
+    for entry in dir.iter() {
+        let entry = entry
+            .with_context(|| format!("could not iterate {role} `{}`", Path::new(name).display()))?;
+        let raw_name = entry.file_name().to_bytes();
+        if raw_name == b"." || raw_name == b".." {
+            continue;
+        }
+        children.push(std::ffi::OsStr::from_bytes(raw_name).to_os_string());
+    }
+
+    for child in children {
+        let child_meta = nix::sys::stat::fstatat(
+            dir.as_fd(),
+            child.as_os_str(),
+            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .with_context(|| {
+            format!(
+                "could not inspect `{}` inside {role}",
+                child.to_string_lossy()
+            )
+        })?;
+        let kind = nix::sys::stat::SFlag::from_bits_truncate(child_meta.st_mode);
+        if kind == nix::sys::stat::SFlag::S_IFDIR {
+            remove_dir_tree_at(dir.as_fd(), child.as_os_str(), owner_uid, role)?;
+        } else if kind == nix::sys::stat::SFlag::S_IFREG {
+            anyhow::ensure!(
+                child_meta.st_uid == owner_uid,
+                "`{}` inside {role} is not owned by the setup user",
+                child.to_string_lossy()
+            );
+            nix::unistd::unlinkat(
+                dir.as_fd(),
+                child.as_os_str(),
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            )
+            .with_context(|| {
+                format!(
+                    "could not remove `{}` inside {role}",
+                    child.to_string_lossy()
+                )
+            })?;
+        } else {
+            anyhow::bail!(
+                "`{}` inside {role} is not a regular file or directory",
+                child.to_string_lossy()
+            );
+        }
+    }
+
+    nix::unistd::fsync(dir.as_fd()).with_context(|| {
+        format!(
+            "could not synchronize {role} `{}`",
+            Path::new(name).display()
+        )
+    })?;
+    drop(dir);
+
+    nix::unistd::unlinkat(parent, name, nix::unistd::UnlinkatFlags::RemoveDir)
+        .with_context(|| format!("could not remove {role} `{}`", Path::new(name).display()))?;
+    nix::unistd::fsync(parent).with_context(|| format!("could not synchronize removal of {role}"))
+}
+
+fn renameat_swap(directory: &OwnedFd, from_name: &str, to_name: &std::ffi::OsStr) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = std::ffi::CString::new(from_name).context("staging bundle name contains NUL")?;
+    let to =
+        std::ffi::CString::new(to_name.as_bytes()).context("target bundle name contains NUL")?;
+    // SAFETY: `directory` stays open and valid for the duration of `renameatx_np`,
+    // and both `from` and `to` are valid NUL-terminated C strings.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        libc::renameatx_np(
+            directory.as_raw_fd(),
+            from.as_ptr(),
+            directory.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "could not atomically swap `{from_name}` and `{}`",
+                Path::new(to_name).display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn open_or_descend_bundle_parent(
+    staging_fd: std::os::fd::BorrowedFd<'_>,
+    rel_path: &Path,
+) -> Result<(OwnedFd, std::ffi::OsString)> {
+    use std::os::fd::AsFd;
+
+    let mut components: Vec<_> = rel_path.components().collect();
+    let Some(std::path::Component::Normal(leaf)) = components.pop() else {
+        anyhow::bail!(
+            "bundle entry path missing leaf name: {}",
+            rel_path.display()
+        );
+    };
+    let flags = nix::fcntl::OFlag::O_RDONLY
+        | nix::fcntl::OFlag::O_DIRECTORY
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_CLOEXEC;
+    let mut current = staging_fd
+        .try_clone_to_owned()
+        .context("could not duplicate staging bundle directory handle")?;
+    for component in components {
+        let std::path::Component::Normal(part) = component else {
+            anyhow::bail!(
+                "unsupported path component in bundle entry: {}",
+                rel_path.display()
+            );
+        };
+        current = nix::fcntl::openat(current.as_fd(), part, flags, nix::sys::stat::Mode::empty())
+            .with_context(|| {
+            format!(
+                "could not open bundle parent directory for {}",
+                rel_path.display()
+            )
+        })?;
+    }
+    Ok((current, leaf.to_os_string()))
+}
+
+fn atomic_install_agent_bundle_at(
+    directory: &OwnedFd,
+    bundle_path: &Path,
+    bundle_tar_bytes: &[u8],
+    uid: u32,
+    gid: u32,
+) -> Result<()> {
+    use locald_utils::agent::BundleEntryKind;
+    use std::os::fd::AsFd;
+
+    let entries = locald_utils::agent::parse_bundle_tar(bundle_tar_bytes)
+        .context("invalid embedded menu bar agent bundle archive")?;
+    let bundle_name = bundle_path
+        .file_name()
+        .context("agent bundle path has no directory name")?;
+
+    let existing = match nix::sys::stat::fstatat(
+        directory,
+        bundle_name,
+        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                nix::sys::stat::SFlag::from_bits_truncate(metadata.st_mode)
+                    == nix::sys::stat::SFlag::S_IFDIR,
+                "installation path is not a directory: {}",
+                bundle_path.display()
+            );
+            true
+        }
+        Err(nix::errno::Errno::ENOENT) => false,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("could not inspect {} safely", bundle_path.display()));
+        }
+    };
+
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let staging = format!(
+        ".{}.tmp.{}.{}",
+        bundle_name.to_string_lossy(),
+        std::process::id(),
+        sequence
+    );
+    nix::sys::stat::mkdirat(
+        directory,
+        staging.as_str(),
+        nix::sys::stat::Mode::from_bits_truncate(0o700),
+    )
+    .with_context(|| {
+        format!(
+            "could not create temporary bundle for {}",
+            bundle_path.display()
+        )
+    })?;
+
+    let mut swapped = false;
+    let result = (|| -> Result<()> {
+        let dir_flags = nix::fcntl::OFlag::O_RDONLY
+            | nix::fcntl::OFlag::O_DIRECTORY
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC;
+        let staging_fd = nix::fcntl::openat(
+            directory,
+            staging.as_str(),
+            dir_flags,
+            nix::sys::stat::Mode::empty(),
+        )
+        .with_context(|| {
+            format!(
+                "could not open staging bundle directory for {}",
+                bundle_path.display()
+            )
+        })?;
+        nix::sys::stat::fchmod(&staging_fd, nix::sys::stat::Mode::from_bits_truncate(0o755))?;
+        nix::unistd::fchown(
+            &staging_fd,
+            Some(nix::unistd::Uid::from_raw(uid)),
+            Some(nix::unistd::Gid::from_raw(gid)),
+        )?;
+
+        for entry in &entries {
+            let (parent_fd, leaf) = open_or_descend_bundle_parent(staging_fd.as_fd(), &entry.path)?;
+            match &entry.kind {
+                BundleEntryKind::Directory { mode } => {
+                    nix::sys::stat::mkdirat(
+                        &parent_fd,
+                        leaf.as_os_str(),
+                        nix::sys::stat::Mode::from_bits_truncate(0o700),
+                    )
+                    .with_context(|| {
+                        format!("could not create bundle directory {}", entry.path.display())
+                    })?;
+                    let child_fd = nix::fcntl::openat(
+                        &parent_fd,
+                        leaf.as_os_str(),
+                        dir_flags,
+                        nix::sys::stat::Mode::empty(),
+                    )?;
+                    let mode_bits =
+                        u16::try_from(*mode).context("bundle directory mode is out of range")?;
+                    nix::sys::stat::fchmod(
+                        &child_fd,
+                        nix::sys::stat::Mode::from_bits_truncate(mode_bits),
+                    )?;
+                    nix::unistd::fchown(
+                        &child_fd,
+                        Some(nix::unistd::Uid::from_raw(uid)),
+                        Some(nix::unistd::Gid::from_raw(gid)),
+                    )?;
+                    nix::unistd::fsync(&parent_fd)?;
+                }
+                BundleEntryKind::File { mode, bytes } => {
+                    let file_fd = nix::fcntl::openat(
+                        &parent_fd,
+                        leaf.as_os_str(),
+                        nix::fcntl::OFlag::O_WRONLY
+                            | nix::fcntl::OFlag::O_CREAT
+                            | nix::fcntl::OFlag::O_EXCL
+                            | nix::fcntl::OFlag::O_NOFOLLOW
+                            | nix::fcntl::OFlag::O_CLOEXEC,
+                        nix::sys::stat::Mode::from_bits_truncate(0o600),
+                    )
+                    .with_context(|| {
+                        format!("could not create bundle file {}", entry.path.display())
+                    })?;
+                    let mut file = File::from(file_fd);
+                    file.write_all(bytes)?;
+                    file.set_permissions(std::fs::Permissions::from_mode(*mode))?;
+                    nix::unistd::fchown(
+                        &file,
+                        Some(nix::unistd::Uid::from_raw(uid)),
+                        Some(nix::unistd::Gid::from_raw(gid)),
+                    )?;
+                    file.sync_all()?;
+                    nix::unistd::fsync(&parent_fd)?;
+                }
+            }
+        }
+
+        nix::unistd::fsync(&staging_fd)?;
+        drop(staging_fd);
+
+        if existing {
+            renameat_swap(directory, staging.as_str(), bundle_name)?;
+            swapped = true;
+            nix::unistd::fsync(directory)
+                .with_context(|| format!("could not synchronize {}", bundle_path.display()))?;
+            remove_dir_tree_at(
+                directory.as_fd(),
+                std::ffi::OsStr::new(staging.as_str()),
+                uid,
+                "previous menu bar agent bundle",
+            )?;
+        } else {
+            nix::fcntl::renameat(directory, staging.as_str(), directory, bundle_name)
+                .with_context(|| format!("could not publish {}", bundle_path.display()))?;
+            swapped = true;
+            nix::unistd::fsync(directory)
+                .with_context(|| format!("could not synchronize {}", bundle_path.display()))?;
+        }
+        Ok(())
+    })();
+
+    if result.is_err() && !swapped {
+        let _ = remove_dir_tree_at(
+            directory.as_fd(),
+            std::ffi::OsStr::new(staging.as_str()),
+            uid,
+            "staging menu bar agent bundle",
+        );
+    }
+    result
+}
+
+/// Atomically install `locald-agent.app` for the current user (cleaning up any
+/// legacy bare `locald-agent` file).
+pub(crate) fn install_agent_bundle_for_current_user(bundle_tar_bytes: &[u8]) -> Result<()> {
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let bundle_path = locald_utils::agent::agent_bundle_path()?;
+    let parent = bundle_path
+        .parent()
+        .context("agent bundle path has no parent directory")?;
+    let directory = ensure_directory(parent, uid, gid, 0o700)
+        .context("could not repair the locald application-support directory")?;
+    atomic_install_agent_bundle_at(&directory, &bundle_path, bundle_tar_bytes, uid, gid)
+        .context("could not install the embedded menu bar agent bundle")?;
+    let legacy_path = parent.join(locald_utils::agent::AGENT_LEGACY_BINARY_NAME);
+    remove_owner_regular_file_at(&directory, &legacy_path, uid, "legacy menu bar agent")
+        .context("could not remove the legacy standalone menu bar agent")
 }
 
 #[cfg(test)]
@@ -1758,6 +2184,30 @@ mod tests {
         fn probe_helper(&self) -> Result<()> {
             self.record("probe")
         }
+    }
+
+    fn sample_bundle_tar(plist: &[u8], agent: &[u8]) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join(locald_utils::agent::AGENT_BUNDLE_NAME);
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(bundle.join("Contents/Resources")).unwrap();
+        for dir_path in [
+            bundle.clone(),
+            bundle.join("Contents"),
+            bundle.join("Contents/MacOS"),
+            bundle.join("Contents/Resources"),
+        ] {
+            std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let plist_path = bundle.join(locald_utils::agent::AGENT_INFO_PLIST_REL_PATH);
+        std::fs::write(&plist_path, plist).unwrap();
+        std::fs::set_permissions(&plist_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exe_path = bundle.join(locald_utils::agent::AGENT_EXECUTABLE_REL_PATH);
+        std::fs::write(&exe_path, agent).unwrap();
+        std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        locald_utils::agent::pack_bundle_tar(&bundle).unwrap()
     }
 
     fn fixture() -> (
@@ -1907,29 +2357,37 @@ mod tests {
     fn repair_transaction_is_atomic_idempotent_and_replaces_stale_components() {
         let (_root, owner, paths, authority) = fixture();
         let platform = RecordingPlatform::default();
+        let bundle_v1 = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
 
         run_setup_with(
             &owner,
             &paths,
-            b"agent-v1",
+            &bundle_v1,
             b"helper-v1",
             &authority,
             &platform,
         )
         .unwrap();
-        std::fs::write(&paths.agent, b"stale").unwrap();
+        std::fs::write(&paths.legacy_agent_binary, b"legacy").unwrap();
         std::fs::write(&paths.publisher_installation, b"stale").unwrap();
         run_setup_with(
             &owner,
             &paths,
-            b"agent-v1",
+            &bundle_v1,
             b"helper-v1",
             &authority,
             &platform,
         )
         .unwrap();
 
-        assert_eq!(std::fs::read(&paths.agent).unwrap(), b"agent-v1");
+        locald_utils::agent::verify_bundle_integrity(
+            &paths.agent_bundle,
+            &bundle_v1,
+            Some((owner.uid, owner.gid)),
+        )
+        .unwrap();
+        assert!(!paths.legacy_agent_binary.exists());
+        assert_eq!(std::fs::read(&paths.agent_executable).unwrap(), b"agent-v1");
         assert_eq!(
             serde_json::from_slice::<InstallationRecord>(
                 &std::fs::read(&paths.publisher_installation).unwrap()
@@ -1962,7 +2420,7 @@ mod tests {
             owner.gid
         );
         assert_eq!(
-            std::fs::metadata(&paths.agent).unwrap().mode() & 0o7777,
+            std::fs::metadata(&paths.agent_executable).unwrap().mode() & 0o7777,
             0o755
         );
         assert_eq!(
@@ -1997,11 +2455,12 @@ mod tests {
             fail_at: vec!["trust"],
             ..RecordingPlatform::default()
         };
+        let bundle_v1 = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
 
         let error = run_setup_with(
             &owner,
             &paths,
-            b"agent-v1",
+            &bundle_v1,
             b"helper-v1",
             &authority,
             &platform,
@@ -2017,7 +2476,7 @@ mod tests {
             .unwrap(),
             InstallationRecord::v1().unwrap()
         );
-        assert!(!paths.agent.exists());
+        assert!(!paths.agent_bundle.exists());
         assert!(!paths.launch_agent.exists());
     }
 
@@ -2223,11 +2682,12 @@ mod tests {
             fail_at: vec!["hosts-cleanup"],
             ..RecordingPlatform::default()
         };
+        let bundle_v1 = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
 
         let error = run_setup_with(
             &owner,
             &paths,
-            b"agent-v1",
+            &bundle_v1,
             b"helper-v1",
             &authority,
             &platform,
@@ -2242,7 +2702,7 @@ mod tests {
             platform.calls.lock().unwrap().as_slice(),
             ["trust", "hosts-cleanup"]
         );
-        assert!(!paths.agent.exists());
+        assert!(!paths.agent_bundle.exists());
         assert!(!paths.launch_agent.exists());
     }
 
@@ -2253,11 +2713,12 @@ mod tests {
             fail_at: vec!["helper"],
             ..RecordingPlatform::default()
         };
+        let bundle_v1 = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
 
         let error = run_setup_with(
             &owner,
             &paths,
-            b"agent-v1",
+            &bundle_v1,
             b"helper-v1",
             &authority,
             &platform,
@@ -2278,7 +2739,8 @@ mod tests {
                 "agent"
             ]
         );
-        assert!(paths.agent.exists());
+        assert!(paths.agent_bundle.exists());
+        assert!(paths.agent_executable.exists());
         assert!(paths.launch_agent.exists());
     }
 
@@ -2289,11 +2751,12 @@ mod tests {
             fail_at: vec!["helper", "agent"],
             ..RecordingPlatform::default()
         };
+        let bundle_v1 = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
 
         let error = run_setup_with(
             &owner,
             &paths,
-            b"agent-v1",
+            &bundle_v1,
             b"helper-v1",
             &authority,
             &platform,
@@ -2843,5 +3306,187 @@ mod tests {
                 .iter()
                 .all(|problem| problem.status == Status::Skip)
         );
+    }
+
+    #[test]
+    fn atomic_bundle_install_creates_swaps_and_removes_legacy_binary() {
+        let (_root, owner, paths, _authority) = fixture();
+        let parent = paths.agent_bundle.parent().unwrap();
+        let dir_fd = ensure_directory(parent, owner.uid, owner.gid, 0o700).unwrap();
+        std::fs::write(&paths.legacy_agent_binary, b"legacy binary").unwrap();
+
+        let bundle_v1 = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
+        atomic_install_agent_bundle_at(
+            &dir_fd,
+            &paths.agent_bundle,
+            &bundle_v1,
+            owner.uid,
+            owner.gid,
+        )
+        .expect("fresh bundle install");
+        remove_owner_regular_file_at(
+            &dir_fd,
+            &paths.legacy_agent_binary,
+            owner.uid,
+            "legacy menu bar agent",
+        )
+        .expect("legacy agent removal");
+
+        assert!(!paths.legacy_agent_binary.exists());
+        locald_utils::agent::verify_bundle_integrity(
+            &paths.agent_bundle,
+            &bundle_v1,
+            Some((owner.uid, owner.gid)),
+        )
+        .unwrap();
+
+        let bundle_v2 = sample_bundle_tar(b"<plist>v2</plist>", b"agent-v2");
+        atomic_install_agent_bundle_at(
+            &dir_fd,
+            &paths.agent_bundle,
+            &bundle_v2,
+            owner.uid,
+            owner.gid,
+        )
+        .expect("atomic swap to v2");
+        locald_utils::agent::verify_bundle_integrity(
+            &paths.agent_bundle,
+            &bundle_v2,
+            Some((owner.uid, owner.gid)),
+        )
+        .unwrap();
+
+        // Ensure no staging temp directories were left behind.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+    }
+
+    #[test]
+    fn atomic_bundle_install_remains_anchored_after_parent_path_swap() {
+        let (root, owner, _paths, _authority) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let parent = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Library/Application Support/locald");
+        let dir_fd = ensure_directory(&parent, owner.uid, owner.gid, 0o700).unwrap();
+        let anchored = root.path().canonicalize().unwrap().join("anchored-locald");
+        std::fs::rename(&parent, &anchored).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &parent).unwrap();
+        let apparent_bundle = parent.join(locald_utils::agent::AGENT_BUNDLE_NAME);
+        let bundle_v1 = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
+
+        atomic_install_agent_bundle_at(&dir_fd, &apparent_bundle, &bundle_v1, owner.uid, owner.gid)
+            .expect("publish bundle through anchored directory descriptor");
+
+        assert!(
+            anchored
+                .join(locald_utils::agent::AGENT_BUNDLE_NAME)
+                .exists()
+        );
+        assert!(
+            !outside
+                .path()
+                .join(locald_utils::agent::AGENT_BUNDLE_NAME)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn bundle_doctor_check_detects_tampering_and_extra_files() {
+        let (_root, owner, paths, _authority) = fixture();
+        let parent = paths.agent_bundle.parent().unwrap();
+        let dir_fd = ensure_directory(parent, owner.uid, owner.gid, 0o700).unwrap();
+        let bundle_tar = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
+        atomic_install_agent_bundle_at(
+            &dir_fd,
+            &paths.agent_bundle,
+            &bundle_tar,
+            owner.uid,
+            owner.gid,
+        )
+        .unwrap();
+
+        locald_utils::agent::verify_bundle_integrity(
+            &paths.agent_bundle,
+            &bundle_tar,
+            Some((owner.uid, owner.gid)),
+        )
+        .unwrap();
+
+        let extra = paths.agent_bundle.join("Contents/rogue");
+        std::fs::write(&extra, b"rogue").unwrap();
+        assert!(
+            locald_utils::agent::verify_bundle_integrity(
+                &paths.agent_bundle,
+                &bundle_tar,
+                Some((owner.uid, owner.gid)),
+            )
+            .is_err()
+        );
+        std::fs::remove_file(extra).unwrap();
+
+        std::fs::write(&paths.agent_executable, b"tampered").unwrap();
+        assert!(
+            locald_utils::agent::verify_bundle_integrity(
+                &paths.agent_bundle,
+                &bundle_tar,
+                Some((owner.uid, owner.gid)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn launch_agent_plist_targets_bundle_executable() {
+        let (_root, owner, paths, _authority) = fixture();
+        let plist_contents = render_launch_agent_plist(&paths.agent_executable, &paths.daemon);
+        let dir_fd = ensure_directory(
+            paths.launch_agent.parent().unwrap(),
+            owner.uid,
+            owner.gid,
+            0o755,
+        )
+        .unwrap();
+        atomic_install_file_at(
+            &dir_fd,
+            &paths.launch_agent,
+            plist_contents.as_bytes(),
+            0o644,
+            owner.uid,
+            owner.gid,
+        )
+        .unwrap();
+        assert!(plist_contents.contains("locald-agent.app/Contents/MacOS/locald-agent"));
+        validate_launch_agent(&paths.launch_agent, &paths, Some((owner.uid, owner.gid))).unwrap();
+    }
+
+    #[test]
+    fn teardown_removes_agent_bundle_and_legacy_binary() {
+        let (root, owner, paths, _authority) = fixture();
+        let parent = paths.agent_bundle.parent().unwrap();
+        let dir_fd = ensure_directory(parent, owner.uid, owner.gid, 0o700).unwrap();
+        let bundle_tar = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
+        atomic_install_agent_bundle_at(
+            &dir_fd,
+            &paths.agent_bundle,
+            &bundle_tar,
+            owner.uid,
+            owner.gid,
+        )
+        .unwrap();
+        std::fs::write(&paths.legacy_agent_binary, b"legacy").unwrap();
+
+        teardown_transaction(&root, &owner)
+            .remove_agent_binary()
+            .expect("teardown removes bundle and legacy binary");
+
+        assert!(!paths.agent_bundle.exists());
+        assert!(!paths.legacy_agent_binary.exists());
     }
 }

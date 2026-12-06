@@ -1,9 +1,11 @@
 #![allow(clippy::expect_used)]
 #![allow(missing_docs)]
 #![allow(clippy::disallowed_methods)]
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 fn prebuilt_binary(env_var: &str) -> Option<PathBuf> {
@@ -129,6 +131,222 @@ fn build_embedded_release(
     }
 }
 
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn render_agent_info_plist(short_version: &str, bundle_version: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.locald.agent</string>
+    <key>CFBundleExecutable</key>
+    <string>locald-agent</string>
+    <key>CFBundleName</key>
+    <string>locald</string>
+    <key>CFBundleDisplayName</key>
+    <string>locald</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{}</string>
+    <key>CFBundleVersion</key>
+    <string>{}</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>locald reads project configuration and runs local development services for projects stored in your Documents folder.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>locald reads project configuration and runs local development services for projects stored on your Desktop.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>locald reads project configuration and runs local development services for projects stored in your Downloads folder.</string>
+</dict>
+</plist>
+"#,
+        escape_xml(short_version),
+        escape_xml(bundle_version),
+    )
+}
+
+#[cfg(unix)]
+fn normalized_file_mode(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    if meta.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+#[cfg(not(unix))]
+const fn normalized_file_mode(_meta: &fs::Metadata) -> u32 {
+    0o644
+}
+
+enum TarEntry {
+    Dir(u32),
+    File(u32, Vec<u8>),
+}
+
+fn collect_bundle_entries(abs_dir: &Path, rel_dir: &Path, out: &mut BTreeMap<PathBuf, TarEntry>) {
+    for entry in fs::read_dir(abs_dir).expect("Failed to read locald-agent.app directory") {
+        let entry = entry.expect("Failed to read locald-agent.app directory entry");
+        let name = entry.file_name();
+        let abs_path = entry.path();
+        let rel_path = rel_dir.join(&name);
+        let meta = fs::symlink_metadata(&abs_path)
+            .expect("Failed to inspect locald-agent.app entry metadata");
+
+        assert!(
+            !meta.file_type().is_symlink(),
+            "Symlinks are not permitted inside locald-agent.app: {}",
+            abs_path.display()
+        );
+        if meta.is_dir() {
+            out.insert(rel_path.clone(), TarEntry::Dir(0o755));
+            collect_bundle_entries(&abs_path, &rel_path, out);
+        } else {
+            assert!(
+                meta.is_file(),
+                "Unsupported file type inside locald-agent.app: {}",
+                abs_path.display()
+            );
+            let mode = normalized_file_mode(&meta);
+            let bytes = fs::read(&abs_path).expect("Failed to read locald-agent.app entry bytes");
+            out.insert(rel_path, TarEntry::File(mode, bytes));
+        }
+    }
+}
+
+fn pack_deterministic_bundle_tar(bundle_dir: &Path, archive_path: &Path) {
+    let mut entries = BTreeMap::new();
+    collect_bundle_entries(bundle_dir, Path::new(""), &mut entries);
+
+    let mut builder = tar::Builder::new(Vec::new());
+    for (rel_path, entry) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header
+            .set_username("")
+            .expect("Failed to clear tar username");
+        header
+            .set_groupname("")
+            .expect("Failed to clear tar groupname");
+
+        match entry {
+            TarEntry::Dir(mode) => {
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(mode);
+                header.set_size(0);
+                builder
+                    .append_data(&mut header, &rel_path, std::io::empty())
+                    .expect("Failed to append directory entry to agent bundle tar");
+            }
+            TarEntry::File(mode, bytes) => {
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(mode);
+                header.set_size(bytes.len() as u64);
+                builder
+                    .append_data(&mut header, &rel_path, bytes.as_slice())
+                    .expect("Failed to append file entry to agent bundle tar");
+            }
+        }
+    }
+
+    let tar_bytes = builder
+        .into_inner()
+        .expect("Failed to finalize deterministic agent bundle tar");
+    fs::write(archive_path, tar_bytes).expect("Failed to write locald-agent.app.tar");
+}
+
+fn validate_prebuilt_bundle_tar(archive_path: &Path) {
+    let file = fs::File::open(archive_path).expect("Failed to open LOCALD_PREBUILT_AGENT_BUNDLE");
+    let mut archive = tar::Archive::new(file);
+    let mut has_info_plist = false;
+    let mut has_executable = false;
+
+    for raw_entry in archive
+        .entries()
+        .expect("Failed to read LOCALD_PREBUILT_AGENT_BUNDLE tar entries")
+    {
+        let entry = raw_entry.expect("Failed to inspect entry in LOCALD_PREBUILT_AGENT_BUNDLE");
+        let entry_type = entry.header().entry_type();
+        assert!(
+            matches!(
+                entry_type,
+                tar::EntryType::Directory | tar::EntryType::Regular
+            ),
+            "LOCALD_PREBUILT_AGENT_BUNDLE contains unsupported entry type {entry_type:?}"
+        );
+        let path = entry
+            .path()
+            .expect("Failed to decode entry path in LOCALD_PREBUILT_AGENT_BUNDLE")
+            .into_owned();
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => normalized.push(part),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    println!(
+                        "cargo:error=LOCALD_PREBUILT_AGENT_BUNDLE contains unsafe path: {}",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        if entry_type == tar::EntryType::Regular {
+            if normalized == Path::new("Contents/Info.plist") {
+                has_info_plist = true;
+            } else if normalized == Path::new("Contents/MacOS/locald-agent") {
+                let mode = entry
+                    .header()
+                    .mode()
+                    .expect("Failed to read executable mode in LOCALD_PREBUILT_AGENT_BUNDLE")
+                    & 0o7777;
+                assert!(
+                    mode & 0o111 != 0,
+                    "LOCALD_PREBUILT_AGENT_BUNDLE Contents/MacOS/locald-agent is not executable"
+                );
+                has_executable = true;
+            }
+        }
+    }
+
+    assert!(
+        has_info_plist,
+        "LOCALD_PREBUILT_AGENT_BUNDLE is missing Contents/Info.plist"
+    );
+    assert!(
+        has_executable,
+        "LOCALD_PREBUILT_AGENT_BUNDLE is missing Contents/MacOS/locald-agent"
+    );
+}
+
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .expect("Failed to set permissions inside locald-agent.app");
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_path: &Path, _mode: u32) {}
+
 fn main() {
     let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION not set");
 
@@ -143,6 +361,22 @@ fn main() {
         "stable"
     };
     println!("cargo:rustc-env=LOCALD_CHANNEL={channel}");
+
+    // Build version string with channel suffix for non-stable.
+    // Format: 0.1.0 (stable), 0.1.0-beta, 0.1.0-nightly.1735567200
+    let full_version = match channel {
+        "beta" => format!("{version}-beta"),
+        "nightly" => {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("Time went backwards")
+                .as_secs();
+            format!("{version}-nightly.{timestamp}")
+        }
+        // "stable" and any unexpected value use the base version.
+        _ => version.clone(),
+    };
+    println!("cargo:rustc-env=LOCALD_BUILD_VERSION={full_version}");
 
     // Re-run if Cargo.toml or CLI sources change.
     println!("cargo:rerun-if-changed=Cargo.toml");
@@ -195,7 +429,7 @@ fn main() {
         );
     }
 
-    // Build or embed locald-agent and locald-helper when targeting macOS.
+    // Build or embed locald-agent.app and locald-helper when targeting macOS.
     if target_os == "macos" {
         let agent_dir = PathBuf::from("../locald-agent");
         let agent_toml = agent_dir.join("Cargo.toml");
@@ -204,83 +438,116 @@ fn main() {
         let agent_version = read_manifest_version(&agent_toml);
         println!("cargo:rustc-env=LOCALD_EXPECTED_AGENT_VERSION={agent_version}");
 
-        let agent_bin = resolve_embedded_release(
-            &EmbeddedBinarySpec {
-                prebuilt_env_var: "LOCALD_PREBUILT_AGENT_PATH",
-                manifest_dir: &agent_dir,
-                target_dir_name: "agent-target",
-                binary_name: "locald-agent",
-                fallback_rerun_paths: &[
-                    "../locald-agent/src",
-                    "../locald-core/src",
-                    "../locald-core/Cargo.toml",
-                ],
+        let agent_bundle_tar = prebuilt_binary("LOCALD_PREBUILT_AGENT_BUNDLE").map_or_else(
+            || {
+                let agent_bin = resolve_embedded_release(
+                    &EmbeddedBinarySpec {
+                        prebuilt_env_var: "LOCALD_PREBUILT_AGENT_PATH",
+                        manifest_dir: &agent_dir,
+                        target_dir_name: "agent-target",
+                        binary_name: "locald-agent",
+                        fallback_rerun_paths: &[
+                            "../locald-agent/src",
+                            "../locald-core/src",
+                            "../locald-core/Cargo.toml",
+                        ],
+                    },
+                    &out_dir,
+                    &target,
+                    &host,
+                );
+
+                let bundle_dir = out_dir.join("locald-agent.app");
+                if bundle_dir.exists() {
+                    fs::remove_dir_all(&bundle_dir)
+                        .expect("Failed to clean stale locald-agent.app staging dir");
+                }
+                let contents_dir = bundle_dir.join("Contents");
+                let macos_dir = contents_dir.join("MacOS");
+                let resources_dir = contents_dir.join("Resources");
+                fs::create_dir_all(&macos_dir)
+                    .expect("Failed to create locald-agent.app Contents/MacOS");
+                fs::create_dir_all(&resources_dir)
+                    .expect("Failed to create locald-agent.app Contents/Resources");
+
+                let info_plist_path = contents_dir.join("Info.plist");
+                let mut info_file = fs::File::create(&info_plist_path)
+                    .expect("Failed to create locald-agent.app Contents/Info.plist");
+                info_file
+                    .write_all(render_agent_info_plist(&version, &full_version).as_bytes())
+                    .expect("Failed to write locald-agent.app Contents/Info.plist");
+                set_file_mode(&info_plist_path, 0o644);
+
+                let bundle_executable = macos_dir.join("locald-agent");
+                fs::copy(&agent_bin, &bundle_executable)
+                    .expect("Failed to copy locald-agent into locald-agent.app");
+                set_file_mode(&bundle_executable, 0o755);
+
+                let sign_status = Command::new("codesign")
+                    .args(["-s", "-", "--deep", "-f"])
+                    .arg(&bundle_dir)
+                    .status()
+                    .expect("Failed to run codesign for locald-agent.app");
+                assert!(sign_status.success(), "Failed to codesign locald-agent.app");
+
+                let archive_path = out_dir.join("locald-agent.app.tar");
+                pack_deterministic_bundle_tar(&bundle_dir, &archive_path);
+                archive_path
             },
-            &out_dir,
-            &target,
-            &host,
+            |prebuilt_bundle| {
+                validate_prebuilt_bundle_tar(&prebuilt_bundle);
+                prebuilt_bundle
+            },
         );
+
         println!(
-            "cargo:rustc-env=LOCALD_EMBEDDED_AGENT_PATH={}",
-            agent_bin.display()
+            "cargo:rustc-env=LOCALD_EMBEDDED_AGENT_BUNDLE_PATH={}",
+            agent_bundle_tar.display()
         );
 
-        let helper_dir = PathBuf::from("../locald-helper");
-        let helper_source = resolve_embedded_release(
-            &EmbeddedBinarySpec {
-                prebuilt_env_var: "LOCALD_PREBUILT_HELPER_PATH",
-                manifest_dir: &helper_dir,
-                target_dir_name: "helper-target",
-                binary_name: "locald-helper",
-                fallback_rerun_paths: &[
-                    "../locald-helper/src",
-                    "../locald-helper/Cargo.toml",
-                    "../locald-helper-protocol/src",
-                    "../locald-helper-protocol/Cargo.toml",
-                    "../locald-hosts/src",
-                    "../locald-hosts/Cargo.toml",
-                    "../../vendor/xpc-connection/src",
-                    "../../vendor/xpc-connection/Cargo.toml",
-                ],
-            },
-            &out_dir,
-            &target,
-            &host,
-        );
+        let embedded_helper =
+            prebuilt_binary("LOCALD_PREBUILT_SIGNED_HELPER_PATH").unwrap_or_else(|| {
+                let helper_dir = PathBuf::from("../locald-helper");
+                let helper_source = resolve_embedded_release(
+                    &EmbeddedBinarySpec {
+                        prebuilt_env_var: "LOCALD_PREBUILT_HELPER_PATH",
+                        manifest_dir: &helper_dir,
+                        target_dir_name: "helper-target",
+                        binary_name: "locald-helper",
+                        fallback_rerun_paths: &[
+                            "../locald-helper/src",
+                            "../locald-helper/Cargo.toml",
+                            "../locald-helper-protocol/src",
+                            "../locald-helper-protocol/Cargo.toml",
+                            "../locald-hosts/src",
+                            "../locald-hosts/Cargo.toml",
+                            "../../vendor/xpc-connection/src",
+                            "../../vendor/xpc-connection/Cargo.toml",
+                        ],
+                    },
+                    &out_dir,
+                    &target,
+                    &host,
+                );
 
-        // Stage a copy in OUT_DIR before ad-hoc signing so we never mutate the
-        // prebuilt/cached source binary's mtime or signature in place.
-        let staged_helper = out_dir.join("locald-helper");
-        fs::copy(&helper_source, &staged_helper)
-            .expect("Failed to copy locald-helper into OUT_DIR for codesigning");
+                // Stage a copy in OUT_DIR before ad-hoc signing so we never mutate the
+                // prebuilt/cached source binary's mtime or signature in place.
+                let staged_helper = out_dir.join("locald-helper");
+                fs::copy(&helper_source, &staged_helper)
+                    .expect("Failed to copy locald-helper into OUT_DIR for codesigning");
 
-        let sign_status = Command::new("codesign")
-            .args(["-s", "-", "-f"])
-            .arg(&staged_helper)
-            .status()
-            .expect("Failed to run codesign");
-        assert!(sign_status.success(), "Failed to codesign locald-helper");
+                let sign_status = Command::new("codesign")
+                    .args(["-s", "-", "-f"])
+                    .arg(&staged_helper)
+                    .status()
+                    .expect("Failed to run codesign");
+                assert!(sign_status.success(), "Failed to codesign locald-helper");
+                staged_helper
+            });
 
         println!(
             "cargo:rustc-env=LOCALD_EMBEDDED_HELPER_PATH={}",
-            staged_helper.display()
+            embedded_helper.display()
         );
     }
-
-    // Build version string with channel suffix for non-stable.
-    // Format: 0.1.0 (stable), 0.1.0-beta, 0.1.0-nightly.1735567200
-    let full_version = match channel {
-        "beta" => format!("{version}-beta"),
-        "nightly" => {
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Time went backwards")
-                .as_secs();
-            format!("{version}-nightly.{timestamp}")
-        }
-        // "stable" and any unexpected value use the base version.
-        _ => version,
-    };
-
-    println!("cargo:rustc-env=LOCALD_BUILD_VERSION={full_version}");
 }

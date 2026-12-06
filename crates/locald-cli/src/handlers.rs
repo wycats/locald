@@ -1570,26 +1570,26 @@ pub fn run(cli: Cli) -> CliResult<()> {
                             ));
                         }
 
-                        // Verify agent binary integrity and auto-update if outdated.
+                        // Verify agent bundle integrity and auto-update if missing or outdated.
                         {
-                            const AGENT_BYTES: &[u8] =
-                                include_bytes!(env!("LOCALD_EMBEDDED_AGENT_PATH"));
-
-                            let agent_path = locald_utils::agent::agent_path()?;
-                            match locald_utils::agent::verify_integrity(&agent_path, AGENT_BYTES) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    eprintln!("{} Agent binary outdated, updating...", style::WARN);
-                                    // Stop the running agent before overwriting the binary.
-                                    #[allow(clippy::disallowed_methods)]
-                                    let _ = std::process::Command::new("launchctl")
-                                        .args(["stop", "com.locald.agent"])
-                                        .output();
-                                    locald_utils::agent::install(&agent_path, AGENT_BYTES)?;
-                                }
-                                Err(e) => {
-                                    eprintln!("{} Failed to verify agent: {e}", style::WARN);
-                                }
+                            let bundle_path = locald_utils::agent::agent_bundle_path()?;
+                            if let Err(reason) = locald_utils::agent::verify_bundle_integrity(
+                                &bundle_path,
+                                crate::macos_setup::AGENT_BUNDLE_BYTES,
+                                None,
+                            ) {
+                                eprintln!(
+                                    "{} Agent bundle outdated ({reason}), updating...",
+                                    style::WARN
+                                );
+                                // Stop the running agent before swapping the bundle.
+                                #[allow(clippy::disallowed_methods)]
+                                let _ = std::process::Command::new("launchctl")
+                                    .args(["stop", "com.locald.agent"])
+                                    .output();
+                                crate::macos_setup::install_agent_bundle_for_current_user(
+                                    crate::macos_setup::AGENT_BUNDLE_BYTES,
+                                )?;
                             }
                         }
 

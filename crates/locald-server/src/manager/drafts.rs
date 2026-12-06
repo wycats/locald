@@ -350,14 +350,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
                 let original = project(dir.path());
                 let path = dir.path().join(name);
                 std::fs::rename(original, &path).unwrap();
-                assert!(
-                    std::process::Command::new("/usr/bin/git")
-                        .args(["init", "--quiet"])
-                        .current_dir(&path)
-                        .status()
-                        .unwrap()
-                        .success()
-                );
+                crate::manager::tests::git(&path, &["init", "--quiet"]);
                 paths.push(path.canonicalize().unwrap());
             }
             let pm = manager(dir.path(), false).await;
@@ -489,14 +482,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             let catalog_before = restored.registry.lock().await.clone();
             std::fs::rename(&paths[0], dir.path().join("retired-checkout")).unwrap();
             std::fs::create_dir(&paths[0]).unwrap();
-            assert!(
-                std::process::Command::new("/usr/bin/git")
-                    .args(["init", "--quiet"])
-                    .current_dir(&paths[0])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            crate::manager::tests::git(&paths[0], &["init", "--quiet"]);
             let replacement = Registry::discover(paths[0].clone()).await.unwrap();
             assert_ne!(replacement.git_project_instance_id(), Some(waiting));
             resume.notify_one();

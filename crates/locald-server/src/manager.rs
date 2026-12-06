@@ -34179,7 +34179,7 @@ command = "unused-by-test-factory"
             .collect()
     }
 
-    fn git(current_dir: &Path, arguments: &[&str]) {
+    pub(super) fn git(current_dir: &Path, arguments: &[&str]) {
         let mut command = Command::new("git");
         command.args(arguments).current_dir(current_dir);
         for variable in [
