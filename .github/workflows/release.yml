@@ -72,6 +72,58 @@ jobs:
           restore-keys: |
             cargo-release-${{ matrix.target }}-
 
+      - name: Cache built embedded UI assets
+        id: ui-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            locald-dashboard/build
+            locald-docs/dist
+          key: embedded-ui-v1-${{ hashFiles('locald-dashboard/**', 'locald-docs/**', 'docs/design/**', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+
+      - name: Refresh cached embedded UI timestamps
+        if: ${{ steps.ui-cache.outputs.cache-hit == 'true' }}
+        run: find locald-dashboard/build locald-docs/dist -type f -exec touch {} +
+
+      - name: Setup Node.js
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "25"
+
+      - name: Install pnpm
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: pnpm/action-setup@v2
+        with:
+          version: 10
+
+      - name: Get pnpm store directory
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        id: pnpm-store
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-store-linux-${{ hashFiles('locald-dashboard/pnpm-lock.yaml', 'locald-docs/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-linux-
+
+      - name: Build embedded UI assets
+        if: ${{ steps.ui-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm -C locald-dashboard install --frozen-lockfile
+          pnpm -C locald-dashboard build
+          pnpm -C locald-docs install --frozen-lockfile
+          pnpm -C locald-docs build
+
       - name: Build locald
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
@@ -244,7 +296,6 @@ jobs:
           security import "$CERT_P12_PATH" \
             -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" \
             -A \
-            -t cert \
             -f pkcs12 \
             -k "$KEYCHAIN_PATH"
           security set-key-partition-list \
