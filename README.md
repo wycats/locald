@@ -4,22 +4,24 @@
 
 ## Installation
 
-### Quick Install (Linux)
+### Quick Install (macOS & Linux)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wycats/locald/main/install.sh | sh
 ```
 
-After installation, run the setup to configure privileged operations:
+After installation, run the one-time setup to configure privileged operations:
 
 ```bash
-sudo locald admin setup
+sudo ~/.local/bin/locald admin setup
 ```
+
+To upgrade an existing installation in place on macOS or Linux, run `locald selfupgrade`.
 
 ### Requirements
 
-- **Linux** (x86_64 or aarch64) — macOS support coming soon
-- **sudo access** for privileged setup (HTTPS certificates, port binding)
+- **macOS** (Apple Silicon `aarch64` or Intel `x86_64` — Developer ID signed and Apple-notarized) or **Linux** (`x86_64` or `aarch64`)
+- **sudo access** for one-time privileged setup (HTTPS certificates, port binding, helper/shim installation)
 
 ### Alternative: Build from Source
 
@@ -36,8 +38,7 @@ already use and keep working on your project. Save the setup when putting it
 in the repo becomes useful. You can keep using the locally stored setup without
 saving it.
 
-This source revision introduces managed try; older releases use an attached
-command. After privileged setup, `locald try 'pnpm dev --port "$PORT"'` keeps
+After privileged setup, `locald try 'pnpm dev --port "$PORT"'` keeps
 the app available until explicit Pause, including across locald restarts. Its **draft setup** is stored by locald
 until you choose to write it to `locald.toml` with `locald save`. Availability and
 recovery work the same before and after saving; Save makes the setup available
@@ -49,7 +50,8 @@ and [the accepted design](docs/design/managed-try.md).
 - **CLI (user entrypoint):** `crates/locald-cli/`
 - **Daemon / orchestration:** `crates/locald-server/`
 - **Core config + types:** `crates/locald-core/`
-- **Privileged shim (setuid root):** `crates/locald-shim/` (security-critical)
+- **Privileged shim (Linux, setuid root):** `crates/locald-shim/` (security-critical)
+- **macOS LaunchAgent & privileged helper:** `crates/locald-agent/`, `crates/locald-helper/`
 - **Utilities:** `crates/locald-utils/`
 - **Dashboard (Svelte):** `locald-dashboard/`
 - **Docs site:** `locald-docs/`
@@ -57,38 +59,35 @@ and [the accepted design](docs/design/managed-try.md).
 
 Design/architecture references:
 
-- `docs/PROJECT.md` — current direction, delivery evidence, and colleague-readiness work
-- `docs/design/` (axioms, vision, architecture)
+- `docs/design/vision.md` and `docs/design/managed-try.md` — product vision, everyday workflow, and accepted design
+- `docs/design/` (axioms, architecture)
 - `docs/rfcs/` (decision history)
 
 ## Validate like CI
 
-CI is the contract. These commands are intended to mirror what GitHub Actions runs (see `.github/workflows/ci.yml`).
+CI is the contract. These commands mirror what GitHub Actions runs (see `.github/workflows/ci.yml`).
 
 ### Rust
 
 Fast, developer-friendly (no sudo, no `locald-e2e`):
 
-- `./scripts/ci-rust-checks-local.sh`
+- `cargo xtask check`
+- `cargo test --locked -p xtask`
 
-CI-like (includes installing the privileged shim + running `locald-e2e`; requires sudo):
+CI-like full check (includes privileged setup + `locald-e2e`; requires sudo on Linux):
 
-- `LOCALD_PREPUSH_FULL=1 ./scripts/ci-rust-checks-local.sh`
+- `cargo xtask check --full`
 
 ### Web (Dashboard + Docs)
 
 - `pnpm -C locald-dashboard install --frozen-lockfile && pnpm -C locald-dashboard build`
 - `pnpm -C locald-docs install --frozen-lockfile && pnpm -C locald-docs build`
 
-### Convenience
+## Privileged setup notes
 
-- `./scripts/check` runs a fast sanity pass (Rust build + clippy, docs checks/build, and a basic IPC ping via a sandboxed daemon).
+Privileged operations (HTTPS root trust, ports 80/443, and Linux namespaces/cgroups) use platform companions (`locald-shim` on Linux; `locald-agent.app` and `locald-helper` on macOS):
 
-## Privileged shim notes
-
-Some features require a privileged shim installed with setuid root permissions.
-
-- Install/repair: `sudo locald admin setup`
+- Install/repair: `sudo ~/.local/bin/locald admin setup`
 - Diagnose readiness: `locald doctor`
 
-The shim is treated as an internal protocol surface; `locald` will instruct you when the installed shim is outdated.
+These companions are internal protocol surfaces; `locald` will instruct you when an installed companion needs updating.

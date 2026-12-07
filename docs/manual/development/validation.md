@@ -6,16 +6,17 @@ This repo treats **CI as the contract**. If you’re validating a change for rev
 
 ## One command (recommended)
 
-- `./scripts/check`
+- `cargo xtask check`
 
-This runs the Rust checks and the web builds (dashboard + docs).
+This runs the formatting, Clippy, workspace tests, and docs validation/build.
 
 ## Rust (CI parity)
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace -- -D warnings`
-- `./scripts/ci-rust-checks-local.sh` (fast mode)
-- `LOCALD_PREPUSH_FULL=1 ./scripts/ci-rust-checks-local.sh` (CI-like mode; includes sudo + e2e)
+- `cargo test --locked -p xtask`
+- `cargo xtask check` (fast mode)
+- `cargo xtask check --full` (CI-like mode; includes sudo + e2e on Linux)
 
 ## Web (dashboard + docs)
 

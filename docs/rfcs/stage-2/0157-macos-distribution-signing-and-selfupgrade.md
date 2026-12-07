@@ -1,6 +1,6 @@
 ---
 title: "macOS Distribution, Code Signing, locald-agent.app, and Trait-Based Self-Upgrade"
-stage: 1
+stage: 2
 feature: macOS Distribution, Signing, and Self-Upgrade
 ---
 
@@ -282,7 +282,7 @@ We considered keeping early colleagues on GitHub prereleases (`v0.1.0-beta.1`) a
 
 ## Prior art and relationship to existing RFCs
 
-This RFC preserves and extends [RFC 0025](../stage-3/0025-single-binary.md) and [RFC 0078](../stage-3/0078-embedded-shim.md) by carrying the embedded-companion model onto signed macOS bundles. It implements the macOS half of [RFC 0039](./0039-installation-and-updates.md) (`install.sh`, GitHub Releases, and `locald selfupgrade`) using the lifecycle ownership and fail-closed verification primitives established after [RFC 0104](./0104-macos-platform-support.md), [RFC 0109](../stage-3/0109-locald-doctor.md), and [RFC 0134](../stage-0/0134-macos-domain-cert-requirements.md). It does not alter RFC 0039's opt-in rule for background update checks.
+This RFC preserves and extends [RFC 0025](../stage-3/0025-single-binary.md) and [RFC 0078](../stage-3/0078-embedded-shim.md) by carrying the embedded-companion model onto signed macOS bundles. It implements the macOS half of [RFC 0039](../stage-1/0039-installation-and-updates.md) (`install.sh`, GitHub Releases, and `locald selfupgrade`) using the lifecycle ownership and fail-closed verification primitives established after [RFC 0104](../stage-1/0104-macos-platform-support.md), [RFC 0109](../stage-3/0109-locald-doctor.md), and [RFC 0134](../stage-0/0134-macos-domain-cert-requirements.md). It does not alter RFC 0039's opt-in rule for background update checks.
 
 ## Unresolved questions
 
@@ -309,7 +309,9 @@ Beyond that, the same notarized release tarballs can back a Homebrew tap or form
 - [x] **Stage 1 (`locald-agent.app` bundle and `macos_setup`):** Add deterministic `locald-agent.app.tar` packaging and `LOCALD_PREBUILT_AGENT_BUNDLE` / `LOCALD_PREBUILT_SIGNED_HELPER_PATH` hooks to `crates/locald-cli/build.rs` (preserving `LOCALD_PREBUILT_AGENT_PATH` / `LOCALD_PREBUILT_HELPER_PATH` and offline ad-hoc dev builds). Update `crates/locald-cli/src/macos_setup.rs` for atomic `renameatx_np` bundle swaps, legacy bare `locald-agent` cleanup, updated `LaunchAgent` plist, bundle-aware `doctor` checks, and `admin teardown`, with full unit test coverage.
 - [x] **Stage 2 (Trait-based `selfupgrade`):** Refactor `crates/locald-cli/src/selfupgrade.rs` around `UpgradePlatform`, implement `LinuxUpgradePlatform` and transactional `MacosUpgradePlatform` (preflight `sudo`, quiescence, backup-retaining swap, `admin setup`, readiness polling, automatic rollback), and add deterministic unit tests using a fake `UpgradePlatform`.
 - [x] **Stage 3 (`install.sh` and `release.yml`):** Add non-privileged macOS support (`shasum`/`sha256sum`, `codesign --verify`, running-daemon guard, `locald try` onboarding) to `install.sh`, and add two-pass signed/notarized `aarch64-apple-darwin` and `x86_64-apple-darwin` builds, tag-version checks, and prerelease auto-detection to `.github/workflows/release.yml`.
-- [ ] **Stage 4 (Credentials and signed rehearsal):** Provision Apple Developer ID `.p12` and App Store Connect `.p8` secrets into `wycats/locald`, cut `v0.1.0-rc.1` and `v0.1.0-rc.2`, execute the signed macOS rehearsal (fresh install, TCC persistence across `selfupgrade`, rollback, `admin teardown`), resolve the three open questions above, and tag `v0.1.0`.
+- [ ] **Stage 4 (Credentials and signed rehearsal):** Provision Apple Developer ID `.p12` and App Store Connect `.p8` secrets into `wycats/locald`, publish signed/notarized macOS builds, execute the signed macOS rehearsal (fresh `install.sh`, TCC persistence across `selfupgrade`, rollback, `admin teardown`), and promote the release.
+  - Done: Apple Developer ID `.p12` + App Store Connect API `.p8` provisioned in `wycats/locald`; `x86_64-apple-darwin` and `aarch64-apple-darwin` cross/native builds verified and published in `v0.1.1-rc.2` and `v0.1.1`; fresh `install.sh`, `codesign --verify --deep --strict`, `xcrun stapler validate`, and `spctl --assess` (`Notarized Developer ID`) verified locally on `v0.1.1-rc.2`.
+  - Remaining before Stage 3 promotion: live TCC persistence across `locald selfupgrade`, automatic rollback rehearsal, and `admin teardown` verification on a signed upgrade, plus resolving the remaining open questions above.
 
 ## Context updates (Stage 3)
 
