@@ -712,12 +712,8 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         );
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                if pm.log_buffers.lock().unwrap().values().any(|buffer| {
-                    buffer
-                        .logs
-                        .get_all()
-                        .iter()
-                        .any(|record| record.message.contains("draft-output-marker"))
+                if pm.logs.has_buffered_log_matching(|record| {
+                    record.message.contains("draft-output-marker")
                 }) {
                     break;
                 }
@@ -726,13 +722,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         })
         .await
         .expect("capture actual child output before saving");
-        let logs_before = pm
-            .log_buffers
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(key, buffer)| (key.clone(), buffer.logs.get_all()))
-            .collect::<Vec<_>>();
+        let logs_before = pm.logs.buffered_logs_snapshot();
         save(&pm, &path).await;
         pm.reload_config(path.clone()).await.unwrap();
         let after = pm.project_status(&path).await.unwrap();
@@ -745,14 +735,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         );
         assert!(after.availability.unwrap().always_on);
         for (key, records) in logs_before {
-            let retained = pm
-                .log_buffers
-                .lock()
-                .unwrap()
-                .get(&key)
-                .unwrap()
-                .logs
-                .get_all();
+            let retained = pm.logs.buffered_logs_for_key(&key).unwrap();
             assert!(retained.starts_with(&records));
         }
         pm.shutdown().await.unwrap();

@@ -1,12 +1,25 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::option_if_let_else)]
 mod drafts;
+mod log_hub;
 mod project_verification;
 mod runtime_recovery;
 #[cfg(test)]
 mod test_hooks;
+mod watch_cleanup;
+pub(crate) use log_hub::InstanceLogEntry;
+#[cfg(test)]
+use log_hub::LogBuffer;
+use log_hub::LogHub;
 #[cfg(test)]
 use test_hooks::{ConfigPublicationHook, HookPoint, TestCounter, TestHooks};
+use watch_cleanup::{GENERATED_FILE_CLEANUP_WARNING, WatchAndCleanup};
+#[cfg(test)]
+use watch_cleanup::{
+    collect_invalidated_generated_watch_paths, config_reload_event_is_relevant,
+    enqueue_config_reload, generated_projection_watch_paths, generated_source_watch_candidates,
+    projection_reconciliation_event_is_relevant,
+};
 
 enum EnsureProjectIntent {
     Demand(DemandKey),
@@ -80,8 +93,9 @@ use locald_hosts::HostSet;
 use locald_publisher_protocol as publisher_protocol;
 #[cfg(test)]
 use nix::sys::signal::Signal;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use notify::{RecursiveMode, Watcher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -163,44 +177,6 @@ const fn demand_kind_code(kind: DemandKind) -> &'static str {
 // convergence while shutdown's exclusive permit waits to begin teardown.
 tokio::task_local! {
     static AVAILABILITY_TRANSITION_ADMITTED: usize;
-}
-
-#[derive(Debug)]
-struct LogBuffer {
-    buffer: VecDeque<LogEntry>,
-    capacity: usize,
-}
-
-impl LogBuffer {
-    fn new(capacity: usize) -> Self {
-        Self {
-            buffer: VecDeque::with_capacity(capacity),
-            capacity,
-        }
-    }
-
-    fn push(&mut self, entry: LogEntry) {
-        if self.buffer.len() >= self.capacity {
-            self.buffer.pop_front();
-        }
-        self.buffer.push_back(entry);
-    }
-
-    fn get_all(&self) -> Vec<LogEntry> {
-        self.buffer.iter().cloned().collect()
-    }
-}
-
-#[derive(Debug)]
-struct InstanceLogBuffer {
-    instance_id: ProjectInstanceId,
-    logs: LogBuffer,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct InstanceLogEntry {
-    pub(crate) instance_id: ProjectInstanceId,
-    pub(crate) entry: LogEntry,
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -442,126 +418,6 @@ impl Drop for TaskGuard {
     }
 }
 
-struct ConfigWatcher {
-    watcher: RecommendedWatcher,
-    reload_tx: tokio::sync::mpsc::Sender<()>,
-    generated_sources: Arc<StdMutex<HashSet<PathBuf>>>,
-    generated_projections: Arc<StdMutex<HashSet<PathBuf>>>,
-    pending_generated_projections: HashSet<PathBuf>,
-    generated_directories: HashSet<PathBuf>,
-    invalidated_generated_watch_paths: Arc<StdMutex<HashSet<PathBuf>>>,
-}
-
-impl fmt::Debug for ConfigWatcher {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ConfigWatcher")
-            .field("generated_directories", &self.generated_directories)
-            .finish_non_exhaustive()
-    }
-}
-
-fn config_reload_event_is_relevant(
-    paths: &[PathBuf],
-    generated_sources: &HashSet<PathBuf>,
-) -> bool {
-    paths.iter().any(|path| {
-        path.ends_with("locald.toml")
-            || path.ends_with("Procfile")
-            || path.ends_with(".env")
-            || generated_source_event_path_is_relevant(path, generated_sources)
-    })
-}
-
-fn projection_reconciliation_event_is_relevant(
-    paths: &[PathBuf],
-    generated_projections: &HashSet<PathBuf>,
-) -> bool {
-    paths
-        .iter()
-        .any(|path| generated_source_event_path_is_relevant(path, generated_projections))
-}
-
-fn generated_source_event_path_is_relevant(
-    path: &Path,
-    generated_sources: &HashSet<PathBuf>,
-) -> bool {
-    generated_sources
-        .iter()
-        .any(|source| source == path || source.starts_with(path))
-        || locald_core::normalize_project_locator(path).is_ok_and(|canonical| {
-            generated_sources
-                .iter()
-                .any(|source| source == &canonical || source.starts_with(&canonical))
-        })
-}
-
-fn collect_invalidated_generated_watch_paths(
-    paths: &[PathBuf],
-    generated_sources: &HashSet<PathBuf>,
-) -> HashSet<PathBuf> {
-    let mut invalidated = HashSet::new();
-    for path in paths {
-        if !generated_source_event_path_is_relevant(path, generated_sources) {
-            continue;
-        }
-        invalidated.insert(path.clone());
-        if let Ok(canonical) = locald_core::normalize_project_locator(path) {
-            invalidated.insert(canonical);
-        }
-    }
-    invalidated
-}
-
-fn generated_projection_watch_paths(project_path: &Path, projection: &str) -> HashSet<PathBuf> {
-    let configured = project_path.join(projection);
-    let mut paths = HashSet::from([configured.clone()]);
-    // Resolve the existing parent even before the projection is materialized.
-    // Native events use that parent's canonical spelling; retain the lexical
-    // path as well so ancestor replacement remains observable.
-    if let Ok(canonical) = locald_core::normalize_project_locator(&configured) {
-        if canonical.starts_with(project_path) {
-            paths.insert(canonical);
-        }
-    }
-    paths
-}
-
-fn generated_source_watch_candidates(project_path: &Path, source_path: &Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let Some(mut directory) = source_path.parent() else {
-        return candidates;
-    };
-    while directory.starts_with(project_path) && directory != project_path {
-        // A lexical path beneath a symlink would attach the backend watch to
-        // the symlink's current target. Keep walking to the first real lexical
-        // ancestor so replacing the link itself remains observable; the
-        // canonical source path independently watches the current target.
-        if std::fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir())
-            && std::fs::canonicalize(directory).is_ok_and(|canonical| {
-                canonical == directory && canonical.starts_with(project_path)
-            })
-        {
-            candidates.push(directory.to_path_buf());
-        }
-        let Some(parent) = directory.parent() else {
-            break;
-        };
-        directory = parent;
-    }
-    candidates
-}
-
-fn enqueue_config_reload(
-    reload_tx: &tokio::sync::mpsc::Sender<()>,
-) -> std::result::Result<bool, tokio::sync::mpsc::error::TrySendError<()>> {
-    match reload_tx.try_send(()) {
-        Ok(()) => Ok(true),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => Ok(false),
-        Err(error @ tokio::sync::mpsc::error::TrySendError::Closed(())) => Err(error),
-    }
-}
-
 #[derive(Clone, Debug)]
 struct ConcurrencyGuard {
     lock: Arc<Mutex<()>>,
@@ -647,16 +503,6 @@ struct ConfigTransitionPlan {
         HashMap<ServiceKey, (ServiceConfig, Option<HashMap<String, String>>)>,
     prepared_generated_files: HashMap<ServiceKey, PreparedGeneratedFileSet>,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DeferredGeneratedFileCleanup {
-    instance_id: Option<ProjectInstanceId>,
-    keys: HashSet<ServiceKey>,
-    generated_files: GeneratedFileSet,
-}
-
-const GENERATED_FILE_CLEANUP_WARNING: &str =
-    "Generated-file cleanup is pending; locald retained ownership and will retry.";
 
 #[derive(Clone, Copy, Debug)]
 struct PrepublicationStopOptions<'a> {
@@ -1271,15 +1117,13 @@ pub(crate) enum RuntimeSnapshot {
 pub struct ProcessManager {
     services: Arc<Mutex<HashMap<ServiceKey, Service>>>,
     listener_runtimes: Arc<Mutex<HashMap<ServiceKey, ServiceListenerRuntime>>>,
-    pub log_sender: broadcast::Sender<LogEntry>,
-    pub(crate) instance_log_sender: broadcast::Sender<InstanceLogEntry>,
+    logs: LogHub,
     pub event_sender: broadcast::Sender<Event>,
-    log_buffers: Arc<StdMutex<HashMap<ServiceKey, InstanceLogBuffer>>>,
     state_manager: Arc<StateManager>,
     runtime: Arc<Runtime>,
     proxy_ports: Arc<Mutex<(Option<u16>, Option<u16>)>>, // (http, https)
     proxy_ports_changed: Arc<Notify>,
-    watchers: Arc<Mutex<HashMap<PathBuf, ConfigWatcher>>>,
+    watch_cleanup: WatchAndCleanup,
     registry: Arc<Mutex<Registry>>,
     domain_index: SharedDomainIndex,
     publisher_authority: PublisherAuthority,
@@ -1305,14 +1149,10 @@ pub struct ProcessManager {
     availability_runtime_attempt_generations: Arc<StdMutex<HashMap<ProjectInstanceId, u64>>>,
     availability_retry_changed: Arc<Notify>,
     availability_transition_gate: Arc<RwLock<()>>,
-    pending_config_reloads: Arc<Mutex<HashSet<ProjectInstanceId>>>,
-    forgotten_reload_paths: Arc<Mutex<HashSet<PathBuf>>>,
     // A named service stop is a daemon-memory, one-off runtime override. It
     // survives automatic availability convergence without rewriting project
     // availability, and explicit lifecycle actions or daemon restart clear it.
     service_stop_suppressions: Arc<Mutex<HashSet<ServiceKey>>>,
-    deferred_generated_file_cleanups: Arc<Mutex<Vec<DeferredGeneratedFileCleanup>>>,
-    generated_file_cleanup_retry_lock: Arc<Mutex<()>>,
     drafts: crate::drafts::DraftStore,
     draft_operations: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     availability_data_dir: PathBuf,
@@ -2231,13 +2071,8 @@ impl ProcessManager {
         availability_data_dir: PathBuf,
         availability_clock: SharedAvailabilityClock,
     ) -> Result<Self> {
-        let (tx, _) = if let Some(tx) = external_log_sender {
-            (tx, broadcast::channel(1).1) // Dummy receiver
-        } else {
-            broadcast::channel(100)
-        };
-        let (instance_log_tx, _) = broadcast::channel(100);
         let (event_tx, _) = broadcast::channel(100);
+        let logs = LogHub::new(external_log_sender, event_tx.clone());
 
         let services = Arc::new(Mutex::new(HashMap::new()));
         let proxy_ports = Arc::new(Mutex::new((None, None)));
@@ -2278,15 +2113,13 @@ impl ProcessManager {
         Ok(Self {
             services,
             listener_runtimes: Arc::new(Mutex::new(HashMap::new())),
-            log_sender: tx,
-            instance_log_sender: instance_log_tx,
+            logs,
             event_sender: event_tx,
-            log_buffers: Arc::new(StdMutex::new(HashMap::new())),
             state_manager,
             runtime,
             proxy_ports,
             proxy_ports_changed,
-            watchers: Arc::new(Mutex::new(HashMap::new())),
+            watch_cleanup: WatchAndCleanup::new(),
             registry,
             domain_index,
             publisher_authority,
@@ -2311,11 +2144,7 @@ impl ProcessManager {
             availability_runtime_attempt_generations: Arc::new(StdMutex::new(HashMap::new())),
             availability_retry_changed: Arc::new(Notify::new()),
             availability_transition_gate: Arc::new(RwLock::new(())),
-            pending_config_reloads: Arc::new(Mutex::new(HashSet::new())),
-            forgotten_reload_paths: Arc::new(Mutex::new(HashSet::new())),
             service_stop_suppressions: Arc::new(Mutex::new(HashSet::new())),
-            deferred_generated_file_cleanups: Arc::new(Mutex::new(Vec::new())),
-            generated_file_cleanup_retry_lock: Arc::new(Mutex::new(())),
             drafts: crate::drafts::DraftStore::new(&availability_data_dir),
             draft_operations: Arc::new(Mutex::new(HashMap::new())),
             availability_data_dir,
@@ -3465,18 +3294,22 @@ impl ProcessManager {
         Ok(changed && has_published_declarations)
     }
 
+    #[must_use]
+    pub fn log_sender(&self) -> &broadcast::Sender<LogEntry> {
+        self.logs.log_sender()
+    }
+
+    pub(crate) fn instance_log_sender(&self) -> &broadcast::Sender<InstanceLogEntry> {
+        self.logs.instance_log_sender()
+    }
+
     fn retire_log_buffers_for_instance(&self, instance_id: ProjectInstanceId) {
         self.clear_availability_retry(instance_id);
         self.availability_runtime_attempt_generations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&instance_id);
-        #[allow(clippy::expect_used)]
-        let mut buffers = self.log_buffers.lock().expect("log buffer mutex poisoned");
-        buffers.retain(|key, _| key.instance() != instance_id);
-        let _ = self
-            .event_sender
-            .send(Event::LogInstanceRetired(instance_id));
+        self.logs.retire_instance(instance_id);
     }
 
     async fn broadcast_log(
@@ -3508,29 +3341,10 @@ impl ProcessManager {
         self.wait_at_hook(HookPoint::BroadcastLogValidation).await;
 
         info!("Broadcasting log for {}: {}", entry.service, entry.message);
-        // Publish the buffered entry and its live event under the same lock.
-        // This gives SSE subscribers an atomic snapshot/live cut: a log is
-        // either present in the captured snapshot or arrives on the receiver.
-        {
-            #[allow(clippy::expect_used)]
-            let mut buffers = self.log_buffers.lock().expect("log buffer mutex poisoned");
-            let buffer = buffers
-                .entry(key.clone())
-                .or_insert_with(|| InstanceLogBuffer {
-                    instance_id: key.instance(),
-                    logs: LogBuffer::new(LOG_BUFFER_SIZE),
-                });
-            buffer.logs.push(entry.clone());
-            let _ = self.event_sender.send(Event::Log(entry.clone()));
-        }
+        self.logs.record_and_emit_event(&key, &entry);
         drop(services);
 
-        // Broadcast (ignore error if no receivers)
-        let _ = self.instance_log_sender.send(InstanceLogEntry {
-            instance_id: key.instance(),
-            entry: entry.clone(),
-        });
-        let _ = self.log_sender.send(entry.clone());
+        self.logs.broadcast_live(key.instance(), entry);
     }
 
     fn forward_boot_logs_for_instance(
@@ -3538,27 +3352,12 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
         tx: tokio::sync::mpsc::Sender<BootEvent>,
     ) -> TaskGuard {
-        let mut rx = self.instance_log_sender.subscribe();
-        TaskGuard(tokio::spawn(async move {
-            while let Ok(entry) = rx.recv().await {
-                if entry.instance_id != instance_id {
-                    continue;
-                }
-                let entry = entry.entry;
-                let _ = tx
-                    .send(BootEvent::Log {
-                        id: entry.service,
-                        line: entry.message,
-                        stream: entry.stream,
-                    })
-                    .await;
-            }
-        }))
+        self.logs.forward_boot_logs(instance_id, tx)
     }
 
     #[must_use]
     pub fn get_recent_logs(&self) -> Vec<LogEntry> {
-        self.get_recent_logs_for_instance(None)
+        self.logs.recent_logs(None)
     }
 
     /// Atomically subscribe to daemon events and capture the recent-log
@@ -3566,11 +3365,7 @@ impl ProcessManager {
     pub(crate) fn subscribe_events_with_log_snapshot(
         &self,
     ) -> (broadcast::Receiver<Event>, Vec<LogEntry>) {
-        #[allow(clippy::expect_used)]
-        let buffers = self.log_buffers.lock().expect("log buffer mutex poisoned");
-        let receiver = self.event_sender.subscribe();
-        let recent_logs = Self::collect_recent_logs(&buffers, None);
-        (receiver, recent_logs)
+        self.logs.subscribe_events_with_snapshot()
     }
 
     #[must_use]
@@ -3578,38 +3373,12 @@ impl ProcessManager {
         &self,
         instance_id: Option<ProjectInstanceId>,
     ) -> Vec<LogEntry> {
-        #[allow(clippy::expect_used)]
-        let buffers = self.log_buffers.lock().expect("log buffer mutex poisoned");
-        Self::collect_recent_logs(&buffers, instance_id)
-    }
-
-    fn collect_recent_logs(
-        buffers: &HashMap<ServiceKey, InstanceLogBuffer>,
-        instance_id: Option<ProjectInstanceId>,
-    ) -> Vec<LogEntry> {
-        let mut all_logs = Vec::new();
-        for buffer in buffers.values() {
-            if instance_id.is_some_and(|instance_id| buffer.instance_id != instance_id) {
-                continue;
-            }
-            all_logs.extend(buffer.logs.get_all());
-        }
-        all_logs.sort_by_key(|e| e.timestamp);
-        all_logs
+        self.logs.recent_logs(instance_id)
     }
 
     #[cfg(test)]
     pub(crate) fn record_log_for_sse_test(&self, key: ServiceKey, entry: LogEntry) {
-        #[allow(clippy::expect_used)]
-        let mut buffers = self.log_buffers.lock().expect("log buffer mutex poisoned");
-        let buffer = buffers
-            .entry(key.clone())
-            .or_insert_with(|| InstanceLogBuffer {
-                instance_id: key.instance(),
-                logs: LogBuffer::new(LOG_BUFFER_SIZE),
-            });
-        buffer.logs.push(entry.clone());
-        let _ = self.event_sender.send(Event::Log(entry));
+        self.logs.record_for_sse_test(key, entry);
     }
 
     pub async fn project_instance_for_logs(
@@ -6168,7 +5937,7 @@ impl ProcessManager {
     ) -> Result<(ProjectInstanceId, PendingInitialAvailabilityGuard)> {
         let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         self.ensure_accepting_lifecycle_requests()?;
-        self.forgotten_reload_paths.lock().await.remove(&path);
+        self.watch_cleanup.unforget_path(&path).await;
         // Install the watcher while the same transition still owns tombstone
         // reactivation. Events during a slow build/readiness wait are queued;
         // their reload will take this lock after the initial apply finishes.
@@ -6238,7 +6007,7 @@ impl ProcessManager {
             return Ok(());
         }
         let path = Self::canonicalize_path(&path);
-        if self.forgotten_reload_paths.lock().await.contains(&path) {
+        if self.watch_cleanup.is_path_forgotten(&path).await {
             return Ok(());
         }
         match self.resolve_lifecycle_target(&path).await? {
@@ -6253,187 +6022,31 @@ impl ProcessManager {
     }
 
     async fn watch_config(&self, path: PathBuf) {
-        if self.is_shutting_down() {
-            return;
-        }
-        let path = Self::canonicalize_path(&path);
-        if self.forgotten_reload_paths.lock().await.contains(&path) {
-            return;
-        }
-        {
-            let watchers = self.watchers.lock().await;
-            if watchers.contains_key(&path) {
-                return;
-            }
-        }
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(100);
-        let manager = self.clone();
-        let path_clone = path.clone();
-
-        // Spawn debouncer task
-        tokio::spawn(async move {
-            loop {
-                // Wait for first event
-                if rx.recv().await.is_none() {
-                    break;
-                }
-
-                // Debounce loop
-                loop {
-                    let timeout = tokio::time::sleep(std::time::Duration::from_millis(500));
-                    tokio::select! {
-                        res = rx.recv() => {
-                            if res.is_none() {
-                                return;
-                            }
-                            // Received another event, loop again (reset timeout)
-                        }
-                        () = timeout => {
-                            // Timeout expired, trigger reload
-                            info!("Reloading config for {:?}", path_clone);
-                            if let Err(e) = manager.reload_config(path_clone.clone()).await {
-                                error!("Failed to reload config: {e}");
-                            }
-                            break; // Break inner loop, go back to waiting for first event
-                        }
-                    }
-                }
-            }
-        });
-
-        let (projection_tx, mut projection_rx) = tokio::sync::mpsc::channel::<Vec<PathBuf>>(100);
+        let canonical_path = Self::canonicalize_path(&path);
+        let reload_manager = self.clone();
         let projection_manager = self.clone();
-        let projection_project_path = path.clone();
-        tokio::spawn(async move {
-            loop {
-                let Some(paths) = projection_rx.recv().await else {
-                    break;
-                };
-                let mut changed_paths = paths.into_iter().collect::<HashSet<_>>();
-                loop {
-                    let timeout = tokio::time::sleep(std::time::Duration::from_millis(500));
-                    tokio::select! {
-                        event = projection_rx.recv() => {
-                            let Some(paths) = event else { return; };
-                            changed_paths.extend(paths);
-                        }
-                        () = timeout => {
-                            projection_manager.reconcile_generated_projection_event(
-                                &projection_project_path,
-                                &changed_paths.into_iter().collect::<Vec<_>>(),
-                            ).await;
-                            break;
+        self.watch_cleanup
+            .watch_project(
+                canonical_path,
+                Arc::clone(&self.shutting_down),
+                move |reload_path| {
+                    let manager = reload_manager.clone();
+                    async move {
+                        if let Err(error) = manager.reload_config(reload_path).await {
+                            error!("Failed to reload config: {error}");
                         }
                     }
-                }
-            }
-        });
-
-        let handle = tokio::runtime::Handle::current();
-        let generated_sources = Arc::new(StdMutex::new(HashSet::<PathBuf>::new()));
-        let callback_generated_sources = Arc::clone(&generated_sources);
-        let generated_projections = Arc::new(StdMutex::new(HashSet::<PathBuf>::new()));
-        let callback_generated_projections = Arc::clone(&generated_projections);
-        let invalidated_generated_watch_paths = Arc::new(StdMutex::new(HashSet::<PathBuf>::new()));
-        let callback_invalidated_generated_watch_paths =
-            Arc::clone(&invalidated_generated_watch_paths);
-        let callback_tx = tx.clone();
-        let callback_projection_tx = projection_tx.clone();
-
-        let watcher_res = notify::recommended_watcher(
-            move |res: Result<notify::Event, notify::Error>| match res {
-                Ok(event) => {
-                    if event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove() {
-                        let (config_relevant, projection_relevant, invalidated) = {
-                            let generated_sources = callback_generated_sources
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let generated_projections = callback_generated_projections
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let watched_generated_paths = generated_sources
-                                .iter()
-                                .chain(generated_projections.iter())
-                                .cloned()
-                                .collect::<HashSet<_>>();
-                            let invalidating_watch = event.kind.is_remove()
-                                || matches!(
-                                    event.kind,
-                                    notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-                                );
-                            let invalidated = invalidating_watch.then(|| {
-                                collect_invalidated_generated_watch_paths(
-                                    &event.paths,
-                                    &watched_generated_paths,
-                                )
-                            });
-                            (
-                                config_reload_event_is_relevant(&event.paths, &generated_sources),
-                                projection_reconciliation_event_is_relevant(
-                                    &event.paths,
-                                    &generated_projections,
-                                ),
-                                invalidated,
-                            )
-                        };
-
-                        if let Some(invalidated) = invalidated {
-                            callback_invalidated_generated_watch_paths
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .extend(invalidated);
-                        }
-
-                        if config_relevant {
-                            info!("Config changed: {:?}", event.paths);
-                            let tx = callback_tx.clone();
-                            handle.spawn(async move {
-                                let _ = tx.send(()).await;
-                            });
-                        }
-                        if projection_relevant {
-                            info!("Generated-file projection changed: {:?}", event.paths);
-                            let tx = callback_projection_tx.clone();
-                            let paths = event.paths;
-                            handle.spawn(async move {
-                                let _ = tx.send(paths).await;
-                            });
-                        }
+                },
+                move |projection_path, changed_paths| {
+                    let manager = projection_manager.clone();
+                    async move {
+                        manager
+                            .reconcile_generated_projection_event(&projection_path, &changed_paths)
+                            .await;
                     }
-                }
-                Err(e) => error!("Watch error: {e}"),
-            },
-        );
-
-        match watcher_res {
-            Ok(mut watcher) => {
-                if let Err(e) = watcher.watch(&path, RecursiveMode::NonRecursive) {
-                    error!("Failed to watch config: {e}");
-                } else {
-                    if self.forgotten_reload_paths.lock().await.contains(&path) {
-                        return;
-                    }
-                    let mut watchers = self.watchers.lock().await;
-                    if self.is_shutting_down() {
-                        return;
-                    }
-                    watchers.insert(
-                        path,
-                        ConfigWatcher {
-                            watcher,
-                            reload_tx: tx,
-                            generated_sources,
-                            generated_projections,
-                            pending_generated_projections: HashSet::new(),
-                            generated_directories: HashSet::new(),
-                            invalidated_generated_watch_paths,
-                        },
-                    );
-                }
-            }
-            Err(e) => error!("Failed to create watcher: {e}"),
-        }
+                },
+            )
+            .await;
     }
 
     async fn update_generated_source_watches(
@@ -6454,9 +6067,7 @@ impl ProcessManager {
         pending_candidate: bool,
     ) {
         let project_path = Self::canonicalize_path(project_path);
-        let mut desired_sources = HashSet::new();
-        let mut desired_projections = HashSet::new();
-        let active_services = self
+        let active_service_configs = self
             .services
             .lock()
             .await
@@ -6468,166 +6079,15 @@ impl ProcessManager {
             })
             .map(|service| service.service_config.clone())
             .collect::<Vec<_>>();
-        let pending_projections = if pending_candidate {
-            config
-                .services
-                .values()
-                .flat_map(|service| service.generated().values())
-                .filter_map(|generated| generated.project_path.as_ref())
-                .flat_map(|path| generated_projection_watch_paths(&project_path, path))
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        // Candidate preparation may fail while the previous runtime remains
-        // live. Keep its source/projection watches until runtime publication
-        // succeeds and this union is refreshed from the new active services.
-        for service in config.services.values().chain(active_services.iter()) {
-            for generated in service.generated().values() {
-                let configured = project_path.join(&generated.source);
-                desired_sources.insert(configured.clone());
-                if let Ok(canonical) = std::fs::canonicalize(&configured) {
-                    if canonical.starts_with(&project_path) {
-                        desired_sources.insert(canonical);
-                    }
-                }
-                if let Some(projection) = &generated.project_path {
-                    desired_projections
-                        .extend(generated_projection_watch_paths(&project_path, projection));
-                }
-            }
-        }
-        // A replaced configuration can leave an older projection generation
-        // awaiting safe cleanup. Its recorded paths remain repair inputs until
-        // cleanup succeeds, even when neither current declaration names them.
-        let deferred_paths = self
-            .deferred_generated_file_cleanups
-            .lock()
-            .await
-            .iter()
-            .filter(|cleanup| cleanup.instance_id == Some(instance_id))
-            .flat_map(|cleanup| cleanup.generated_files.projection_paths())
-            .collect::<Vec<_>>();
-        for (recorded_root, relative_path) in deferred_paths {
-            if recorded_root == project_path {
-                let configured = recorded_root.join(relative_path);
-                desired_projections.insert(configured.clone());
-                if let Ok(canonical) = locald_core::normalize_project_locator(&configured) {
-                    if canonical.starts_with(&project_path) {
-                        desired_projections.insert(canonical);
-                    }
-                }
-            }
-        }
-        let mut watchers = self.watchers.lock().await;
-        let Some(config_watcher) = watchers.get_mut(&project_path) else {
-            return;
-        };
-        config_watcher.pending_generated_projections = pending_projections;
-        let watcher_sources = desired_sources.clone();
-        *config_watcher
-            .generated_sources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = desired_sources;
-        config_watcher
-            .generated_projections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone_from(&desired_projections);
-        let watcher_paths = desired_projections
-            .into_iter()
-            .chain(watcher_sources)
-            .collect::<HashSet<_>>();
-
-        let invalidated = std::mem::take(
-            &mut *config_watcher
-                .invalidated_generated_watch_paths
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let stale_directories = config_watcher
-            .generated_directories
-            .iter()
-            .filter(|directory| {
-                invalidated
-                    .iter()
-                    .any(|path| *directory == path || directory.starts_with(path))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for directory in stale_directories {
-            config_watcher.generated_directories.remove(&directory);
-            match config_watcher.watcher.unwatch(&directory) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        &error.kind,
-                        notify::ErrorKind::WatchNotFound | notify::ErrorKind::PathNotFound
-                    ) => {}
-                Err(error) => warn!(
-                    "Failed to discard invalidated generated-file watch {}: {error}",
-                    directory.display()
-                ),
-            }
-        }
-
-        let mut retained_directories = HashSet::new();
-        for source in &watcher_paths {
-            // Try the deepest existing directory first. If it disappears
-            // between discovery and `watch`, fall back through its existing
-            // ancestors. The previous ancestor watch remains active until a
-            // deeper replacement has been installed successfully.
-            for directory in generated_source_watch_candidates(&project_path, source) {
-                if config_watcher.generated_directories.contains(&directory) {
-                    retained_directories.insert(directory);
-                    break;
-                }
-                match config_watcher
-                    .watcher
-                    .watch(&directory, RecursiveMode::NonRecursive)
-                {
-                    Ok(()) => {
-                        config_watcher
-                            .generated_directories
-                            .insert(directory.clone());
-                        retained_directories.insert(directory);
-                        break;
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Failed to watch generated-file directory {}: {error}",
-                            directory.display()
-                        );
-                    }
-                }
-            }
-        }
-
-        let removed = config_watcher
-            .generated_directories
-            .difference(&retained_directories)
-            .cloned()
-            .collect::<Vec<_>>();
-        for directory in removed {
-            match config_watcher.watcher.unwatch(&directory) {
-                Ok(()) => {
-                    config_watcher.generated_directories.remove(&directory);
-                }
-                Err(error) => {
-                    warn!(
-                        "Failed to stop watching generated-file directory {}: {error}",
-                        directory.display()
-                    );
-                    if !directory.is_dir() {
-                        // A backend commonly drops a watch when its directory
-                        // disappears, then reports that no watch remains to
-                        // remove. Keep bookkeeping aligned so recreation can
-                        // install a fresh watch.
-                        config_watcher.generated_directories.remove(&directory);
-                    }
-                }
-            }
-        }
+        self.watch_cleanup
+            .refresh_generated_source_watches(
+                instance_id,
+                &project_path,
+                config,
+                &active_service_configs,
+                pending_candidate,
+            )
+            .await;
     }
 
     async fn loaded_generated_sources_match(&self, instance_id: ProjectInstanceId) -> bool {
@@ -6664,15 +6124,9 @@ impl ProcessManager {
         project_path: &Path,
         paths: &[PathBuf],
     ) -> bool {
-        let watchers = self.watchers.lock().await;
-        watchers
-            .get(&Self::canonicalize_path(project_path))
-            .is_some_and(|watcher| {
-                projection_reconciliation_event_is_relevant(
-                    paths,
-                    &watcher.pending_generated_projections,
-                )
-            })
+        self.watch_cleanup
+            .pending_projection_event_is_relevant(&Self::canonicalize_path(project_path), paths)
+            .await
     }
 
     async fn reconcile_generated_projection_event(&self, project_path: &Path, paths: &[PathBuf]) {
@@ -6719,28 +6173,9 @@ impl ProcessManager {
     }
 
     async fn queue_config_reload(&self, project_path: &Path) {
-        let project_path = Self::canonicalize_path(project_path);
-        let reload_tx = self
-            .watchers
-            .lock()
-            .await
-            .get(&project_path)
-            .map(|watcher| watcher.reload_tx.clone());
-        if let Some(reload_tx) = reload_tx {
-            match enqueue_config_reload(&reload_tx) {
-                Ok(true) => {}
-                Ok(false) => info!(
-                    "Generated-file source recheck for {} is already queued",
-                    project_path.display()
-                ),
-                Err(error) => {
-                    warn!(
-                        "Failed to queue generated-file source recheck for {}: {error}",
-                        project_path.display()
-                    );
-                }
-            }
-        }
+        self.watch_cleanup
+            .queue_config_reload(&Self::canonicalize_path(project_path))
+            .await;
     }
 
     async fn retire_config_reload_paths(
@@ -6752,18 +6187,7 @@ impl ProcessManager {
             .into_iter()
             .map(|path| Self::canonicalize_path(&path))
             .collect::<HashSet<_>>();
-        self.forgotten_reload_paths
-            .lock()
-            .await
-            .extend(paths.iter().cloned());
-        self.pending_config_reloads
-            .lock()
-            .await
-            .retain(|instance_id| !instance_ids.contains(instance_id));
-        self.watchers
-            .lock()
-            .await
-            .retain(|path, _| !paths.contains(path));
+        self.watch_cleanup.retire_paths(paths, instance_ids).await;
     }
 
     pub async fn apply_config(
@@ -6810,7 +6234,7 @@ impl ProcessManager {
         let (path, transition_lock) = self.transition_lock_for_path(&path).await;
         let _transition_guard = transition_lock.lock().await;
         let _runtime_projection_guard = self.runtime_projection_lock.read().await;
-        if reject_forgotten && self.forgotten_reload_paths.lock().await.contains(&path) {
+        if reject_forgotten && self.watch_cleanup.is_path_forgotten(&path).await {
             return Ok(());
         }
         self.apply_config_locked(
@@ -8500,12 +7924,7 @@ impl ProcessManager {
     }
 
     async fn refresh_generated_file_cleanup_warning(&self, key: &ServiceKey) -> bool {
-        let cleanup_pending = self
-            .deferred_generated_file_cleanups
-            .lock()
-            .await
-            .iter()
-            .any(|pending| pending.keys.contains(key));
+        let cleanup_pending = self.watch_cleanup.has_pending_cleanup_for_key(key).await;
         let mut services = self.services.lock().await;
         let Some(service) = services.get_mut(key) else {
             return false;
@@ -8536,10 +7955,9 @@ impl ProcessManager {
     ) -> Result<()> {
         match generated_files.cleanup().await {
             Ok(()) => {
-                self.deferred_generated_file_cleanups
-                    .lock()
-                    .await
-                    .retain(|pending| pending.generated_files != *generated_files);
+                self.watch_cleanup
+                    .remove_deferred_cleanup(generated_files)
+                    .await;
                 self.clear_generated_file_owner(generated_files).await;
                 self.refresh_generated_file_cleanup_warning(key).await;
                 Ok(())
@@ -8557,25 +7975,14 @@ impl ProcessManager {
         key: &ServiceKey,
         generated_files: &GeneratedFileSet,
     ) {
-        let mut deferred = self.deferred_generated_file_cleanups.lock().await;
-        if !deferred
-            .iter()
-            .any(|pending| pending.generated_files == *generated_files)
-        {
-            deferred.push(DeferredGeneratedFileCleanup {
-                instance_id: Some(key.instance()),
-                keys: HashSet::from([key.clone()]),
-                generated_files: generated_files.clone(),
-            });
-        }
-        drop(deferred);
+        self.watch_cleanup.defer_cleanup(key, generated_files).await;
         self.clear_generated_file_owner(generated_files).await;
         self.refresh_generated_file_cleanup_warning(key).await;
     }
 
     async fn retry_deferred_generated_file_cleanups_matching(
         &self,
-        should_retry: impl FnMut(&DeferredGeneratedFileCleanup) -> bool,
+        should_retry: impl FnMut(&watch_cleanup::DeferredGeneratedFileCleanup) -> bool,
     ) -> bool {
         self.retry_deferred_generated_file_cleanups_matching_with(
             should_retry,
@@ -8586,64 +7993,26 @@ impl ProcessManager {
 
     async fn retry_deferred_generated_file_cleanups_matching_with<F, Fut>(
         &self,
-        mut should_retry: impl FnMut(&DeferredGeneratedFileCleanup) -> bool,
-        mut cleanup_files: F,
+        should_retry: impl FnMut(&watch_cleanup::DeferredGeneratedFileCleanup) -> bool,
+        cleanup_files: F,
     ) -> bool
     where
         F: FnMut(GeneratedFileSet) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let _retry_guard = self.generated_file_cleanup_retry_lock.lock().await;
-        // Retain ownership in the shared queue while filesystem work awaits.
-        // Watch refreshes and cancellation must both keep seeing its paths.
-        let pending = self
-            .deferred_generated_file_cleanups
-            .lock()
-            .await
-            .iter()
-            .filter(|cleanup| should_retry(cleanup))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut affected_keys = HashSet::new();
-        let mut completed = false;
-        for cleanup in pending {
-            affected_keys.extend(cleanup.keys.iter().cloned());
-            match cleanup_files(cleanup.generated_files.clone()).await {
-                Ok(()) => {
-                    completed = true;
-                    self.deferred_generated_file_cleanups
-                        .lock()
-                        .await
-                        .retain(|pending| pending.generated_files != cleanup.generated_files);
-                    self.clear_generated_file_owner(&cleanup.generated_files)
-                        .await;
-                }
-                Err(error) => {
-                    if cleanup.keys.is_empty() {
-                        warn!(
-                            "Failed to retry generated-file cleanup retained during startup: {error:#}"
-                        );
-                    } else {
-                        let mut service_names = cleanup
-                            .keys
-                            .iter()
-                            .map(|key| key.name().to_string())
-                            .collect::<Vec<_>>();
-                        service_names.sort();
-                        warn!(
-                            "Failed to retry deferred generated-file cleanup for services {}: {error:#}",
-                            service_names.join(", ")
-                        );
-                    }
-                }
-            }
+        let outcome = self
+            .watch_cleanup
+            .retry_deferred_cleanups_matching_with(should_retry, cleanup_files)
+            .await;
+        for cleared in outcome.cleared_sets {
+            self.clear_generated_file_owner(&cleared).await;
         }
-        for key in affected_keys {
+        for key in outcome.affected_keys {
             if self.refresh_generated_file_cleanup_warning(&key).await {
                 self.broadcast_service_update(&key).await;
             }
         }
-        completed
+        outcome.completed
     }
 
     async fn retry_deferred_generated_file_cleanups_for_instance(
@@ -9380,7 +8749,7 @@ impl ProcessManager {
     pub async fn shutdown(&self) -> Result<()> {
         self.shutting_down.store(true, AtomicOrdering::Release);
         self.checkout_inspection_stop.notify_waiters();
-        self.watchers.lock().await.clear();
+        self.watch_cleanup.clear_watchers().await;
         // Drain transitions admitted before the shutdown request. Later
         // readers observe `shutting_down` before entering the admitted scope.
         let availability_shutdown_guard = self.availability_transition_gate.write().await;
@@ -9404,7 +8773,7 @@ impl ProcessManager {
             availability_guards.push(coordinator.runtime.lock().await);
         }
         let _runtime_projection_guard = self.runtime_projection_lock.write().await;
-        self.watchers.lock().await.clear();
+        self.watch_cleanup.clear_watchers().await;
         let controllers_to_stop = {
             let services = self.services.lock().await;
             services
@@ -14739,7 +14108,7 @@ impl ProcessManager {
             let (path, transition_lock) = self.transition_lock_for_path(&path).await;
             let _transition_guard = transition_lock.lock().await;
             if !self.is_shutting_down() && self.path_matches_instance(&path, instance_id).await {
-                self.forgotten_reload_paths.lock().await.remove(&path);
+                self.watch_cleanup.unforget_path(&path).await;
                 self.watch_config(path).await;
             }
         }
@@ -15434,11 +14803,8 @@ impl ProcessManager {
                 self.availability_runtime_identity(instance_id).await;
             let (action, clear_on_success, applied_config) = match decision {
                 ConvergenceDecision::EnsureUp => {
-                    let has_pending_reload = self
-                        .pending_config_reloads
-                        .lock()
-                        .await
-                        .contains(&instance_id);
+                    let has_pending_reload =
+                        self.watch_cleanup.has_pending_reload(instance_id).await;
                     let should_apply = options.apply_config_when_up
                         || has_pending_reload
                         || snapshot.last_convergence_error().is_some()
@@ -15479,7 +14845,7 @@ impl ProcessManager {
                 }
                 ConvergenceDecision::PreserveRuntimeUntil { .. } => {
                     if options.defer_config_reload_during_cooldown {
-                        self.pending_config_reloads.lock().await.insert(instance_id);
+                        self.watch_cleanup.mark_pending_reload(instance_id).await;
                     }
                     (Ok(()), false, false)
                 }
@@ -15493,10 +14859,7 @@ impl ProcessManager {
             };
 
             if action.is_ok() && applied_config {
-                self.pending_config_reloads
-                    .lock()
-                    .await
-                    .remove(&instance_id);
+                self.watch_cleanup.clear_pending_reload(instance_id).await;
             }
             let attempted_runtime_identity = if applied_config {
                 let identity_after_action = self.availability_runtime_identity(instance_id).await;

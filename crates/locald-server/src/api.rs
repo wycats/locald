@@ -244,7 +244,7 @@ async fn next_event_batch(
 }
 
 async fn handle_socket(mut socket: WebSocket, pm: Arc<ProcessManager>) {
-    let mut rx = pm.log_sender.subscribe();
+    let mut rx = pm.log_sender().subscribe();
     let recent = pm.get_recent_logs();
     for entry in recent {
         if let Ok(msg) = serde_json::to_string(&entry)

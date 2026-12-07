@@ -639,8 +639,8 @@ async fn handle_connection(
         }
         let mut subscription = subscribe_to_logs(
             project_instance_id,
-            &manager.log_sender,
-            &manager.instance_log_sender,
+            manager.log_sender(),
+            manager.instance_log_sender(),
         );
         let recent = manager.get_recent_logs_for_instance(project_instance_id);
 
