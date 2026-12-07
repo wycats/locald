@@ -37,6 +37,21 @@ enum Commands {
         /// Run in full mode (includes sudo + e2e)
         #[arg(long)]
         full: bool,
+        /// Run the Rust check lane (fmt, build/manifest, clippy, IPC ping, tests)
+        #[arg(long)]
+        rust: bool,
+        /// Run the dashboard check lane (lint, check, build)
+        #[arg(long)]
+        dashboard: bool,
+        /// Run the docs check lane (verify docs + docs build)
+        #[arg(long)]
+        docs: bool,
+        /// Run the VS Code extension check lane (npm test + clean generated out/)
+        #[arg(long)]
+        vscode: bool,
+        /// Run the untested-change tripwire before Rust checks
+        #[arg(long)]
+        tripwire: bool,
     },
     /// Asset management tasks
     Assets {
@@ -227,7 +242,24 @@ fn main() -> Result<()> {
     let sh = Shell::new()?;
 
     match cli.command {
-        Commands::Check { full } => check::run(&sh, full)?,
+        Commands::Check {
+            full,
+            rust,
+            dashboard,
+            docs,
+            vscode,
+            tripwire,
+        } => check::run(
+            &sh,
+            check::CheckOptions {
+                full,
+                rust,
+                dashboard,
+                docs,
+                vscode,
+                tripwire,
+            },
+        )?,
         Commands::Assets { command } => match command {
             AssetsCommands::Build => assets::build(&sh)?,
         },

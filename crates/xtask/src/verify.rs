@@ -384,7 +384,7 @@ pub fn docs_samples(sh: &Shell) -> Result<()> {
 
 pub fn phase(sh: &Shell) -> Result<()> {
     println!("Verifying Phase...");
-    check::run(sh, false)?;
+    check::run(sh, check::CheckOptions::all(false))?;
 
     println!("Running Phase 99 checks...");
     cmd!(sh, "cargo test -p locald-utils").run()?;

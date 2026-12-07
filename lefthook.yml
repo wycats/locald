@@ -1,32 +1,62 @@
+glob_matcher: doublestar
+
 pre-commit:
   parallel: true
   commands:
     fmt:
-      glob: "*.rs"
+      glob: "**/*.rs"
       run: cargo fmt --all
       stage_fixed: true
-    clippy:
-      glob: "*.rs"
-      run: cargo clippy -- -D warnings
     dashboard-lint:
       root: locald-dashboard
-      glob: "*.{js,ts,svelte}"
+      glob: "**/*.{js,ts,svelte}"
       run: pnpm lint
     dashboard-check:
       root: locald-dashboard
-      glob: "*.{js,ts,svelte}"
+      glob: "**/*.{js,ts,svelte}"
       run: pnpm check
     sync-manifesto:
       glob: "docs/design/**/*.md"
       run: node ./locald-docs/scripts/sync-manifesto.mjs && git add locald-docs/src/content/docs/concepts locald-docs/src/content/docs/internals
 
 pre-push:
-  parallel: true
+  parallel: false
   commands:
-    tripwire:
-      run: cargo xtask ci tripwire
-    rust-checks:
-      run: cargo xtask check
-    docs-build:
-      root: locald-dashboard
-      run: CI=true pnpm install && pnpm build
+    dashboard:
+      glob:
+        - "locald-dashboard/**"
+        - "pnpm-lock.yaml"
+        - "pnpm-workspace.yaml"
+        - "package.json"
+        - ".npmrc"
+        - ".pnpmfile.cjs"
+      run: cargo xtask check --dashboard
+    docs:
+      glob:
+        - "README.md"
+        - "locald-docs/**"
+        - "docs/design/**"
+        - "docs/surface/cli-manifest.json"
+        - "pnpm-lock.yaml"
+        - "pnpm-workspace.yaml"
+        - "package.json"
+        - ".npmrc"
+        - ".pnpmfile.cjs"
+      run: cargo xtask check --docs
+    vscode:
+      glob:
+        - "locald-vscode/**"
+      run: cargo xtask check --vscode
+    rust:
+      glob:
+        - "**/*.rs"
+        - "**/Cargo.toml"
+        - "**/Cargo.lock"
+        - "Cargo.toml"
+        - "Cargo.lock"
+        - "clippy.toml"
+        - "rust-toolchain*"
+        - ".cargo/**"
+        - ".config/nextest.toml"
+        - "docs/surface/cli-manifest.json"
+      run: cargo xtask check --rust --tripwire

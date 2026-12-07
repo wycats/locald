@@ -37,19 +37,7 @@ pub fn verify_docs(sh: &Shell) -> Result<()> {
 
     // Check active RFCs
     let rfc_dir = sh.current_dir().join("docs/rfcs");
-    let mut active_rfcs = 0;
-    if rfc_dir.exists() {
-        for entry in std::fs::read_dir(rfc_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "md") {
-                let content = std::fs::read_to_string(&path)?;
-                if content.lines().any(|l| l.starts_with("stage: 2")) {
-                    active_rfcs += 1;
-                }
-            }
-        }
-    }
+    let active_rfcs = count_active_rfcs(&rfc_dir)?;
 
     if active_rfcs == 0 {
         println!("Note: No active RFCs (Stage 2: Available) found.");
@@ -69,6 +57,26 @@ pub fn verify_docs(sh: &Shell) -> Result<()> {
 
     println!("Documentation checks passed.");
     Ok(())
+}
+
+fn count_active_rfcs(rfc_dir: &std::path::Path) -> Result<usize> {
+    let mut active_rfcs = 0;
+    for dir in [rfc_dir.to_path_buf(), rfc_dir.join("stage-2")] {
+        if !dir.exists() {
+            continue;
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+                let content = std::fs::read_to_string(&path)?;
+                if content.lines().any(|l| l.starts_with("stage: 2")) {
+                    active_rfcs += 1;
+                }
+            }
+        }
+    }
+    Ok(active_rfcs)
 }
 
 fn verify_docs_screenshots(sh: &Shell) -> Result<()> {
@@ -551,5 +559,21 @@ mod tests {
     fn strip_prompt_removes_dollar_prefix() {
         assert_eq!(strip_prompt("$ locald ping"), "locald ping");
         assert_eq!(strip_prompt("locald ping"), "locald ping");
+    }
+
+    #[test]
+    fn count_active_rfcs_checks_root_and_stage_2() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rfc_root = dir.path();
+        std::fs::create_dir_all(rfc_root.join("stage-2"))?;
+        std::fs::create_dir_all(rfc_root.join("stage-1"))?;
+
+        std::fs::write(rfc_root.join("0001-root.md"), "stage: 2\n")?;
+        std::fs::write(rfc_root.join("stage-2/0002-active.md"), "stage: 2\n")?;
+        std::fs::write(rfc_root.join("stage-1/0003-draft.md"), "stage: 2\n")?;
+        std::fs::write(rfc_root.join("stage-2/0004-notes.txt"), "stage: 2\n")?;
+
+        assert_eq!(count_active_rfcs(rfc_root)?, 2);
+        Ok(())
     }
 }
