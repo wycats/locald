@@ -1104,6 +1104,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let control = Control::bind(Lease::reserve(dir.path()).unwrap().unwrap()).unwrap();
         let id = control.handle.status().instance;
+        let handle = control.handle();
+        let uid = nix::unistd::geteuid().as_raw();
         let catalog = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1112,25 +1114,46 @@ mod tests {
             .open(dir.path().join("catalog.writer.lock"))
             .unwrap();
         assert!(lock(&catalog).unwrap());
+        let (control_dropped_tx, control_dropped_rx) = std::sync::mpsc::channel();
+        let (release_catalog_tx, release_catalog_rx) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
             runtime.block_on(control.handle().stopped());
             drop(control);
-            std::thread::sleep(Duration::from_millis(200));
+            let _ = control_dropped_tx.send(());
+            let _ = release_catalog_rx.recv();
             drop(catalog);
         });
-        let error = stop_instance(
-            dir.path(),
-            nix::unistd::geteuid().as_raw(),
-            &id,
-            Duration::from_millis(100),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("process or catalog"));
+        let result = stop_instance(dir.path(), uid, &id, Duration::from_millis(500));
+        let dropped = control_dropped_rx.recv_timeout(Duration::from_secs(5));
+        handle.request_stop();
+        drop(release_catalog_tx);
         worker.join().unwrap();
-        assert_released(dir.path(), nix::unistd::geteuid().as_raw());
+        dropped.expect("worker must release control lease while catalog lock remains held");
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("process or catalog"));
+        assert_released(dir.path(), uid);
+    }
+
+    #[test]
+    fn stop_instance_fails_closed_when_only_catalog_lock_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let catalog = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join("catalog.writer.lock"))
+            .unwrap();
+        assert!(lock(&catalog).unwrap());
+        let error =
+            stop_instance(dir.path(), uid, "catalog-only", Duration::from_millis(50)).unwrap_err();
+        assert!(error.to_string().contains("process or catalog"));
+        drop(catalog);
+        assert_released(dir.path(), uid);
     }
 
     #[test]
@@ -1139,6 +1162,7 @@ mod tests {
         let control = Control::bind(Lease::reserve(dir.path()).unwrap().unwrap()).unwrap();
         let id = control.handle.status().instance;
         let uid = nix::unistd::geteuid().as_raw();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1149,13 +1173,17 @@ mod tests {
                 handle.stopped().await;
                 let retry = handle.next_stop_request();
                 handle.shutdown_blocked();
+                let _ = blocked_tx.send(());
                 tokio::time::timeout(Duration::from_secs(3), retry)
                     .await
                     .unwrap();
             });
             drop(control);
         });
-        assert!(stop_instance(dir.path(), uid, &id, Duration::from_millis(200)).is_err());
+        assert!(stop_instance(dir.path(), uid, &id, Duration::from_millis(500)).is_err());
+        blocked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must reach shutdown_blocked");
         let Observation::Present(status) = observe(dir.path(), uid).unwrap() else {
             panic!("failed cleanup must retain ownership")
         };
