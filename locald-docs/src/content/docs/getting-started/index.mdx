@@ -3,27 +3,26 @@ title: Your First Project
 description: Bring your web command into locald and work on your project. Save the setup when it belongs in the repo.
 ---
 
-This guide describes the managed-try implementation in this source revision.
-Older releases run `try` in the terminal and do not provide this workflow.
-Check `locald try --help`: it should describe a daemon-managed command.
-
 Start with the command you already use. `locald try` brings it into locald so
 you can open the app, use its logs and work on the project. Keep using that
 setup for as long as you like. Save it when putting it in the repo becomes useful.
 
 ## Install and set up once
 
-Obtain a build for your platform. The public installer currently supports Linux;
-a supported macOS download and fresh-machine walkthrough are still being prepared.
-For source development, the repository is
-[wycats/locald](https://github.com/wycats/locald), and the CLI crate is
-`crates/locald-cli`. Follow the repository build instructions.
+Install the latest release on macOS (Apple Silicon or Intel; Developer ID signed
+and Apple-notarized) or Linux (`x86_64` or `aarch64`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wycats/locald/main/install.sh | sh
+```
 
 With that build installed, run the one-time privileged setup:
 
 ```sh
-sudo locald admin setup
+sudo ~/.local/bin/locald admin setup
 ```
+
+To upgrade an existing installation in place later, run `locald selfupgrade`.
 
 This establishes the helper, trusted HTTPS and stable `*.localhost` domains on
 ports 80/443. If setup fails, repair it before continuing; a high-port URL or a
