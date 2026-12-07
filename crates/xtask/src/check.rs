@@ -1,20 +1,224 @@
-use anyhow::Result;
-use std::path::PathBuf;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xshell::{Shell, cmd};
 
-use crate::{docs, util};
+use crate::{ci, docs, util};
 
-pub fn run(sh: &Shell, full: bool) -> Result<()> {
-    println!("Running checks (full={})...", full);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    pub full: bool,
+    pub rust: bool,
+    pub dashboard: bool,
+    pub docs: bool,
+    pub vscode: bool,
+    pub tripwire: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedLanes {
+    pub dashboard: bool,
+    pub docs: bool,
+    pub vscode: bool,
+    pub rust: bool,
+    pub full: bool,
+    pub tripwire: bool,
+}
+
+impl CheckOptions {
+    pub const fn all(full: bool) -> Self {
+        Self {
+            full,
+            rust: false,
+            dashboard: false,
+            docs: false,
+            vscode: false,
+            tripwire: false,
+        }
+    }
+
+    pub const fn resolved_lanes(self) -> ResolvedLanes {
+        let any_lane = self.rust || self.dashboard || self.docs || self.vscode;
+        if !any_lane {
+            ResolvedLanes {
+                dashboard: true,
+                docs: true,
+                vscode: self.full,
+                rust: true,
+                full: self.full,
+                tripwire: self.tripwire,
+            }
+        } else {
+            ResolvedLanes {
+                dashboard: self.dashboard,
+                docs: self.docs,
+                vscode: self.vscode,
+                rust: self.rust,
+                full: self.full,
+                tripwire: self.tripwire,
+            }
+        }
+    }
+}
+
+pub fn run(sh: &Shell, opts: CheckOptions) -> Result<()> {
+    let lanes = opts.resolved_lanes();
+    println!(
+        "Running checks (dashboard={}, docs={}, vscode={}, rust={}, full={}, tripwire={})...",
+        lanes.dashboard, lanes.docs, lanes.vscode, lanes.rust, lanes.full, lanes.tripwire
+    );
+
+    if lanes.dashboard {
+        run_dashboard(sh)?;
+    }
+    if lanes.docs {
+        run_docs(sh)?;
+    }
+    if lanes.vscode {
+        run_vscode(sh)?;
+    }
+    if lanes.rust {
+        run_rust(sh, lanes.full, lanes.tripwire)?;
+    }
+
+    println!("All checks passed.");
+    Ok(())
+}
+
+fn run_dashboard(sh: &Shell) -> Result<()> {
+    println!("Running dashboard checks...");
+    let repo_root = sh.current_dir();
+    ensure_pnpm_deps(
+        sh,
+        &repo_root,
+        &repo_root.join("locald-dashboard"),
+        "locald-dashboard",
+    )?;
+    cmd!(sh, "pnpm --filter locald-dashboard lint").run()?;
+    cmd!(sh, "pnpm --filter locald-dashboard check").run()?;
+    cmd!(sh, "pnpm --filter locald-dashboard build").run()?;
+    Ok(())
+}
+
+fn run_docs(sh: &Shell) -> Result<()> {
+    println!("Running docs checks...");
+    docs::verify_docs(sh)?;
+
+    let repo_root = sh.current_dir();
+    ensure_pnpm_deps(
+        sh,
+        &repo_root,
+        &repo_root.join("locald-docs"),
+        "locald-docs",
+    )?;
+    cmd!(sh, "pnpm --filter locald-docs build").run()?;
+    Ok(())
+}
+
+fn run_vscode(sh: &Shell) -> Result<()> {
+    println!("Running VS Code extension checks...");
+    let repo_root = sh.current_dir();
+    let vscode_dir = repo_root.join("locald-vscode");
+
+    {
+        let _dir = sh.push_dir(&vscode_dir);
+        if npm_ci_needed(&vscode_dir) {
+            println!("Installing locald-vscode dependencies (npm ci)...");
+            cmd!(sh, "npm ci").run()?;
+        } else {
+            println!("Skipping npm ci for locald-vscode (node_modules up to date).");
+        }
+
+        let out_dir = vscode_dir.join("out");
+        if out_dir.exists() {
+            std::fs::remove_dir_all(&out_dir)
+                .with_context(|| format!("Failed to clean {}", out_dir.display()))?;
+        }
+        cmd!(sh, "npm test").run()?;
+    }
+
+    cmd!(sh, "git diff --exit-code -- locald-vscode/out")
+        .run()
+        .context("locald-vscode/out has uncommitted diff after rebuild")?;
+    let untracked = cmd!(
+        sh,
+        "git status --porcelain --untracked-files=all -- locald-vscode/out"
+    )
+    .read()?;
+    if !untracked.trim().is_empty() {
+        anyhow::bail!(
+            "locald-vscode/out has dirty or untracked files:\n{}",
+            untracked.trim_end()
+        );
+    }
+
+    Ok(())
+}
+
+fn run_rust(sh: &Shell, full: bool, tripwire: bool) -> Result<()> {
+    if tripwire {
+        ci::tripwire(sh, "origin/main".to_string())?;
+    }
 
     // Never reuse a developer's existing `check` sandbox or registrations.
+    let sandbox = reserve_check_sandbox()?;
+
+    println!("Running rustfmt...");
+    cmd!(sh, "cargo fmt --all -- --check").run()?;
+
+    println!("Building locald CLI (default features)...");
+    cmd!(sh, "cargo build -p locald-cli").run()?;
+
+    println!("Checking CLI surface manifest is up to date...");
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"));
+    let locald = sh.current_dir().join(target).join("debug/locald");
+    verify_cli_manifest(sh, &locald)?;
+
+    println!("Running clippy...");
+    cmd!(sh, "cargo clippy -- -D warnings").run()?;
+
+    println!("Running IPC verification...");
+    verify_ipc_ping(sh, &locald, &sandbox)?;
+
+    let use_nextest = has_cargo_nextest(sh);
+    if use_nextest {
+        println!("Running unit tests (default features via cargo-nextest)...");
+        cmd!(sh, "cargo nextest run --tests").run()?;
+
+        println!("Running experimental CLI tests (locald-cli --all-features via cargo-nextest)...");
+        cmd!(sh, "cargo nextest run -p locald-cli --tests --all-features").run()?;
+    } else {
+        println!("Running unit tests (default features via cargo test)...");
+        cmd!(sh, "cargo test --tests").run()?;
+
+        println!("Running experimental CLI tests (locald-cli --all-features via cargo test)...");
+        cmd!(sh, "cargo test -p locald-cli --tests --all-features").run()?;
+    }
+
+    if full {
+        println!("Running full checks (sudo + e2e)...");
+        cmd!(sh, "cargo build -p locald-cli --all-features").run()?;
+        cmd!(sh, "cargo build -p locald-shim").run()?;
+
+        println!("Installing privileged shim (requires sudo)...");
+        cmd!(sh, "sudo {locald} --sandbox=prepush admin setup").run()?;
+        cmd!(sh, "sudo {locald} --sandbox=prepush admin setup").run()?;
+
+        cmd!(sh, "cargo test -p locald-e2e --tests --all-features").run()?;
+    }
+
+    Ok(())
+}
+
+fn reserve_check_sandbox() -> Result<String> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
     let base =
         PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME not set"))?)
             .join(".local/share/locald/sandboxes");
     std::fs::create_dir_all(&base)?;
-    let sandbox = (0..128_u64)
+    (0..128_u64)
         .find_map(|offset| {
             // Keep the full control-socket path below Darwin's 104-byte limit.
             let name = format!("c{:016x}", nonce.wrapping_add(offset));
@@ -35,19 +239,10 @@ pub fn run(sh: &Shell, full: bool) -> Result<()> {
                 Err(error) => Some(Err(error.into())),
             }
         })
-        .ok_or_else(|| anyhow::anyhow!("Could not reserve a fresh check sandbox"))??;
+        .ok_or_else(|| anyhow::anyhow!("Could not reserve a fresh check sandbox"))?
+}
 
-    println!("Running rustfmt...");
-    cmd!(sh, "cargo fmt --all -- --check").run()?;
-
-    println!("Running cargo build...");
-    cmd!(sh, "cargo build").run()?;
-
-    println!("Checking CLI surface manifest is up to date...");
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"));
-    let locald = sh.current_dir().join(target).join("debug/locald");
+fn verify_cli_manifest(sh: &Shell, locald: &Path) -> Result<()> {
     let mut output = cmd!(sh, "{locald} __surface cli-manifest").read()?;
     if !output.ends_with('\n') {
         output.push('\n');
@@ -65,28 +260,10 @@ pub fn run(sh: &Shell, full: bool) -> Result<()> {
         return Err(anyhow::anyhow!("CLI surface manifest mismatch"));
     }
 
-    println!("Running clippy...");
-    cmd!(sh, "cargo clippy -- -D warnings").run()?;
+    Ok(())
+}
 
-    println!("Building dashboard (CI-equivalent)...");
-    cmd!(
-        sh,
-        "pnpm --filter locald-dashboard install --frozen-lockfile"
-    )
-    .env("CI", "1")
-    .run()?;
-    cmd!(sh, "pnpm --filter locald-dashboard build").run()?;
-
-    println!("Running docs checks...");
-    docs::verify_docs(sh)?;
-
-    println!("Running docs build...");
-    cmd!(sh, "pnpm --filter locald-docs install --frozen-lockfile")
-        .env("CI", "1")
-        .run()?;
-    cmd!(sh, "pnpm --filter locald-docs build").run()?;
-
-    println!("Running IPC verification...");
+fn verify_ipc_ping(sh: &Shell, locald: &Path, sandbox: &str) -> Result<()> {
     let http = std::net::TcpListener::bind("127.0.0.1:0")?;
     let https = std::net::TcpListener::bind("127.0.0.1:0")?;
     let http_port = http.local_addr()?.port().to_string();
@@ -95,8 +272,7 @@ pub fn run(sh: &Shell, full: bool) -> Result<()> {
     let _env_guard_http = sh.push_env("LOCALD_HTTP_PORT", &http_port);
     let _env_guard_https = sh.push_env("LOCALD_HTTPS_PORT", &https_port);
 
-    // Start server in background
-    let mut child = std::process::Command::new(&locald)
+    let mut child = std::process::Command::new(locald)
         .arg("server")
         .arg("start")
         .arg(format!("--sandbox={}", sandbox))
@@ -117,7 +293,6 @@ pub fn run(sh: &Shell, full: bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     };
 
-    // Shutdown
     let _ = cmd!(sh, "{locald} server shutdown --sandbox={sandbox}").run();
     let stop_deadline = Instant::now() + Duration::from_secs(10);
     while child.try_wait()?.is_none() {
@@ -131,33 +306,224 @@ pub fn run(sh: &Shell, full: bool) -> Result<()> {
     }
 
     match ping_result {
-        Ok(output) if output.contains("Pong") => println!("IPC Ping successful"),
+        Ok(output) if output.contains("Pong") => {
+            println!("IPC Ping successful");
+            Ok(())
+        }
         _ => {
             println!("IPC Ping failed");
-            return Err(anyhow::anyhow!("IPC Ping failed"));
+            Err(anyhow::anyhow!("IPC Ping failed"))
         }
     }
+}
 
-    println!("Running unit tests...");
-    cmd!(sh, "cargo test --tests --all-features").run()?;
+fn has_cargo_nextest(sh: &Shell) -> bool {
+    util::which::which("cargo-nextest").is_some()
+        || cmd!(sh, "cargo nextest --version").quiet().run().is_ok()
+}
 
-    if full {
-        println!("Running full checks (sudo + e2e)...");
-        // Ensure binaries exist
-        cmd!(sh, "cargo build -p locald-cli --all-features").run()?;
-        cmd!(sh, "cargo build -p locald-shim").run()?;
+fn ensure_pnpm_deps(sh: &Shell, repo_root: &Path, pkg_dir: &Path, filter: &str) -> Result<()> {
+    if pnpm_install_needed(repo_root, pkg_dir) {
+        println!("Installing {filter} dependencies (pnpm install --frozen-lockfile)...");
+        cmd!(sh, "pnpm --filter {filter} install --frozen-lockfile")
+            .env("CI", "1")
+            .run()?;
+    } else {
+        println!("Skipping pnpm install for {filter} (node_modules up to date).");
+    }
+    Ok(())
+}
 
-        // Install shim
-        println!("Installing privileged shim (requires sudo)...");
-        cmd!(sh, "sudo {locald} --sandbox=prepush admin setup").run()?;
-
-        // Re-install shim (just in case)
-        cmd!(sh, "sudo {locald} --sandbox=prepush admin setup").run()?;
-
-        // Run e2e
-        cmd!(sh, "cargo test -p locald-e2e --tests --all-features").run()?;
+fn pnpm_install_needed(repo_root: &Path, pkg_dir: &Path) -> bool {
+    let modules_yaml = repo_root.join("node_modules/.modules.yaml");
+    if !modules_yaml.is_file() || !pkg_dir.join("node_modules").exists() {
+        return true;
     }
 
-    println!("All checks passed.");
-    Ok(())
+    let Ok(modules_mtime) = std::fs::metadata(&modules_yaml).and_then(|m| m.modified()) else {
+        return true;
+    };
+
+    is_newer_than(
+        &[
+            repo_root.join("pnpm-lock.yaml"),
+            repo_root.join("package.json"),
+            pkg_dir.join("package.json"),
+        ],
+        modules_mtime,
+    )
+}
+
+fn npm_ci_needed(vscode_dir: &Path) -> bool {
+    let lock_marker = vscode_dir.join("node_modules/.package-lock.json");
+    if !lock_marker.is_file() {
+        return true;
+    }
+
+    let Ok(marker_mtime) = std::fs::metadata(&lock_marker).and_then(|m| m.modified()) else {
+        return true;
+    };
+
+    is_newer_than(
+        &[
+            vscode_dir.join("package-lock.json"),
+            vscode_dir.join("package.json"),
+        ],
+        marker_mtime,
+    )
+}
+
+fn is_newer_than(candidates: &[PathBuf], baseline: SystemTime) -> bool {
+    candidates.iter().any(|path| {
+        path.exists()
+            && std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .map_or(true, |mtime| mtime > baseline)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filetime::FileTime;
+
+    #[test]
+    fn resolved_lanes_default_to_umbrella() {
+        let lanes = CheckOptions::all(false).resolved_lanes();
+        assert_eq!(
+            lanes,
+            ResolvedLanes {
+                dashboard: true,
+                docs: true,
+                vscode: false,
+                rust: true,
+                full: false,
+                tripwire: false,
+            }
+        );
+
+        let full_lanes = CheckOptions::all(true).resolved_lanes();
+        assert_eq!(
+            full_lanes,
+            ResolvedLanes {
+                dashboard: true,
+                docs: true,
+                vscode: true,
+                rust: true,
+                full: true,
+                tripwire: false,
+            }
+        );
+    }
+
+    #[test]
+    fn resolved_lanes_respect_explicit_single_lane_and_tripwire() {
+        let docs_only = CheckOptions {
+            docs: true,
+            ..CheckOptions::default()
+        }
+        .resolved_lanes();
+        assert_eq!(
+            docs_only,
+            ResolvedLanes {
+                dashboard: false,
+                docs: true,
+                vscode: false,
+                rust: false,
+                full: false,
+                tripwire: false,
+            }
+        );
+
+        let rust_tripwire = CheckOptions {
+            rust: true,
+            tripwire: true,
+            ..CheckOptions::default()
+        }
+        .resolved_lanes();
+        assert_eq!(
+            rust_tripwire,
+            ResolvedLanes {
+                dashboard: false,
+                docs: false,
+                vscode: false,
+                rust: true,
+                full: false,
+                tripwire: true,
+            }
+        );
+
+        let umbrella_tripwire = CheckOptions {
+            tripwire: true,
+            ..CheckOptions::default()
+        }
+        .resolved_lanes();
+        assert!(umbrella_tripwire.dashboard);
+        assert!(umbrella_tripwire.docs);
+        assert!(umbrella_tripwire.rust);
+        assert!(umbrella_tripwire.tripwire);
+    }
+
+    #[test]
+    fn pnpm_install_needed_checks_presence_and_staleness() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let pkg = root.join("locald-docs");
+        std::fs::create_dir_all(&pkg)?;
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+        std::fs::write(root.join("package.json"), "{}\n")?;
+        std::fs::write(pkg.join("package.json"), "{}\n")?;
+
+        // Missing node_modules/.modules.yaml
+        assert!(pnpm_install_needed(root, &pkg));
+
+        // Root marker exists, but package node_modules is missing
+        std::fs::create_dir_all(root.join("node_modules"))?;
+        let modules_yaml = root.join("node_modules/.modules.yaml");
+        std::fs::write(&modules_yaml, "hoistedDependencies: {}\n")?;
+        assert!(pnpm_install_needed(root, &pkg));
+
+        // Both exist and manifests are older than .modules.yaml
+        std::fs::create_dir_all(pkg.join("node_modules"))?;
+        let old = FileTime::from_unix_time(1_700_000_000, 0);
+        let fresh = FileTime::from_unix_time(1_700_000_100, 0);
+        filetime::set_file_mtime(root.join("pnpm-lock.yaml"), old)?;
+        filetime::set_file_mtime(root.join("package.json"), old)?;
+        filetime::set_file_mtime(pkg.join("package.json"), old)?;
+        filetime::set_file_mtime(&modules_yaml, fresh)?;
+        assert!(!pnpm_install_needed(root, &pkg));
+
+        // Updating package manifest invalidates cache
+        let newer = FileTime::from_unix_time(1_700_000_200, 0);
+        filetime::set_file_mtime(pkg.join("package.json"), newer)?;
+        assert!(pnpm_install_needed(root, &pkg));
+
+        Ok(())
+    }
+
+    #[test]
+    fn npm_ci_needed_checks_presence_and_staleness() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let vscode = tmp.path();
+        std::fs::write(vscode.join("package-lock.json"), "{}\n")?;
+        std::fs::write(vscode.join("package.json"), "{}\n")?;
+
+        assert!(npm_ci_needed(vscode));
+
+        std::fs::create_dir_all(vscode.join("node_modules"))?;
+        let marker = vscode.join("node_modules/.package-lock.json");
+        std::fs::write(&marker, "{}\n")?;
+        let old = FileTime::from_unix_time(1_700_000_000, 0);
+        let fresh = FileTime::from_unix_time(1_700_000_100, 0);
+        filetime::set_file_mtime(vscode.join("package-lock.json"), old)?;
+        filetime::set_file_mtime(vscode.join("package.json"), old)?;
+        filetime::set_file_mtime(&marker, fresh)?;
+        assert!(!npm_ci_needed(vscode));
+
+        let newer = FileTime::from_unix_time(1_700_000_200, 0);
+        filetime::set_file_mtime(vscode.join("package-lock.json"), newer)?;
+        assert!(npm_ci_needed(vscode));
+
+        Ok(())
+    }
 }
