@@ -743,16 +743,16 @@ mod tests {
     fn workflow_triggers_on_xtask_changes_and_runs_xtask_package_macos() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let ci_yml = fs::read_to_string(repo_root.join(".github/workflows/ci.yml")).unwrap();
-        let job = ci_yml
+        let build_job = ci_yml
             .split("\n  macos-build:\n")
             .nth(1)
             .expect("macos-build job missing")
-            .split("\n  rust-tests-coverage:")
+            .split("\n  macos-tests:\n")
             .next()
-            .expect("rust-tests-coverage job missing");
+            .expect("macos-tests job missing");
 
         assert!(
-            job.contains(
+            build_job.contains(
                 "needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'"
             ),
             "macos-build must gate on rust or web changes"
@@ -770,7 +770,8 @@ mod tests {
             "- '**/Cargo.toml'",
             "- '**/Cargo.lock'",
             "- '.cargo/**'",
-            "- '.github/workflows/**'",
+            "- '.config/nextest.toml'",
+            "- '.github/workflows/ci.yml'",
             "- 'locald-dashboard/**'",
             "- 'locald-docs/**'",
             "- 'docs/design/**'",
@@ -802,15 +803,13 @@ mod tests {
             "Smoke test - help",
             "Preserve smoke-tested stable binary",
             "cargo run --locked -p xtask -- ci package-macos stage",
-            "Run unit tests (stable features)",
-            "Run unit tests (all features)",
             "Package verified macOS binary",
             "cargo run --locked -p xtask -- ci package-macos package",
             "Upload verified macOS binary",
         ];
         let mut last = 0;
         for marker in order {
-            let pos = job
+            let pos = build_job
                 .find(marker)
                 .unwrap_or_else(|| panic!("missing marker in macos-build: {marker}"));
             assert!(pos >= last, "out-of-order marker in macos-build: {marker}");
@@ -822,7 +821,7 @@ mod tests {
             "Package verified macOS binary",
             "Upload verified macOS binary",
         ] {
-            let step = job
+            let step = build_job
                 .split(&format!("- name: {step_name}"))
                 .nth(1)
                 .unwrap_or_else(|| panic!("missing step {step_name}"))
@@ -838,5 +837,37 @@ mod tests {
                 "step `{step_name}` must not use always()"
             );
         }
+    }
+
+    #[test]
+    fn workflow_runs_parallel_macos_nextest_matrix_with_timeout() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ci_yml = fs::read_to_string(repo_root.join(".github/workflows/ci.yml")).unwrap();
+        let nextest_toml = fs::read_to_string(repo_root.join(".config/nextest.toml")).unwrap();
+        assert!(
+            nextest_toml.contains("[profile.ci]") && nextest_toml.contains("slow-timeout"),
+            ".config/nextest.toml must define [profile.ci] slow-timeout"
+        );
+
+        let tests_job = ci_yml
+            .split("\n  macos-tests:\n")
+            .nth(1)
+            .expect("macos-tests job missing")
+            .split("\n  rust-tests-coverage:")
+            .next()
+            .expect("rust-tests-coverage job missing");
+        assert!(
+            tests_job.contains(
+                "needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'"
+            ),
+            "macos-tests must gate on rust or web changes"
+        );
+        assert!(
+            tests_job.contains("taiki-e/install-action@nextest")
+                && tests_job.contains("cargo nextest run --profile ci")
+                && tests_job.contains("--features channel-stable")
+                && tests_job.contains("--all-features"),
+            "macos-tests must run nextest for both stable and all-features"
+        );
     }
 }
