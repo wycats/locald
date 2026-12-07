@@ -1,3 +1,16 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use super::super::*;
+use super::support::*;
+use locald_core::config::{ExecServiceConfig, ServiceConfig};
+use locald_core::registry::Registry;
+use locald_core::service::RuntimeState;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::sync::{Mutex, Notify};
+
 #[test]
 fn prepared_catalog_rebase_preserves_other_project_and_initial_non_git_identity() {
     let directory = tempdir().expect("fixture directory");
@@ -11,43 +24,72 @@ fn prepared_catalog_rebase_preserves_other_project_and_initial_non_git_identity(
         .register_project(discovery.clone(), Some("waiting".into()))
         .expect("prepare waiting project");
     let claims = ProcessManager::build_domain_claims(waiting, &config, None).unwrap();
-    prepared.replace_configuration_projection(waiting, claims, []).unwrap();
+    prepared
+        .replace_configuration_projection(waiting, claims, [])
+        .unwrap();
 
     let mut current = original.clone();
-    let independent = current.register_project(ProjectDiscovery::NonGit {
-        project_root: directory.path().join("independent"),
-    }, Some("independent".into())).unwrap();
+    let independent = current
+        .register_project(
+            ProjectDiscovery::NonGit {
+                project_root: directory.path().join("independent"),
+            },
+            Some("independent".into()),
+        )
+        .unwrap();
     let independent_config = test_config_with_domain("independent", "independent.localhost");
-    let independent_claims = ProcessManager::build_domain_claims(independent, &independent_config, None).unwrap();
-    current.replace_configuration_projection(independent, independent_claims, []).unwrap();
+    let independent_claims =
+        ProcessManager::build_domain_claims(independent, &independent_config, None).unwrap();
+    current
+        .replace_configuration_projection(independent, independent_claims, [])
+        .unwrap();
     let independent_before = current.instances[&independent].clone();
 
     let rebased = ProcessManager::rebase_prepared_config_catalog(
         &original, &prepared, &current, discovery, waiting, &config, None, None, None, false,
-    ).expect("rebase independent publication");
+    )
+    .expect("rebase independent publication");
     assert_eq!(rebased.instances[&independent], independent_before);
-    assert_eq!(rebased.configuration_revision(waiting), prepared.configuration_revision(waiting));
-    assert_eq!(rebased.instances[&waiting].project_id, prepared.instances[&waiting].project_id);
+    assert_eq!(
+        rebased.configuration_revision(waiting),
+        prepared.configuration_revision(waiting)
+    );
+    assert_eq!(
+        rebased.instances[&waiting].project_id,
+        prepared.instances[&waiting].project_id
+    );
     assert_eq!(rebased.instances.len(), 2);
-    assert_eq!(rebased.domain_index().domains_for_instance(independent), current.domain_index().domains_for_instance(independent));
+    assert_eq!(
+        rebased.domain_index().domains_for_instance(independent),
+        current.domain_index().domains_for_instance(independent)
+    );
 }
 
 #[test]
 fn prepared_catalog_rebase_rejects_changed_project_generation() {
     let directory = tempdir().expect("fixture directory");
     let mut original = Registry::with_path(directory.path().join("catalog.json"));
-    let discovery = ProjectDiscovery::NonGit { project_root: directory.path().join("project") };
+    let discovery = ProjectDiscovery::NonGit {
+        project_root: directory.path().join("project"),
+    };
     let config = test_config_with_domain("project", "project.localhost");
-    let instance = original.register_project(discovery.clone(), Some("project".into())).unwrap();
+    let instance = original
+        .register_project(discovery.clone(), Some("project".into()))
+        .unwrap();
     let claims = ProcessManager::build_domain_claims(instance, &config, None).unwrap();
     let mut prepared = original.clone();
-    prepared.replace_configuration_projection(instance, claims.clone(), []).unwrap();
+    prepared
+        .replace_configuration_projection(instance, claims.clone(), [])
+        .unwrap();
     let mut current = original.clone();
-    current.replace_configuration_projection(instance, claims, []).unwrap();
+    current
+        .replace_configuration_projection(instance, claims, [])
+        .unwrap();
 
     let error = ProcessManager::rebase_prepared_config_catalog(
         &original, &prepared, &current, discovery, instance, &config, None, None, None, false,
-    ).expect_err("stale project preparation must be rejected");
+    )
+    .expect_err("stale project preparation must be rejected");
     assert!(error.to_string().contains("project configuration changed"));
 }
 
@@ -55,65 +97,125 @@ fn prepared_catalog_rebase_rejects_changed_project_generation() {
 async fn independent_persistence_completes_while_required_ownership_read_waits() {
     let directory = tempdir().expect("fixture directory");
     let manager = unregistered_availability_manager(directory.path());
-    let waiting = uuid::Uuid::new_v4().to_string().parse::<ProjectInstanceId>().unwrap();
-    let independent = uuid::Uuid::new_v4().to_string().parse::<ProjectInstanceId>().unwrap();
+    let waiting = uuid::Uuid::new_v4()
+        .to_string()
+        .parse::<ProjectInstanceId>()
+        .unwrap();
+    let independent = uuid::Uuid::new_v4()
+        .to_string()
+        .parse::<ProjectInstanceId>()
+        .unwrap();
     let waiting_key = ServiceKey::new(waiting, "web");
     let independent_key = ServiceKey::new(independent, "web");
     let identity = test_process_identity(1234, 32001, "/fixture/owned-process");
-    let mut waiting_controller = TestController::new("waiting:web", RuntimeState {
-        pid: Some(32001), port: Some(32002), status: ServiceState::Running,
-        health_status: HealthStatus::Healthy,
-    });
+    let mut waiting_controller = MockController::new(
+        "waiting:web",
+        RuntimeState {
+            pid: Some(32001),
+            port: Some(32002),
+            status: ServiceState::Running,
+            health_status: HealthStatus::Healthy,
+        },
+    );
     waiting_controller.owned_process_id = Some(32001);
     waiting_controller.process_identity = Some(identity.clone());
-    let waiting_controller: Arc<Mutex<dyn ServiceController>> = Arc::new(Mutex::new(waiting_controller));
-    let independent_controller: Arc<Mutex<dyn ServiceController>> = Arc::new(Mutex::new(TestController::new("independent:web", RuntimeState {
-        pid: Some(32003), port: Some(32004), status: ServiceState::Running,
-        health_status: HealthStatus::Healthy,
-    })));
+    let waiting_controller: Arc<Mutex<dyn ServiceController>> =
+        Arc::new(Mutex::new(waiting_controller));
+    let independent_controller: Arc<Mutex<dyn ServiceController>> =
+        Arc::new(Mutex::new(MockController::new(
+            "independent:web",
+            RuntimeState {
+                pid: Some(32003),
+                port: Some(32004),
+                status: ServiceState::Running,
+                health_status: HealthStatus::Healthy,
+            },
+        )));
     for (instance, key, name, controller) in [
-        (waiting, waiting_key.clone(), "waiting", waiting_controller.clone()),
-        (independent, independent_key.clone(), "independent", independent_controller),
+        (
+            waiting,
+            waiting_key.clone(),
+            "waiting",
+            waiting_controller.clone(),
+        ),
+        (
+            independent,
+            independent_key.clone(),
+            "independent",
+            independent_controller,
+        ),
     ] {
         let mut service = test_service(
             test_config_with_domain(name, &format!("{name}.localhost")),
             ServiceConfig::Legacy(ExecServiceConfig::default()),
-            ServiceRuntime::Controller(controller), directory.path().join(name),
+            ServiceRuntime::Controller(controller),
+            directory.path().join(name),
         );
         service.instance_id = instance;
         manager.services.lock().await.insert(key, service);
     }
-    manager.persist_state_checked().await.expect("record known ownership");
+    manager
+        .persist_state_checked()
+        .await
+        .expect("record known ownership");
     let held_controller = waiting_controller.lock().await;
     let required_waiting = manager.persist_state_for_instance_checked(Some(waiting));
     tokio::pin!(required_waiting);
-    assert!(futures_util::poll!(&mut required_waiting).is_pending(),
-        "the waiting project's required ownership read is in flight");
-    tokio::time::timeout(Duration::from_secs(1), manager.persist_state_for_instance_checked(Some(independent)))
-        .await.expect("independent publication must not wait for busy controller")
-        .expect("persist independent project");
+    assert!(
+        futures_util::poll!(&mut required_waiting).is_pending(),
+        "the waiting project's required ownership read is in flight"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        manager.persist_state_for_instance_checked(Some(independent)),
+    )
+    .await
+    .expect("independent publication must not wait for busy controller")
+    .expect("persist independent project");
     let state = manager.state_manager.load().await.unwrap();
-    let retained = state.services.iter().find(|service| service.service_key.as_ref() == Some(&waiting_key)).unwrap();
+    let retained = state
+        .services
+        .iter()
+        .find(|service| service.service_key.as_ref() == Some(&waiting_key))
+        .unwrap();
     assert_eq!(retained.pid, Some(32001));
     assert_eq!(retained.process_identity.as_ref(), Some(&identity));
-    assert!(state.services.iter().any(|service| service.service_key.as_ref() == Some(&independent_key)));
+    assert!(
+        state
+            .services
+            .iter()
+            .any(|service| service.service_key.as_ref() == Some(&independent_key))
+    );
     drop(held_controller);
-    required_waiting.await.expect("waiting ownership read finishes after release");
+    required_waiting
+        .await
+        .expect("waiting ownership read finishes after release");
 }
 
 #[tokio::test]
 async fn busy_controller_cannot_reuse_another_generations_ownership() {
     let directory = tempdir().expect("fixture directory");
     let manager = unregistered_availability_manager(directory.path());
-    let instance = uuid::Uuid::new_v4().to_string().parse::<ProjectInstanceId>().unwrap();
+    let instance = uuid::Uuid::new_v4()
+        .to_string()
+        .parse::<ProjectInstanceId>()
+        .unwrap();
     let key = ServiceKey::new(instance, "web");
-    let controller: Arc<Mutex<dyn ServiceController>> = Arc::new(Mutex::new(TestController::new("project:web", RuntimeState {
-        pid: Some(32001), port: None, status: ServiceState::Running,
-        health_status: HealthStatus::Healthy,
-    })));
-    let mut service = test_service(test_config_with_domain("project", "project.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()), ServiceRuntime::Controller(controller.clone()),
-        directory.path().join("project"));
+    let controller: Arc<Mutex<dyn ServiceController>> = Arc::new(Mutex::new(MockController::new(
+        "project:web",
+        RuntimeState {
+            pid: Some(32001),
+            port: None,
+            status: ServiceState::Running,
+            health_status: HealthStatus::Healthy,
+        },
+    )));
+    let mut service = test_service(
+        test_config_with_domain("project", "project.localhost"),
+        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceRuntime::Controller(controller.clone()),
+        directory.path().join("project"),
+    );
     service.instance_id = instance;
     manager.services.lock().await.insert(key.clone(), service);
     manager.persist_state_checked().await.unwrap();
@@ -121,13 +223,28 @@ async fn busy_controller_cannot_reuse_another_generations_ownership() {
     let required = manager.persist_state_for_instance_checked(Some(instance));
     tokio::pin!(required);
     assert!(futures_util::poll!(&mut required).is_pending());
-    manager.services.lock().await.get_mut(&key).unwrap().controller_generation += 1;
-    let error = manager.persist_state_checked().await.expect_err("must not invent ownership for unseen generation");
+    manager
+        .services
+        .lock()
+        .await
+        .get_mut(&key)
+        .unwrap()
+        .controller_generation += 1;
+    let error = manager
+        .persist_state_checked()
+        .await
+        .expect_err("must not invent ownership for unseen generation");
     assert!(error.to_string().contains("no ownership snapshot"));
     let state = manager.state_manager.load().await.unwrap();
-    assert_eq!(state.services[0].pid, Some(32001), "failed observation must preserve the durable evidence");
+    assert_eq!(
+        state.services[0].pid,
+        Some(32001),
+        "failed observation must preserve the durable evidence"
+    );
     drop(held_controller);
-    let error = required.await.expect_err("late required snapshot cannot cross controller generation");
+    let error = required
+        .await
+        .expect_err("late required snapshot cannot cross controller generation");
     assert!(error.to_string().contains("changed controller"));
 }
 
@@ -139,31 +256,64 @@ async fn another_project_finishes_while_controller_preparation_is_held() {
     std::fs::create_dir(&waiting_path).unwrap();
     std::fs::create_dir(&independent_path).unwrap();
     write_availability_worker_config(&waiting_path, "waiting", "waiting.localhost", &["web"]);
-    write_availability_worker_config(&independent_path, "independent", "independent.localhost", &["web"]);
+    write_availability_worker_config(
+        &independent_path,
+        "independent",
+        "independent.localhost",
+        &["web"],
+    );
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let mut manager = unregistered_availability_manager(directory.path());
-    manager.factories.insert(0, Arc::new(FirstPrepareDelayFactory {
-        creates: Arc::new(AtomicUsize::new(0)), entered: entered.clone(), release: release.clone(),
-    }));
+    manager.factories.insert(
+        0,
+        MockServiceFactory::first_prepare_delay(
+            Arc::new(AtomicUsize::new(0)),
+            entered.clone(),
+            release.clone(),
+        ),
+    );
     let manager = Arc::new(manager);
     let waiting = tokio::spawn({
         let manager = manager.clone();
         async move { manager.apply_config(waiting_path, None, false).await }
     });
     tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, entered.notified())
-        .await.expect("waiting project entered preparation");
-    tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, manager.apply_config(independent_path, None, false))
-        .await.expect("independent project must finish before releasing waiting preparation")
-        .expect("independent project becomes ready");
-    assert!(!waiting.is_finished(), "the held project has not been released");
+        .await
+        .expect("waiting project entered preparation");
+    tokio::time::timeout(
+        TEST_STARTUP_BOUNDARY_TIMEOUT,
+        manager.apply_config(independent_path, None, false),
+    )
+    .await
+    .expect("independent project must finish before releasing waiting preparation")
+    .expect("independent project becomes ready");
+    assert!(
+        !waiting.is_finished(),
+        "the held project has not been released"
+    );
     let persisted = manager.state_manager.load().await.unwrap();
-    assert!(persisted.services.iter().any(|service| service.name == "independent:web"
-        && service.status == ServiceState::Running && service.process_identity.is_some()));
-    assert!(persisted.services.iter().any(|service| service.name == "waiting:web"
-        && service.pid.is_none()), "retain the preparing controller's observed state");
+    assert!(
+        persisted
+            .services
+            .iter()
+            .any(|service| service.name == "independent:web"
+                && service.status == ServiceState::Running
+                && service.process_identity.is_some())
+    );
+    assert!(
+        persisted
+            .services
+            .iter()
+            .any(|service| service.name == "waiting:web" && service.pid.is_none()),
+        "retain the preparing controller's observed state"
+    );
     release.notify_one();
-    tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, waiting).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(manager.registry.lock().await.instances.len(), 2);
     manager.shutdown().await.unwrap();
 }
@@ -177,19 +327,21 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         root.join("notify.sock"),
         Arc::new(StateManager::with_path(root.join("state.json"))),
         Arc::new(Mutex::new(Registry::with_path(root.join("catalog.json")))),
-        Arc::new(Mutex::new(AttachmentStore::new(root.join("attachments.json")))),
+        Arc::new(Mutex::new(AttachmentStore::new(
+            root.join("attachments.json"),
+        ))),
         None,
         root.join("availability-data"),
         SharedAvailabilityClock::new(clock.clone()),
     )
     .expect("create initial large catalog manager");
-    manager.set_host_syncer(Arc::new(NoopHostSyncer));
+    manager.set_host_syncer(MockHostSetWriter::noop());
     manager.factories.insert(
         0,
-        Arc::new(LifecycleRecordingFactory {
-            events: Arc::new(StdMutex::new(Vec::new())),
-            creations: AtomicUsize::new(0),
-        }),
+        MockServiceFactory::lifecycle_recording(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ),
     );
 
     // Build 18 catalogued projects (well above INSPECTION_LIMIT = 8):
@@ -206,7 +358,10 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         let path = root.join(&name);
         std::fs::create_dir(&path).unwrap();
         write_availability_worker_config(&path, &name, &format!("{name}.localhost"), &["web"]);
-        manager.apply_config(path.clone(), None, false).await.unwrap();
+        manager
+            .apply_config(path.clone(), None, false)
+            .await
+            .unwrap();
         let (instance_id, _) = manager
             .required_availability_instance_for_path(&path)
             .await
@@ -252,7 +407,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
 
     let missing_git_path = root.join("missing-always-on-git");
     std::fs::create_dir(&missing_git_path).unwrap();
-    super::git(&missing_git_path, &["init", "--quiet"]);
+    git(&missing_git_path, &["init", "--quiet"]);
     write_availability_worker_config(
         &missing_git_path,
         "missing-always-on-git",
@@ -277,7 +432,10 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         let path = root.join(&name);
         std::fs::create_dir(&path).unwrap();
         write_availability_worker_config(&path, &name, &format!("{name}.localhost"), &["web"]);
-        manager.apply_config(path.clone(), None, false).await.unwrap();
+        manager
+            .apply_config(path.clone(), None, false)
+            .await
+            .unwrap();
         manager.project_set_always_on(&path, true).await.unwrap();
         let (instance_id, _) = manager
             .required_availability_instance_for_path(&path)
@@ -291,7 +449,10 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         let path = root.join(&name);
         std::fs::create_dir(&path).unwrap();
         write_availability_worker_config(&path, &name, &format!("{name}.localhost"), &["web"]);
-        manager.apply_config(path.clone(), None, false).await.unwrap();
+        manager
+            .apply_config(path.clone(), None, false)
+            .await
+            .unwrap();
         manager.project_set_always_on(&path, true).await.unwrap();
         manager.project_pause_availability(&path).await.unwrap();
         let (instance_id, _) = manager
@@ -347,10 +508,10 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
     .await;
     reopened.factories.insert(
         0,
-        Arc::new(LifecycleRecordingFactory {
-            events: Arc::new(StdMutex::new(Vec::new())),
-            creations: AtomicUsize::new(0),
-        }),
+        MockServiceFactory::lifecycle_recording(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ),
     );
     reopened
         .recover_and_migrate_lifecycle_state()
@@ -436,7 +597,12 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
     // subsequent 30-second maintenance ticks.
     let idle_counts_before = missing_idle
         .iter()
-        .map(|(instance_id, _, _)| (*instance_id, reopened.project_inspection_count(*instance_id)))
+        .map(|(instance_id, _, _)| {
+            (
+                *instance_id,
+                reopened.project_inspection_count(*instance_id),
+            )
+        })
         .collect::<Vec<_>>();
 
     // Restore the non-Git AlwaysOn checkout at its exact last-known locator,
@@ -449,7 +615,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         &["web"],
     );
     std::fs::create_dir(&missing_git_path).unwrap();
-    super::git(&missing_git_path, &["init", "--quiet"]);
+    git(&missing_git_path, &["init", "--quiet"]);
     write_availability_worker_config(
         &missing_git_path,
         "missing-always-on-git",
@@ -475,7 +641,11 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         reopened.registry.lock().await.instances[&missing_returning_id].presence,
         CatalogPresence::Active
     );
-    assert!(reopened.project_runtime_is_ready(missing_returning_id).await);
+    assert!(
+        reopened
+            .project_runtime_is_ready(missing_returning_id)
+            .await
+    );
 
     // Replacement Git checkout at the missing Git locator must NOT be adopted.
     assert_eq!(
@@ -497,15 +667,19 @@ async fn config_discovery_succeeds_while_checkout_verification_slots_are_saturat
     let mut manager = unregistered_availability_manager(directory.path());
     manager.factories.insert(
         0,
-        Arc::new(LifecycleRecordingFactory {
-            events: Arc::new(StdMutex::new(Vec::new())),
-            creations: AtomicUsize::new(0),
-        }),
+        MockServiceFactory::lifecycle_recording(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ),
     );
 
     // Exhaust all checkout-verification slots to simulate concurrent/stuck inspectors.
     let mut held_permits = Vec::new();
-    while let Ok(permit) = manager.checkout_inspection_slots.clone().try_acquire_owned() {
+    while let Ok(permit) = manager
+        .checkout_inspection_slots
+        .clone()
+        .try_acquire_owned()
+    {
         held_permits.push(permit);
     }
     assert_eq!(
@@ -531,19 +705,22 @@ async fn shutdown_clears_config_watchers_and_ignores_late_reloads() {
     let root = std::fs::canonicalize(directory.path()).expect("canonicalize watcher root");
     let path = root.join("watched-git");
     std::fs::create_dir(&path).unwrap();
-    super::git(&path, &["init", "--quiet"]);
+    git(&path, &["init", "--quiet"]);
     write_availability_worker_config(&path, "watched-git", "watched-git.localhost", &["web"]);
 
     let mut manager = unregistered_availability_manager(&root);
     manager.factories.insert(
         0,
-        Arc::new(LifecycleRecordingFactory {
-            events: Arc::new(StdMutex::new(Vec::new())),
-            creations: AtomicUsize::new(0),
-        }),
+        MockServiceFactory::lifecycle_recording(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ),
     );
 
-    manager.apply_config(path.clone(), None, false).await.unwrap();
+    manager
+        .apply_config(path.clone(), None, false)
+        .await
+        .unwrap();
     manager.watch_config(path.clone()).await;
     assert!(manager.watchers.lock().await.contains_key(&path));
 
@@ -552,7 +729,7 @@ async fn shutdown_clears_config_watchers_and_ignores_late_reloads() {
 
     std::fs::remove_dir_all(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    super::git(&path, &["init", "--quiet"]);
+    git(&path, &["init", "--quiet"]);
     write_availability_worker_config(&path, "watched-git", "watched-git.localhost", &["web"]);
 
     manager.reload_config(path.clone()).await.unwrap();
