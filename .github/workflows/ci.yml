@@ -81,7 +81,8 @@ jobs:
               - 'clippy.toml'
               - 'rust-toolchain*'
               - '.cargo/**'
-              - '.github/workflows/**'
+              - '.config/nextest.toml'
+              - '.github/workflows/ci.yml'
             web:
               - 'locald-dashboard/**'
               - 'e2e/node/locald-dashboard-e2e/**'
@@ -92,10 +93,10 @@ jobs:
               - '.pnpmfile.cjs'
               - 'docs/design/**'
               - 'locald-docs/**'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
             vscode:
               - 'locald-vscode/**'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
 
   mainline-health:
     name: Mainline Health
@@ -453,6 +454,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     needs: [changes]
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -472,7 +474,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' }}
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "ci-${{ runner.os }}"
+          shared-key: "ci-${{ runner.os }}-release"
 
       - name: Test artifact packaging contract
         if: ${{ steps.gate.outputs.run == 'true' }}
@@ -569,33 +571,6 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' }}
         run: cargo run --locked -p xtask -- ci package-macos stage --binary target/release/locald --stage "$RUNNER_TEMP/locald-macos-stable"
 
-      - name: Run unit tests (stable features)
-        if: ${{ steps.gate.outputs.run == 'true' }}
-        run: |
-          # Run tests with default features (stable channel).
-          # Excluded crates are genuinely Linux-only:
-          #   - locald-shim: Uses Linux namespaces, cgroups, capabilities
-          #   - locald-vmm: Linux KVM/microVM support
-          #   - locald-e2e: Integration tests requiring full Linux container stack
-          cargo test --lib --bin locald \
-            --workspace \
-            --features channel-stable \
-            --exclude locald-shim \
-            --exclude locald-vmm \
-            --exclude locald-e2e
-
-      - name: Run unit tests (all features)
-        if: ${{ steps.gate.outputs.run == 'true' }}
-        run: |
-          # Run tests with all features enabled (nightly channel).
-          # This ensures experimental features compile and pass tests on macOS.
-          cargo test --lib --bin locald \
-            --workspace \
-            --all-features \
-            --exclude locald-shim \
-            --exclude locald-vmm \
-            --exclude locald-e2e
-
       - name: Package verified macOS binary
         if: ${{ steps.gate.outputs.run == 'true' }}
         run: cargo run --locked -p xtask -- ci package-macos package --stage "$RUNNER_TEMP/locald-macos-stable" --output "$RUNNER_TEMP/locald-macos-artifact"
@@ -609,11 +584,125 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  macos-tests:
+    name: macOS Tests (${{ matrix.label }})
+    if: ${{ github.event_name != 'schedule' }}
+    needs: [changes]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: stable
+            cache_key: test-stable
+            cargo_args: --features channel-stable
+          - label: all features
+            cache_key: test-all
+            cargo_args: --all-features
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate
+        id: gate
+        run: echo "run=${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' }}" >> "$GITHUB_OUTPUT"
+
+      - name: No binary or embedded asset changes
+        if: ${{ steps.gate.outputs.run != 'true' }}
+        run: echo "No Rust or embedded dashboard/docs changes; skipping macOS tests."
+
+      - name: Install Rust
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: taiki-e/install-action@nextest
+
+      - name: Setup Rust cache
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-${{ runner.os }}-${{ matrix.cache_key }}"
+
+      - name: Cache built embedded UI assets
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        id: ui-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            locald-dashboard/build
+            locald-docs/dist
+          key: embedded-ui-v1-${{ hashFiles('locald-dashboard/**', 'locald-docs/**', 'docs/design/**', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+
+      - name: Refresh cached embedded UI timestamps
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit == 'true' }}
+        run: find locald-dashboard/build locald-docs/dist -type f -exec touch {} +
+
+      - name: Setup Node.js
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "25"
+
+      - name: Install pnpm
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: pnpm/action-setup@v2
+        with:
+          version: 10
+
+      - name: Get pnpm store directory
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
+        id: pnpm-store
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-store-macos-${{ hashFiles('locald-dashboard/pnpm-lock.yaml', 'locald-docs/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-macos-
+
+      - name: Build embedded UI assets
+        if: ${{ steps.gate.outputs.run == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm -C locald-dashboard install --frozen-lockfile
+          pnpm -C locald-dashboard build
+          pnpm -C locald-docs install --frozen-lockfile
+          pnpm -C locald-docs build
+
+      - name: Pre-build embedded macOS agent and helper (cached in workspace target)
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p locald-agent -p locald-helper
+          echo "LOCALD_PREBUILT_AGENT_PATH=$PWD/target/release/locald-agent" >> "$GITHUB_ENV"
+          echo "LOCALD_PREBUILT_HELPER_PATH=$PWD/target/release/locald-helper" >> "$GITHUB_ENV"
+
+      - name: Run unit tests (${{ matrix.label }})
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        run: |
+          cargo nextest run --profile ci --lib --bin locald \
+            --workspace \
+            ${{ matrix.cargo_args }} \
+            --exclude locald-shim \
+            --exclude locald-vmm \
+            --exclude locald-e2e
+
   rust-tests-coverage:
     name: Rust Tests + Coverage
     if: ${{ needs.changes.outputs.only_macos != 'true' }}
     needs: [changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
@@ -648,7 +737,7 @@ jobs:
 
           changed_files=$(git diff --name-only "$base_sha".."$head_sha")
 
-          if echo "$changed_files" | grep -Eq '(^|/)src/.*\.rs$|\.rs$|Cargo\.toml$|Cargo\.lock$|clippy\.toml$|^Cargo\.toml$|^Cargo\.lock$|^rust-toolchain|^\.github/workflows/'; then
+          if echo "$changed_files" | grep -Eq '(^|/)src/.*\.rs$|\.rs$|Cargo\.toml$|Cargo\.lock$|clippy\.toml$|^Cargo\.toml$|^Cargo\.lock$|^rust-toolchain|^\.github/workflows/ci\.yml$|^\.config/nextest\.toml$'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

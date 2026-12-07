@@ -1,0 +1,4 @@
+[profile.ci]
+# Fail fast on hung tests instead of waiting for GitHub Actions' 6-hour limit.
+slow-timeout = { period = "60s", terminate-after = 2 }
+fail-fast = false
