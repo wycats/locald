@@ -1,4 +1,9 @@
+use super::ProcessManager;
+use super::config_apply::{ConfigApplyOptions, ConfigIdentityExpectation, ConfigPhysicalIdentity};
+use super::lifecycle_transactions::LifecycleTargetResolution;
 use super::publication_store::CompleteHostSetSyncFailure;
+#[cfg(test)]
+use super::test_hooks::{HookPoint, TestCounter};
 use crate::port_allocator::PortGuard;
 use crate::publication::{
     PublisherAuthority, PublisherCandidateAcquisitionPreparation, PublisherPreparationDeadline,
@@ -6,21 +11,27 @@ use crate::publication::{
 };
 use anyhow::{Context, Result};
 use locald_core::config::LocaldConfig;
+use locald_core::config::ServiceConfig;
+use locald_core::ipc::Event;
 use locald_core::ipc::PublicationState;
 use locald_core::registry::Registry;
+use locald_core::service::ListenerName;
 use locald_core::service::{ServiceKey, ServiceName, ServiceRuntimeBindings};
 use locald_core::{
     DomainClaim, DomainError, DomainPattern, DomainTarget, ProjectInstanceId,
     PublishedHttpHealthPolicy, PublishedServiceAdmission, SemanticOrigin,
 };
 use locald_publisher_protocol as publisher_protocol;
+use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, watch};
+use tracing::{info, warn};
 
 pub(super) const MAX_PUBLISHER_BEGIN_OPERATIONS: usize = 256;
 
@@ -795,6 +806,726 @@ impl PublisherRuntime {
                 health_policy: declaration.health_policy.clone(),
             })
             .collect()
+    }
+}
+
+impl ProcessManager {
+    pub(super) async fn allocate_listener_runtime(
+        &self,
+        key: &ServiceKey,
+        service_config: &ServiceConfig,
+        primary_port: Option<u16>,
+        display_name: &str,
+    ) -> Result<ServiceListenerRuntime> {
+        let previous = self
+            .publisher
+            .listener_runtimes()
+            .lock()
+            .await
+            .get(key)
+            .map_or_else(BTreeMap::new, |runtime| {
+                runtime.bindings.listeners().clone()
+            });
+        let mut listeners = BTreeMap::new();
+        let mut guards = Vec::with_capacity(service_config.listeners().len());
+
+        for configured_name in service_config.listeners() {
+            let name = ListenerName::new(configured_name.clone());
+            let guard = if let Some(sticky_port) = previous.get(&name) {
+                if let Some(guard) = self.port_allocator.try_allocate_specific(*sticky_port) {
+                    info!(
+                        "Reusing listener {configured_name} port {sticky_port} for service {display_name}"
+                    );
+                    guard
+                } else {
+                    warn!(
+                        "Listener {configured_name} sticky port {sticky_port} for service {display_name} is taken, assigning a new port"
+                    );
+                    self.port_allocator.allocate()?
+                }
+            } else {
+                self.port_allocator.allocate()?
+            };
+            anyhow::ensure!(
+                Some(guard.port()) != primary_port,
+                "listener `{configured_name}` for service `{display_name}` collided with its primary port"
+            );
+            let port = guard.port();
+            listeners.insert(name, port);
+            guards.push(guard);
+        }
+
+        Ok(ServiceListenerRuntime {
+            bindings: ServiceRuntimeBindings::new(primary_port, listeners),
+            guards,
+        })
+    }
+
+    pub(super) async fn release_listener_guards(&self, key: &ServiceKey) {
+        self.publisher.release_listener_guards(key).await;
+    }
+
+    pub(super) async fn remove_listener_runtime(&self, key: &ServiceKey) {
+        self.publisher.remove_listener_runtime(key).await;
+    }
+
+    pub(super) async fn publish_publisher_pause_transition(
+        &self,
+        instance_id: ProjectInstanceId,
+        was_paused: bool,
+        is_paused: bool,
+    ) -> Result<bool> {
+        let changed = was_paused != is_paused;
+        // Always reaffirm the durable value. A prior lifecycle transaction can
+        // have committed while a resume barrier was pending; retrying the
+        // idempotent lifecycle operation must heal endpoint authority rather
+        // than returning early from the durable no-op.
+        let _publisher_transition = self.publisher.transition_lock().lock().await;
+        self.publisher
+            .authority()
+            .set_project_paused(instance_id, is_paused)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+            .context("failed to publish project pause policy to endpoint authority")?;
+        let has_published_declarations = self
+            .publication
+            .registry()
+            .lock()
+            .await
+            .published_declarations_for_instance(instance_id)
+            .is_some_and(|declarations| !declarations.is_empty());
+        if changed && has_published_declarations {
+            let _ = self.event_sender.send(Event::ServiceListChanged);
+        }
+        Ok(changed && has_published_declarations)
+    }
+
+    /// Resolve the stable project-instance identity fenced into publisher
+    /// acquisition requests without registering, starting, or attaching to
+    /// the project.
+    pub(crate) async fn resolve_published_endpoint_project_instance(
+        &self,
+        project_locator: &Path,
+    ) -> Result<ProjectInstanceId> {
+        anyhow::ensure!(
+            project_locator.is_absolute(),
+            "published endpoint project locator must be an absolute path"
+        );
+        anyhow::ensure!(
+            project_locator.to_str().is_some(),
+            "published endpoint project locator must be valid UTF-8"
+        );
+        if self
+            .pending_catalog_projection_for_path(project_locator)
+            .await
+            .is_some()
+        {
+            anyhow::bail!(
+                "locald is still checking the catalogued project at {}; retry publisher resolution after its startup checks finish",
+                project_locator.display()
+            );
+        }
+
+        match self.resolve_lifecycle_target(project_locator).await? {
+            LifecycleTargetResolution::Catalogued(target) => Ok(target.instance_id),
+            LifecycleTargetResolution::UnregisteredPhysical { instance_id } => Ok(instance_id),
+            LifecycleTargetResolution::UnresolvedLegacy => anyhow::bail!(
+                "published endpoint project identity is not stable yet; run `locald up` once from this non-Git project before publishing it"
+            ),
+            LifecycleTargetResolution::Ambiguous => anyhow::bail!(
+                "published endpoint project locator matches multiple catalogued project instances"
+            ),
+        }
+    }
+
+    /// Return the daemon-lifetime authority used by the dedicated publisher
+    /// transport after a request has crossed the manager's preparation gate.
+    #[must_use]
+    pub(crate) fn publisher_authority(&self) -> PublisherAuthority {
+        self.publisher.clone_authority()
+    }
+
+    /// Reconcile durable catalog identity and availability pause policy into
+    /// the daemon-lifetime publisher authority before transport discovery is
+    /// advertised.
+    pub(crate) async fn hydrate_publisher_availability_state(&self) -> Result<()> {
+        let _publication_guard = self.publication.lock().await;
+        let _publisher_transition = self.publisher.transition_lock().lock().await;
+        self.ensure_lifecycle_publication_available()?;
+        let catalog = self.publication.registry().lock().await.clone();
+        for instance_id in catalog.instances.keys().copied() {
+            if self.project_verification_pending(instance_id) {
+                self.publisher
+                    .authority()
+                    .set_project_verification_pending(instance_id)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
+        }
+        self.publisher
+            .authority()
+            .reconcile_catalog(&catalog)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+            .context("failed to reconcile publisher declarations during startup")?;
+
+        Ok(())
+    }
+
+    /// Publish only this project's verified policy. Reading its durable record
+    /// must not hold either global publication lock. A concurrent policy change
+    /// wins over the snapshot read here.
+    pub(crate) async fn hydrate_project_publisher_availability_state(
+        &self,
+        instance_id: ProjectInstanceId,
+    ) -> Result<()> {
+        let revision = self
+            .publisher
+            .authority()
+            .project_policy_revision(instance_id)
+            .await;
+        let paused = self
+            .availability
+            .load(instance_id)
+            .await?
+            .snapshot()
+            .await?
+            .is_paused();
+        let _publication_guard = self.publication.lock().await;
+        let _publisher_transition = self.publisher.transition_lock().lock().await;
+        self.ensure_lifecycle_publication_available()?;
+        self.publisher
+            .authority()
+            .hydrate_project_policy(instance_id, revision, paused)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+    }
+
+    /// Resolve and prepare one declared published service under the same
+    /// lifecycle/domain/hosts serialization boundary as configuration
+    /// publication.
+    pub(crate) async fn begin_published_endpoint_acquisition(
+        &self,
+        arguments: publisher_protocol::BeginAcquisitionArguments,
+        principal: PublisherPrincipal,
+    ) -> Result<publisher_protocol::BeginAcquisitionResult, publisher_protocol::ProtocolError> {
+        self.ensure_accepting_new_lifecycle_request()
+            .map_err(|error| {
+                publisher_protocol::ProtocolError::new(
+                    publisher_protocol::StableErrorCode::Internal,
+                    error.to_string(),
+                    Some("restart locald so lifecycle recovery can finish".to_owned()),
+                )
+            })?;
+        let project_locator = arguments.project_locator.as_path().to_path_buf();
+
+        // The expected stable identity is supplied by the caller. Reject its
+        // pending startup gate before touching the checkout or admitting work.
+        let expected_is_pending = self
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .keys()
+            .any(|instance| {
+                instance.as_uuid() == arguments.expected_project_instance_id.as_uuid()
+                    && self.project_verification_pending(*instance)
+            });
+        if expected_is_pending {
+            return Err(publisher_protocol::ProtocolError::new(
+                publisher_protocol::StableErrorCode::Internal,
+                "locald is still checking this project's checkout, availability setting, and previous processes",
+                Some("retry after this project's startup checks finish".to_owned()),
+            ));
+        }
+
+        let resolved = self
+            .resolve_published_endpoint_project_instance(&project_locator)
+            .await
+            .map_err(|error| {
+                publisher_protocol::ProtocolError::new(
+                    publisher_protocol::StableErrorCode::ProjectNotFound,
+                    error.to_string(),
+                    Some("run `locald up` once from this project, then retry".to_owned()),
+                )
+            })?;
+        if resolved.as_uuid() != arguments.expected_project_instance_id.as_uuid() {
+            return Err(publisher_protocol::ProtocolError::new(
+                publisher_protocol::StableErrorCode::ProjectInstanceMismatch,
+                "the project locator no longer resolves to the expected physical worktree",
+                Some("resolve the project through locald again before retrying".to_owned()),
+            ));
+        }
+        let key = ServiceKey::new(resolved, ServiceName::new(arguments.service_name.as_str()));
+        let lifecycle_availability = self
+            .ensure_publisher_lifecycle_available()
+            .map_err(|error| {
+                publisher_protocol::ProtocolError::new(
+                    publisher_protocol::StableErrorCode::Internal,
+                    error.to_string(),
+                    Some("restart locald so lifecycle recovery can finish".to_owned()),
+                )
+            });
+        let request = PublisherBeginRequest {
+            principal: principal.clone(),
+            replacement: arguments.replace_terminal_attempt_handle.clone(),
+        };
+        let admission = self.publisher.begin_operations().admit(&key, request)?;
+        let receiver = match admission {
+            PublisherBeginAdmission::Joined(receiver) => receiver,
+            PublisherBeginAdmission::Owner { id, receiver } => {
+                if let Err(error) = lifecycle_availability {
+                    self.publisher
+                        .begin_operations()
+                        .finish(&key, id, Err(error));
+                    return PublisherRuntime::wait_for_begin(receiver).await;
+                }
+                let admission_guard = PublisherBeginOwnerAdmissionGuard::new(
+                    self.publisher.begin_operations().clone(),
+                    key.clone(),
+                    id,
+                );
+                let deadline = match self
+                    .publisher
+                    .authority()
+                    .begin_candidate_preparation_deadline()
+                    .await
+                {
+                    Ok(deadline) => deadline,
+                    Err(error) => {
+                        self.publisher
+                            .begin_operations()
+                            .finish(&key, id, Err(error));
+                        admission_guard.disarm();
+                        return PublisherRuntime::wait_for_begin(receiver).await;
+                    }
+                };
+                if !self
+                    .publisher
+                    .begin_operations()
+                    .set_deadline(&key, id, deadline.clone())
+                {
+                    admission_guard.disarm();
+                    return PublisherRuntime::wait_for_begin(receiver).await;
+                }
+                self.publisher.monitor_admission_deadline(
+                    key.clone(),
+                    id,
+                    deadline.clone(),
+                    receiver.clone(),
+                );
+                let worker_manager = self.clone();
+                let completion_publisher = self.publisher.clone();
+                let worker_key = key.clone();
+                let completion_key = key.clone();
+                let worker = tokio::spawn(async move {
+                    worker_manager
+                        .execute_published_endpoint_acquisition(PublisherAcquisitionOperation {
+                            arguments,
+                            principal,
+                            project_locator,
+                            resolved,
+                            key: worker_key,
+                            operation_id: id,
+                            deadline,
+                        })
+                        .await
+                });
+                tokio::spawn(async move {
+                    let completion = match worker.await {
+                        Ok(completion) => completion,
+                        Err(error) => Err(publisher_protocol::ProtocolError::new(
+                            publisher_protocol::StableErrorCode::Internal,
+                            format!("publisher preparation worker failed: {error}"),
+                            Some("retry publication after locald recovers".to_owned()),
+                        )),
+                    };
+                    completion_publisher
+                        .begin_operations()
+                        .finish(&completion_key, id, completion);
+                });
+                admission_guard.disarm();
+                receiver
+            }
+        };
+        PublisherRuntime::wait_for_begin(receiver).await
+    }
+
+    pub(super) async fn execute_published_endpoint_acquisition(
+        &self,
+        operation: PublisherAcquisitionOperation,
+    ) -> PublisherBeginCompletion {
+        let PublisherAcquisitionOperation {
+            arguments,
+            principal,
+            project_locator,
+            resolved,
+            key,
+            operation_id,
+            deadline,
+        } = operation;
+        // The manager operation is already visible to same-request joiners and
+        // competing principals before any cold config or hosts work begins.
+        let publisher_cold_admission = PublisherColdAdmission {
+            operation_id,
+            key: &key,
+            deadline: &deadline,
+            principal: &principal,
+            replacement: arguments.replace_terminal_attempt_handle.as_ref(),
+        };
+        let mut preparation = Some(
+            self.admit_published_endpoint_config_if_needed(
+                &project_locator,
+                resolved,
+                publisher_cold_admission,
+            )
+            .await
+            .map_err(|error| Self::publisher_config_admission_error(&error))?,
+        );
+
+        // An exact authority join observes the owner's already-running
+        // convergence. It must not repeat post-admission Git discovery or wait
+        // behind manager locks after that owner has completed or been fenced.
+        if matches!(
+            preparation.as_ref(),
+            Some(PublisherCandidateAcquisitionPreparation::Joined(_))
+        ) {
+            let Some(PublisherCandidateAcquisitionPreparation::Joined(waiter)) = preparation.take()
+            else {
+                unreachable!("joined preparation was just matched");
+            };
+            return self
+                .publisher
+                .authority()
+                .wait_for_candidate_preparation(waiter)
+                .await;
+        }
+
+        let revalidated = match self
+            .await_publisher_candidate_convergence(
+                Some(publisher_cold_admission),
+                &mut preparation,
+                async {
+                    #[cfg(test)]
+                    {
+                        self.wait_at_hook(HookPoint::PublisherPostAdmissionRevalidation)
+                            .await;
+                        self.test_hooks
+                            .inc(TestCounter::PublisherPostAdmissionRevalidation);
+                    }
+                    self.resolve_published_endpoint_project_instance(&project_locator)
+                        .await
+                },
+            )
+            .await
+        {
+            Ok(Ok(revalidated)) => revalidated,
+            Ok(Err(error)) => {
+                let protocol_error = publisher_protocol::ProtocolError::new(
+                    publisher_protocol::StableErrorCode::ProjectNotFound,
+                    error.to_string(),
+                    Some("resolve the project through locald again before retrying".to_owned()),
+                );
+                self.fail_publisher_candidate_with_protocol_error(
+                    &mut preparation,
+                    protocol_error.clone(),
+                )
+                .await;
+                return Err(protocol_error);
+            }
+            Err(error) => {
+                let protocol_error = Self::publisher_config_admission_error(&error);
+                self.fail_publisher_candidate_with_protocol_error(
+                    &mut preparation,
+                    protocol_error.clone(),
+                )
+                .await;
+                return Err(protocol_error);
+            }
+        };
+        if revalidated != resolved {
+            let error = publisher_protocol::ProtocolError::new(
+                publisher_protocol::StableErrorCode::ProjectInstanceMismatch,
+                "the project identity changed while its published declaration was being admitted",
+                Some("resolve the project through locald again before retrying".to_owned()),
+            );
+            self.fail_publisher_candidate_with_protocol_error(&mut preparation, error.clone())
+                .await;
+            return Err(error);
+        }
+
+        let _transition = match self
+            .await_publisher_candidate_convergence(
+                Some(publisher_cold_admission),
+                &mut preparation,
+                async {
+                    #[cfg(test)]
+                    {
+                        self.wait_at_hook(HookPoint::PublisherFinalTransition).await;
+                        self.test_hooks
+                            .inc(TestCounter::PublisherFinalTransitionWait);
+                    }
+                    self.publisher.transition_lock().lock().await
+                },
+            )
+            .await
+        {
+            Ok(transition) => transition,
+            Err(error) => {
+                let protocol_error = Self::publisher_config_admission_error(&error);
+                self.fail_publisher_candidate_with_protocol_error(
+                    &mut preparation,
+                    protocol_error.clone(),
+                )
+                .await;
+                return Err(protocol_error);
+            }
+        };
+        let Some(PublisherCandidateAcquisitionPreparation::Required(permit)) = preparation.take()
+        else {
+            unreachable!("joined preparation returned before post-admission convergence");
+        };
+        self.publisher
+            .authority()
+            .complete_candidate_acquisition_preparation(*permit)
+            .await
+    }
+
+    pub(super) fn monitor_publisher_candidate_preparation(
+        &self,
+        key: ServiceKey,
+        operation_id: u64,
+        waiter: PublisherPreparationWaiter,
+    ) {
+        self.publisher
+            .monitor_candidate_preparation(key, operation_id, waiter);
+    }
+
+    pub(super) fn ensure_publisher_cold_admission_current(
+        &self,
+        admission: Option<PublisherColdAdmission<'_>>,
+    ) -> Result<()> {
+        self.publisher.ensure_cold_admission_current(admission)
+    }
+
+    pub(super) fn ensure_publisher_candidate_convergence_current(
+        &self,
+        admission: Option<PublisherColdAdmission<'_>>,
+        preparation: Option<&PublisherCandidateAcquisitionPreparation>,
+    ) -> Result<()> {
+        self.publisher
+            .ensure_candidate_convergence_current(admission, preparation)
+    }
+
+    pub(super) async fn await_publisher_cold_admission<T, F>(
+        &self,
+        admission: Option<PublisherColdAdmission<'_>>,
+        future: F,
+    ) -> Result<T>
+    where
+        F: Future<Output = T>,
+    {
+        self.publisher.await_cold_admission(admission, future).await
+    }
+
+    pub(super) async fn await_publisher_candidate_convergence<T, F>(
+        &self,
+        admission: Option<PublisherColdAdmission<'_>>,
+        preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
+        future: F,
+    ) -> Result<T>
+    where
+        F: Future<Output = T>,
+    {
+        self.publisher
+            .await_candidate_convergence(admission, preparation, future)
+            .await
+    }
+
+    pub(super) async fn fail_publisher_candidate_after_config_error(
+        &self,
+        preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
+        error: &anyhow::Error,
+    ) {
+        self.publisher
+            .fail_candidate_after_config_error(preparation, error)
+            .await;
+    }
+
+    pub(super) async fn fail_publisher_candidate_with_protocol_error(
+        &self,
+        preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
+        protocol_error: publisher_protocol::ProtocolError,
+    ) {
+        self.publisher
+            .fail_candidate_with_protocol_error(preparation, protocol_error)
+            .await;
+    }
+
+    pub(super) fn publisher_config_admission_error(
+        error: &anyhow::Error,
+    ) -> publisher_protocol::ProtocolError {
+        PublisherRuntime::config_admission_error(error)
+    }
+
+    pub(crate) async fn acquire_published_endpoint(
+        &self,
+        handle: &publisher_protocol::AcquisitionAttemptHandle,
+        principal: &PublisherPrincipal,
+        acknowledged_origin: &publisher_protocol::SemanticOrigin,
+        capability: RetainedListenerCapability,
+    ) -> Result<publisher_protocol::AcquireResult, publisher_protocol::ProtocolError> {
+        self.publisher
+            .acquire(handle, principal, acknowledged_origin, capability, || {
+                self.ensure_publisher_mutation_available()
+            })
+            .await
+    }
+
+    pub(crate) async fn renew_published_endpoint(
+        &self,
+        handle: &publisher_protocol::LeaseHandle,
+        principal: &PublisherPrincipal,
+    ) -> Result<publisher_protocol::RenewResult, publisher_protocol::ProtocolError> {
+        self.publisher
+            .renew(handle, principal, || {
+                self.ensure_publisher_mutation_available()
+            })
+            .await
+    }
+
+    pub(crate) async fn begin_published_endpoint_rebind(
+        &self,
+        handle: &publisher_protocol::LeaseHandle,
+        principal: &PublisherPrincipal,
+        expected_binding_revision: publisher_protocol::BindingRevision,
+        replacement: Option<&publisher_protocol::RebindAttemptHandle>,
+    ) -> Result<publisher_protocol::BeginRebindResult, publisher_protocol::ProtocolError> {
+        self.publisher
+            .begin_rebind(
+                handle,
+                principal,
+                expected_binding_revision,
+                replacement,
+                || self.ensure_publisher_mutation_available(),
+            )
+            .await
+    }
+
+    pub(crate) async fn rebind_published_endpoint(
+        &self,
+        handle: &publisher_protocol::RebindAttemptHandle,
+        principal: &PublisherPrincipal,
+        acknowledged_origin: &publisher_protocol::SemanticOrigin,
+        capability: RetainedListenerCapability,
+    ) -> Result<publisher_protocol::RebindResult, publisher_protocol::ProtocolError> {
+        self.publisher
+            .rebind(handle, principal, acknowledged_origin, capability, || {
+                self.ensure_publisher_mutation_available()
+            })
+            .await
+    }
+
+    pub(crate) async fn release_published_endpoint(
+        &self,
+        handle: &publisher_protocol::LeaseHandle,
+        principal: &PublisherPrincipal,
+    ) -> Result<publisher_protocol::ReleaseResult, publisher_protocol::ProtocolError> {
+        self.publisher
+            .release(handle, principal, || {
+                self.ensure_publisher_mutation_available()
+            })
+            .await
+    }
+
+    pub(super) fn ensure_publisher_mutation_available(
+        &self,
+    ) -> Result<(), publisher_protocol::ProtocolError> {
+        self.ensure_accepting_new_lifecycle_request()
+            .and_then(|()| self.ensure_publisher_lifecycle_available())
+            .map_err(|error| {
+                publisher_protocol::ProtocolError::new(
+                    publisher_protocol::StableErrorCode::Internal,
+                    error.to_string(),
+                    Some("restart locald so lifecycle recovery can finish".to_owned()),
+                )
+            })
+    }
+
+    pub(super) fn ensure_publisher_lifecycle_available(&self) -> Result<()> {
+        self.publication.ensure_publisher_lifecycle_available()
+    }
+
+    pub(super) async fn admit_published_endpoint_config_if_needed(
+        &self,
+        project_locator: &Path,
+        expected_instance: ProjectInstanceId,
+        publisher_admission: PublisherColdAdmission<'_>,
+    ) -> Result<PublisherCandidateAcquisitionPreparation> {
+        let (project_path, transition_lock) = self
+            .await_publisher_cold_admission(
+                Some(publisher_admission),
+                self.transition_lock_for_path(project_locator),
+            )
+            .await?;
+        let _transition_guard = self
+            .await_publisher_cold_admission(Some(publisher_admission), transition_lock.lock())
+            .await?;
+        let _runtime_projection_guard = self
+            .await_publisher_cold_admission(
+                Some(publisher_admission),
+                self.runtime_projection_lock.read(),
+            )
+            .await?;
+
+        let resolution = self
+            .await_publisher_cold_admission(
+                Some(publisher_admission),
+                self.resolve_lifecycle_target(&project_path),
+            )
+            .await??;
+        let expectation = match resolution {
+            LifecycleTargetResolution::Catalogued(target) => {
+                anyhow::ensure!(
+                    target.instance_id == expected_instance,
+                    "project identity changed before published declaration admission"
+                );
+                ConfigIdentityExpectation::Existing(expected_instance)
+            }
+            LifecycleTargetResolution::UnregisteredPhysical { instance_id } => {
+                anyhow::ensure!(
+                    instance_id == expected_instance,
+                    "project identity changed before published declaration admission"
+                );
+                ConfigIdentityExpectation::Initial(ConfigPhysicalIdentity::Git(expected_instance))
+            }
+            LifecycleTargetResolution::UnresolvedLegacy => anyhow::bail!(
+                "non-Git projects require one ordinary locald registration before publication"
+            ),
+            LifecycleTargetResolution::Ambiguous => {
+                anyhow::bail!("project locator matches multiple catalogued project instances")
+            }
+        };
+
+        let outcome = self
+            .apply_config_locked(
+                project_path,
+                None,
+                false,
+                Some(expectation),
+                ConfigApplyOptions::foreground(false, None)
+                    .with_publisher_cold_admission(publisher_admission),
+            )
+            .await?;
+        anyhow::ensure!(
+            outcome.instance_id == expected_instance,
+            "project identity changed while admitting published configuration"
+        );
+        drop(outcome.pending_initial);
+        outcome
+            .publisher_preparation
+            .context("published config admission completed without candidate preparation authority")
     }
 }
 

@@ -5,7 +5,7 @@ use super::availability_runtime::{
 use super::lifecycle_transactions::LifecycleTargetResolution;
 use super::{
     PROXY_READINESS_TIMEOUT, ProcessManager, SERVICE_READINESS_TIMEOUT, ServiceStatusListSnapshot,
-    demand_kind_code, domain_target_remains_compatible,
+    domain_target_remains_compatible,
 };
 use crate::lifecycle_transaction::{
     AttachmentTransactionImages, CatalogTransactionImages, LifecycleTransaction,
@@ -36,6 +36,16 @@ use std::time::SystemTime;
 pub(super) enum EnsureProjectIntent {
     Demand(DemandKey),
     KeepAvailable,
+}
+
+const fn demand_kind_code(kind: DemandKind) -> &'static str {
+    match kind {
+        DemandKind::ManualCli => "manual_cli",
+        DemandKind::VsCodeWindow => "vs_code_window",
+        DemandKind::AgentConversation => "agent_conversation",
+        DemandKind::LegacyProcessAttachment => "legacy_process_attachment",
+        DemandKind::StoppedPageResume => "stopped_page_resume",
+    }
 }
 
 impl ProcessManager {

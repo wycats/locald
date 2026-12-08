@@ -2363,6 +2363,107 @@ impl ProcessManager {
     }
 }
 
+impl ProcessManager {
+    pub(super) async fn discover_config_project(&self, path: PathBuf) -> Result<ProjectDiscovery> {
+        let permit = self.acquire_config_discovery_slot().await?;
+        // Cancellation of an admission request must not release the capacity
+        // of native discovery that is still running on the blocking pool.
+        tokio::spawn(async move {
+            let _permit = permit;
+            Registry::discover(path).await.map_err(anyhow::Error::from)
+        })
+        .await?
+    }
+
+    /// Rebase a prepared project without replacing changes another project
+    /// committed while preparation was pending. A changed project generation or
+    /// domain allocation invalidates the preparation instead of silently using
+    /// runtime bindings derived from a different configuration.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebase_prepared_config_catalog(
+        original: &Registry,
+        prepared: &Registry,
+        current: &Registry,
+        discovery: ProjectDiscovery,
+        instance_id: ProjectInstanceId,
+        config: &LocaldConfig,
+        prepared_domain_slug: Option<&str>,
+        advertised_https_port: Option<u16>,
+        agent_conversation: Option<&AgentConversationKey>,
+        preserve_configuration_projection: bool,
+    ) -> Result<Registry> {
+        anyhow::ensure!(
+            original.configuration_revision(instance_id)
+                == current.configuration_revision(instance_id),
+            "project configuration changed while preparing instance {instance_id}; retry the transition"
+        );
+        let mut candidate = current.clone();
+        // Non-Git identity is allocated when first discovered. Rebuilding the
+        // candidate must keep that allocation rather than invent another ID.
+        if !original.instances.contains_key(&instance_id)
+            && matches!(discovery, ProjectDiscovery::NonGit { .. })
+        {
+            anyhow::ensure!(
+                !candidate.instances.values().any(|record| {
+                    record.current_path.as_deref() == Some(discovery.project_root())
+                }),
+                "project path acquired another identity while preparing configuration"
+            );
+            let mut record = prepared.instances[&instance_id].clone();
+            record.configuration_revision = 0;
+            record.domain_claims.clear();
+            let project = prepared.projects[&record.project_id].clone();
+            candidate.projects.insert(project.id, project);
+            candidate.instances.insert(instance_id, record);
+        }
+        let is_linked_worktree = discovery.is_linked_worktree();
+        let registered = if original.instances.contains_key(&instance_id) {
+            candidate.refresh_project_at_known_locator(
+                instance_id,
+                discovery,
+                Some(config.project.name.clone()),
+            )?
+        } else {
+            candidate.register_project(discovery, Some(config.project.name.clone()))?
+        };
+        anyhow::ensure!(
+            registered == instance_id,
+            "project identity changed at configuration publication"
+        );
+        if let Some(conversation) = agent_conversation {
+            candidate.bind_agent_conversation(conversation.clone(), instance_id)?;
+        }
+        let domain_slug =
+            candidate.ensure_worktree_domain_slug(instance_id, is_linked_worktree, None)?;
+        anyhow::ensure!(
+            domain_slug.as_deref() == prepared_domain_slug,
+            "project domain allocation changed while preparing configuration; retry the transition"
+        );
+        let claims = Self::build_domain_claims(instance_id, config, domain_slug.as_deref())?;
+        let published = match advertised_https_port {
+            Some(port) => {
+                Self::build_published_service_admissions(instance_id, config, &claims, port)?
+            }
+            None => Vec::new(),
+        };
+        if !preserve_configuration_projection
+            || !candidate.configuration_projection_matches(
+                instance_id,
+                claims.clone(),
+                published.clone(),
+            )?
+        {
+            candidate.replace_configuration_projection(instance_id, claims, published)?;
+        }
+        anyhow::ensure!(
+            candidate.configuration_revision(instance_id)
+                == prepared.configuration_revision(instance_id),
+            "project configuration generation changed at publication"
+        );
+        Ok(candidate)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {

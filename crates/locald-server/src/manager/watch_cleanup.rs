@@ -1,4 +1,7 @@
+use super::ProcessManager;
+use super::lifecycle_transactions::LifecycleTargetResolution;
 use crate::generated_files::{GeneratedFileSet, StartupGeneratedFileCleanup};
+use anyhow::Result;
 use locald_core::ProjectInstanceId;
 use locald_core::config::{LocaldConfig, ServiceConfig};
 use locald_core::service::ServiceKey;
@@ -822,6 +825,319 @@ pub(super) fn enqueue_config_reload(
         Ok(()) => Ok(true),
         Err(tokio::sync::mpsc::error::TrySendError::Full(())) => Ok(false),
         Err(error @ tokio::sync::mpsc::error::TrySendError::Closed(())) => Err(error),
+    }
+}
+
+impl ProcessManager {
+    pub(super) async fn reload_config(&self, path: PathBuf) -> Result<()> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let path = Self::canonicalize_path(&path);
+        if self.watch_cleanup.is_path_forgotten(&path).await {
+            return Ok(());
+        }
+        match self.resolve_lifecycle_target(&path).await? {
+            LifecycleTargetResolution::Catalogued(target) => {
+                self.reload_catalogued_instance(target.instance_id, path)
+                    .await
+            }
+            LifecycleTargetResolution::UnregisteredPhysical { .. }
+            | LifecycleTargetResolution::UnresolvedLegacy
+            | LifecycleTargetResolution::Ambiguous => Ok(()),
+        }
+    }
+
+    pub(super) async fn watch_config(&self, path: PathBuf) {
+        let canonical_path = Self::canonicalize_path(&path);
+        let reload_manager = self.clone();
+        let projection_manager = self.clone();
+        self.watch_cleanup
+            .watch_project(
+                canonical_path,
+                Arc::clone(&self.shutting_down),
+                move |reload_path| {
+                    let manager = reload_manager.clone();
+                    async move {
+                        if let Err(error) = manager.reload_config(reload_path).await {
+                            error!("Failed to reload config: {error}");
+                        }
+                    }
+                },
+                move |projection_path, changed_paths| {
+                    let manager = projection_manager.clone();
+                    async move {
+                        manager
+                            .reconcile_generated_projection_event(&projection_path, &changed_paths)
+                            .await;
+                    }
+                },
+            )
+            .await;
+    }
+
+    pub(super) async fn update_generated_source_watches(
+        &self,
+        instance_id: ProjectInstanceId,
+        project_path: &Path,
+        config: &LocaldConfig,
+    ) {
+        self.refresh_generated_source_watches(instance_id, project_path, config, true)
+            .await;
+    }
+
+    pub(super) async fn refresh_generated_source_watches(
+        &self,
+        instance_id: ProjectInstanceId,
+        project_path: &Path,
+        config: &LocaldConfig,
+        pending_candidate: bool,
+    ) {
+        let project_path = Self::canonicalize_path(project_path);
+        let active_service_configs = self
+            .services
+            .lock()
+            .await
+            .values()
+            .filter(|service| {
+                service.instance_id == instance_id
+                    && Self::canonicalize_path(&service.path) == project_path
+                    && service.generated_files.is_some()
+            })
+            .map(|service| service.service_config.clone())
+            .collect::<Vec<_>>();
+        self.watch_cleanup
+            .refresh_generated_source_watches(
+                instance_id,
+                &project_path,
+                config,
+                &active_service_configs,
+                pending_candidate,
+            )
+            .await;
+    }
+
+    pub(super) async fn loaded_generated_sources_match(
+        &self,
+        instance_id: ProjectInstanceId,
+    ) -> bool {
+        let generated_files = {
+            let services = self.services.lock().await;
+            services
+                .values()
+                .filter(|service| service.instance_id == instance_id)
+                .filter_map(|service| {
+                    service.generated_files.clone().map(|generated| {
+                        (
+                            generated,
+                            service.path.clone(),
+                            service.service_config.clone(),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for (generated, project_root, service_config) in generated_files {
+            if !generated
+                .sources_match(&project_root, &service_config)
+                .await
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) async fn pending_projection_event_is_relevant(
+        &self,
+        project_path: &Path,
+        paths: &[PathBuf],
+    ) -> bool {
+        self.watch_cleanup
+            .pending_projection_event_is_relevant(&Self::canonicalize_path(project_path), paths)
+            .await
+    }
+
+    pub(super) async fn reconcile_generated_projection_event(
+        &self,
+        project_path: &Path,
+        paths: &[PathBuf],
+    ) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let pending_candidate_changed = self
+            .pending_projection_event_is_relevant(project_path, paths)
+            .await;
+        let instance_id = match self.resolve_lifecycle_target(project_path).await {
+            Ok(LifecycleTargetResolution::Catalogued(target)) => Some(target.instance_id),
+            Ok(_) => None,
+            Err(error) => {
+                warn!(
+                    "Failed to resolve generated-file projection event for {}: {error}",
+                    project_path.display()
+                );
+                None
+            }
+        };
+        let active_projection_changed = if let Some(instance_id) = instance_id {
+            self.generated_projection_change_requires_reconciliation(instance_id)
+                .await
+        } else {
+            false
+        };
+        if pending_candidate_changed || active_projection_changed {
+            info!(
+                "Generated-file projection changed for {}; queuing reconciliation",
+                project_path.display()
+            );
+            self.queue_config_reload(project_path).await;
+        }
+    }
+
+    pub(super) async fn generated_projection_change_requires_reconciliation(
+        &self,
+        instance_id: ProjectInstanceId,
+    ) -> bool {
+        let recovered_retained_projection = self
+            .retry_deferred_generated_file_cleanups_for_instance(instance_id)
+            .await;
+        recovered_retained_projection || !self.loaded_generated_sources_match(instance_id).await
+    }
+
+    pub(super) async fn queue_config_reload(&self, project_path: &Path) {
+        self.watch_cleanup
+            .queue_config_reload(&Self::canonicalize_path(project_path))
+            .await;
+    }
+
+    pub(super) async fn retire_config_reload_paths(
+        &self,
+        paths: HashSet<PathBuf>,
+        instance_ids: HashSet<ProjectInstanceId>,
+    ) {
+        let paths = paths
+            .into_iter()
+            .map(|path| Self::canonicalize_path(&path))
+            .collect::<HashSet<_>>();
+        self.watch_cleanup.retire_paths(paths, instance_ids).await;
+    }
+
+    pub(super) async fn clear_generated_file_owner(&self, generated_files: &GeneratedFileSet) {
+        let mut services = self.services.lock().await;
+        for service in services.values_mut() {
+            if service.generated_files.as_ref() == Some(generated_files) {
+                service.generated_files = None;
+            }
+        }
+    }
+
+    pub(super) async fn refresh_generated_file_cleanup_warning(&self, key: &ServiceKey) -> bool {
+        let cleanup_pending = self.watch_cleanup.has_pending_cleanup_for_key(key).await;
+        let mut services = self.services.lock().await;
+        let Some(service) = services.get_mut(key) else {
+            return false;
+        };
+        let had_warning = service
+            .warnings
+            .iter()
+            .any(|warning| warning == GENERATED_FILE_CLEANUP_WARNING);
+        service
+            .warnings
+            .retain(|warning| warning != GENERATED_FILE_CLEANUP_WARNING);
+        if cleanup_pending {
+            service
+                .warnings
+                .push(GENERATED_FILE_CLEANUP_WARNING.to_owned());
+        }
+        let changed = had_warning != cleanup_pending;
+        if changed {
+            Self::advance_service_projection(service);
+        }
+        changed
+    }
+
+    pub(super) async fn cleanup_generated_files_or_defer(
+        &self,
+        key: &ServiceKey,
+        generated_files: &GeneratedFileSet,
+    ) -> Result<()> {
+        match generated_files.cleanup().await {
+            Ok(()) => {
+                self.watch_cleanup
+                    .remove_deferred_cleanup(generated_files)
+                    .await;
+                self.clear_generated_file_owner(generated_files).await;
+                self.refresh_generated_file_cleanup_warning(key).await;
+                Ok(())
+            }
+            Err(error) => {
+                self.defer_generated_file_cleanup(key, generated_files)
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn defer_generated_file_cleanup(
+        &self,
+        key: &ServiceKey,
+        generated_files: &GeneratedFileSet,
+    ) {
+        self.watch_cleanup.defer_cleanup(key, generated_files).await;
+        self.clear_generated_file_owner(generated_files).await;
+        self.refresh_generated_file_cleanup_warning(key).await;
+    }
+
+    pub(super) async fn retry_deferred_generated_file_cleanups_matching(
+        &self,
+        should_retry: impl FnMut(&DeferredGeneratedFileCleanup) -> bool,
+    ) -> bool {
+        self.retry_deferred_generated_file_cleanups_matching_with(
+            should_retry,
+            |generated_files| async move { generated_files.cleanup().await },
+        )
+        .await
+    }
+
+    pub(super) async fn retry_deferred_generated_file_cleanups_matching_with<F, Fut>(
+        &self,
+        should_retry: impl FnMut(&DeferredGeneratedFileCleanup) -> bool,
+        cleanup_files: F,
+    ) -> bool
+    where
+        F: FnMut(GeneratedFileSet) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let outcome = self
+            .watch_cleanup
+            .retry_deferred_cleanups_matching_with(should_retry, cleanup_files)
+            .await;
+        for cleared in outcome.cleared_sets {
+            self.clear_generated_file_owner(&cleared).await;
+        }
+        for key in outcome.affected_keys {
+            if self.refresh_generated_file_cleanup_warning(&key).await {
+                self.broadcast_service_update(&key).await;
+            }
+        }
+        outcome.completed
+    }
+
+    pub(super) async fn retry_deferred_generated_file_cleanups_for_instance(
+        &self,
+        instance_id: ProjectInstanceId,
+    ) -> bool {
+        self.retry_deferred_generated_file_cleanups_matching(|cleanup| {
+            cleanup.instance_id == Some(instance_id)
+        })
+        .await
+    }
+
+    pub(super) async fn retry_deferred_generated_file_cleanups(&self) {
+        self.retry_deferred_generated_file_cleanups_matching(|_| true)
+            .await;
     }
 }
 
