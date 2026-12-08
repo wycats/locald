@@ -733,7 +733,8 @@ async fn missing_reused_path_still_retires_the_unique_historical_instance() {
     assert!(
         fixture
             .manager
-            .state_manager
+            .services
+            .state_manager()
             .load()
             .await
             .expect("load retired runtime state")
@@ -1633,7 +1634,8 @@ async fn uncertain_spawn_ownership_publication_stops_child_and_persists_cleanup(
         .await
         .expect("service reaches the controlled spawn boundary");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .inject_save_fault(StateSaveFault::ParentDirectorySync)
         .await;
     release_start.notify_one();
@@ -1655,7 +1657,8 @@ async fn uncertain_spawn_ownership_publication_stops_child_and_persists_cleanup(
     );
 
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load cleaned runtime state");
@@ -1774,7 +1777,8 @@ async fn start_failure_persists_retained_unverified_process_evidence() {
     assert!(format!("{error:#}").contains("injected retained start failure"));
 
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load retained start-failure evidence");
@@ -1849,7 +1853,8 @@ async fn retained_start_failure_rolls_back_when_its_first_persistence_attempt_fa
     );
 
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load cleaned state after rollback");
@@ -1889,7 +1894,8 @@ async fn pidless_start_failure_marker_survives_for_fresh_reconciliation() {
         .expect_err("pidless retained start failure must surface");
     assert!(format!("{error:#}").contains("injected retained start failure"));
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load pidless retained start-failure evidence");
@@ -1915,7 +1921,8 @@ async fn pidless_start_failure_marker_survives_for_fresh_reconciliation() {
         "unexpected reconciliation error: {reconcile_error}"
     );
     let preserved = fresh_manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload preserved pidless evidence");
@@ -1999,7 +2006,8 @@ async fn runtime_persistence_retains_a_stopped_leaders_live_group_ownership() {
         .await
         .expect("persist stopped leader ownership");
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload stopped leader ownership");
@@ -2018,7 +2026,8 @@ async fn runtime_persistence_retains_a_stopped_leaders_live_group_ownership() {
         .expect_err("leaderless process group must fail closed");
     assert!(format!("{error:#}").contains("ownership cannot be revalidated"));
     let retained = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload retained leaderless ownership");
@@ -2055,7 +2064,8 @@ async fn runtime_persistence_retains_a_stopped_leaders_live_group_ownership() {
         .expect("clear ownership after the leaderless group is gone");
     cleanup.disarm();
     let stopped = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload state after confirmed cleanup");
@@ -2235,7 +2245,8 @@ async fn service_stop_ignores_runtime_snapshot_that_has_not_materialized() {
         &["web"],
     );
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -2330,7 +2341,8 @@ async fn stale_runtime_reconciliation_does_not_retarget_ambiguous_reused_path() 
     };
     assert_ne!(replacement_id, moved_id);
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -2372,7 +2384,8 @@ async fn stale_runtime_reconciliation_preserves_unconfirmed_process_evidence() {
         availability_manager(dir.path(), &project_path, "unconfirmed-cleanup").await;
     let current_pid = std::process::id();
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -2401,7 +2414,8 @@ async fn stale_runtime_reconciliation_preserves_unconfirmed_process_evidence() {
     assert!(format!("{error:#}").contains("current locald process"));
 
     let preserved = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload preserved process evidence");
@@ -2425,7 +2439,8 @@ async fn stale_runtime_reconciliation_never_signals_a_live_unverified_pid() {
         .expect("spawn unverified test process");
     let stale_pid = child.id();
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -2459,7 +2474,8 @@ async fn stale_runtime_reconciliation_never_signals_a_live_unverified_pid() {
     child.wait().expect("reap unverified test process");
 
     let preserved = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload unverified process evidence");
@@ -2486,7 +2502,8 @@ async fn stale_runtime_reconciliation_clears_confirmed_process_evidence() {
         .expect("stale test process is live");
     let waiter = std::thread::spawn(move || child.wait().expect("reap stale test process"));
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -2512,7 +2529,8 @@ async fn stale_runtime_reconciliation_clears_confirmed_process_evidence() {
     waiter.join().expect("join stale process reaper");
 
     let reconciled = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload reconciled process evidence");
@@ -4131,7 +4149,8 @@ async fn portless_worker_requires_owned_process_identity() {
         "terminal worker readiness records its owned-process contract"
     );
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load persisted worker readiness failure");
@@ -4947,7 +4966,8 @@ async fn same_name_instances_keep_runtime_routing_instance_scoped() {
         .await
         .expect("persist both instance-scoped runtime snapshots");
     let persisted_keys = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load instance-scoped runtime snapshots")

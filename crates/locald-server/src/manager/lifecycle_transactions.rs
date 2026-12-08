@@ -1773,7 +1773,10 @@ impl ProcessManager {
             .await?;
         self.publication
             .lifecycle_journal()
-            .backup_v1_file(LegacyV1File::RuntimeState, self.state_manager.path())
+            .backup_v1_file(
+                LegacyV1File::RuntimeState,
+                self.services.state_manager().path(),
+            )
             .await?;
 
         let mut evidence_by_instance =

@@ -582,7 +582,8 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
                 health_status: HealthStatus::Unknown,
                 health_source: HealthSource::None,
             };
-            pm.state_manager
+            pm.services
+                .state_manager()
                 .save(&ServerState {
                     services: vec![retained.clone()],
                 })
@@ -652,7 +653,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
                     .unwrap()
                     .is_paused()
             );
-            let state = restored.state_manager.load().await.unwrap();
+            let state = restored.services.state_manager().load().await.unwrap();
             assert!(
                 state
                     .services
