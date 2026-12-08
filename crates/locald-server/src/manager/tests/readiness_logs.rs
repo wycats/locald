@@ -25,7 +25,8 @@ async fn repeated_attempt_generation_attributes_late_readiness_to_a_reused_runti
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load repeated attempt availability");
     availability
@@ -51,7 +52,9 @@ async fn repeated_attempt_generation_attributes_late_readiness_to_a_reused_runti
         .await
         .insert_display("repeated-attempt:web".to_owned(), service);
 
-    manager.advance_availability_runtime_attempt_generation(instance_id);
+    manager
+        .availability
+        .advance_runtime_attempt_generation(instance_id);
     let first_identity = manager.availability_runtime_identity(instance_id).await;
     manager
         .finish_availability_action_locked(
@@ -72,7 +75,7 @@ async fn repeated_attempt_generation_attributes_late_readiness_to_a_reused_runti
         .snapshot()
         .await
         .expect("read first failed attempt");
-    let mut explicit_retry_claim = match manager.availability_retry_attempt(
+    let mut explicit_retry_claim = match manager.availability.retry_attempt(
         instance_id,
         ConvergenceDecision::EnsureUp,
         &failed,
@@ -91,7 +94,9 @@ async fn repeated_attempt_generation_attributes_late_readiness_to_a_reused_runti
             .is_none(),
         "the explicit attempt keeps its prior retry state detached while in flight"
     );
-    manager.advance_availability_runtime_attempt_generation(instance_id);
+    manager
+        .availability
+        .advance_runtime_attempt_generation(instance_id);
     let second_identity = manager.availability_runtime_identity(instance_id).await;
     assert_eq!(
         second_identity.service_runtimes, first_identity.service_runtimes,
@@ -1221,7 +1226,8 @@ health_check = "true"
         .agent_binding(&first.conversation)
         .expect("conversation is durably bound");
     let snapshot = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load agent availability")
         .snapshot()
@@ -1264,7 +1270,8 @@ health_check = "true"
     drop(reopened);
 
     manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load availability for safe error projection")
         .record_convergence_error(
@@ -1297,7 +1304,8 @@ health_check = "true"
         .await
         .expect("ensure an independent agent owner");
     let snapshot = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("reload agent availability")
         .snapshot()

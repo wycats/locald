@@ -922,7 +922,8 @@ async fn lifecycle_only_sweep_defers_queued_start_but_applies_a_changed_stop() {
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load lifecycle-only availability");
     availability
@@ -934,7 +935,7 @@ async fn lifecycle_only_sweep_defers_queued_start_but_applies_a_changed_stop() {
         .await
         .expect("seed queued retry failure");
     drop(availability);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     clock.advance(Duration::from_secs(30));
 
     manager
@@ -942,7 +943,7 @@ async fn lifecycle_only_sweep_defers_queued_start_but_applies_a_changed_stop() {
         .await;
 
     assert_eq!(
-        manager.availability_retry_deadline(instance_id),
+        manager.availability.retry_deadline(instance_id),
         Some(clock.time()),
         "a lifecycle-only pass leaves the due failed start for the next retry sweep"
     );
@@ -952,7 +953,8 @@ async fn lifecycle_only_sweep_defers_queued_start_but_applies_a_changed_stop() {
     );
 
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("reload lifecycle-only availability");
     availability
@@ -975,7 +977,7 @@ async fn lifecycle_only_sweep_defers_queued_start_but_applies_a_changed_stop() {
         "a changed EnsureDown decision remains immediate in the lifecycle-only pass"
     );
     assert_eq!(
-        manager.availability_retry_deadline(instance_id),
+        manager.availability.retry_deadline(instance_id),
         None,
         "the changed down decision retires the queued start retry"
     );
@@ -1711,7 +1713,7 @@ async fn targeted_service_start_retains_an_unrelated_service_failure() {
         .record_convergence_error("second service is unhealthy".to_owned())
         .await
         .expect("seed unrelated service failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let retry_before_targeted_start = manager
         .availability
         .retries()
@@ -4332,7 +4334,8 @@ PATH = "/usr/bin:/bin"
         vec!["https://ensure-project.localhost:8443"]
     );
     let resumed_snapshot = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load domain-resumed availability")
         .snapshot()
@@ -4395,7 +4398,8 @@ PATH = "/usr/bin:/bin"
         Some("https://ensure-project.localhost")
     );
     let snapshot = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load EnsureProject availability")
         .snapshot()

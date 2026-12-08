@@ -425,7 +425,8 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
             .expect("passively renew paused editor")
     );
     let paused = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load paused editor availability")
         .snapshot()
@@ -441,7 +442,8 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
     assert_eq!(resumed.state, EnsureProjectState::Ready);
     assert!(manager.project_runtime_is_ready(instance_id).await);
     let resumed_availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load resumed editor availability")
         .snapshot()
@@ -553,7 +555,8 @@ async fn passive_editor_renewal_does_not_recreate_an_expired_owner() {
             .expect("reject expired editor heartbeat")
     );
     let expired = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load expired editor availability")
         .snapshot()
@@ -605,7 +608,8 @@ async fn releasing_one_editor_owner_preserves_another() {
         .await
         .expect("release first editor");
     let remaining = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load multiple editor availability")
         .snapshot()
@@ -747,7 +751,7 @@ async fn due_retry_dispatch_preserves_unrelated_live_owner_for_revalidation() {
         .record_convergence_error("seed due retry".to_owned())
         .await
         .expect("seed due retry failure");
-    manager.record_availability_retry_failure(retry_instance);
+    manager.availability.record_retry_failure(retry_instance);
 
     let source = AttachmentSource::CLI {
         pid: std::process::id(),
@@ -870,7 +874,7 @@ async fn due_retry_dispatch_revalidates_its_own_live_owner_before_convergence() 
         .record_convergence_error("seed due retry".to_owned())
         .await
         .expect("seed due retry failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     {
         let mut attachments = manager.attachments.lock().await;
         attachments.replace_project(
@@ -971,7 +975,7 @@ async fn failed_owner_revalidation_does_not_defer_an_unrelated_due_retry() {
             .record_convergence_error("seed isolated retry failure".to_owned())
             .await
             .expect("seed isolated retry failure");
-        manager.record_availability_retry_failure(instance_id);
+        manager.availability.record_retry_failure(instance_id);
     }
 
     let source = AttachmentSource::CLI {
@@ -1011,7 +1015,7 @@ async fn failed_owner_revalidation_does_not_defer_an_unrelated_due_retry() {
     drop(retries);
     drop(dispatch);
     assert_eq!(
-        manager.availability_retry_deadline(broken_instance),
+        manager.availability.retry_deadline(broken_instance),
         Some(clock.time() + AVAILABILITY_BUSY_RETRY_DELAY),
         "only the failed owner revalidation is deferred after maintenance"
     );
@@ -1062,7 +1066,7 @@ async fn queued_retry_deadline_stays_withheld_through_global_sweep() {
             .record_convergence_error("seed queued retry".to_owned())
             .await
             .expect("seed queued retry failure");
-        manager.record_availability_retry_failure(instance_id);
+        manager.availability.record_retry_failure(instance_id);
     }
     std::fs::remove_dir_all(&first_path).expect("remove first retry project");
     std::fs::remove_dir_all(&second_path).expect("remove second retry project");
@@ -1478,7 +1482,7 @@ async fn stop_all_suppresses_managed_services_without_pausing_availability() {
         .await
         .expect("load stop-all availability");
     let snapshot = availability.snapshot().await.expect("read stop-all result");
-    assert!(snapshot.desired_up_at(manager.availability_now()));
+    assert!(snapshot.desired_up_at(manager.availability.now()));
     assert!(!snapshot.is_paused());
     assert_eq!(stop_count.load(Ordering::SeqCst), 1);
     assert!(
@@ -1946,7 +1950,8 @@ async fn fake_clock_restart_never_restores_expired_demand_or_cooldown() {
         &["web"],
     );
     manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load expiring availability")
         .ensure_demand(DemandKey::manual_cli())
@@ -1991,7 +1996,8 @@ async fn fake_clock_restart_never_restores_expired_demand_or_cooldown() {
 
     assert!(!reopened.project_runtime_exists(instance_id).await);
     let snapshot = reopened
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("reload expired availability")
         .snapshot()
@@ -2033,7 +2039,8 @@ async fn fake_clock_restart_restores_always_on_but_preserves_its_pause() {
         &["web"],
     );
     manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load Always On availability")
         .set_always_on(true)
@@ -2095,7 +2102,8 @@ async fn fake_clock_restart_restores_always_on_but_preserves_its_pause() {
         .await;
     assert!(!paused_reopen.project_runtime_exists(instance_id).await);
     let paused = paused_reopen
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("reload paused Always On availability")
         .snapshot()
@@ -2429,7 +2437,8 @@ async fn status_prefers_final_demand_expiry_when_it_precedes_a_retry() {
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load retry transition availability");
     availability
@@ -2443,7 +2452,7 @@ async fn status_prefers_final_demand_expiry_when_it_precedes_a_retry() {
         .await
         .expect("seed convergence failure");
 
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let early_retry = manager
         .project_availability_status(instance_id, CatalogPresence::Active, &[])
         .await
@@ -2455,9 +2464,9 @@ async fn status_prefers_final_demand_expiry_when_it_precedes_a_retry() {
         "a retry remains the next event while it precedes demand expiry"
     );
 
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let expiry_first = manager
         .project_availability_status(instance_id, CatalogPresence::Active, &[])
         .await
@@ -2483,7 +2492,8 @@ async fn availability_status_uses_the_runtime_identity_from_its_service_snapshot
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load coherent status availability");
     availability
@@ -2567,13 +2577,13 @@ async fn maintenance_delay_tracks_the_earliest_retry_deadline() {
     .await;
 
     assert_eq!(
-        manager.availability_maintenance_delay(),
+        manager.availability.maintenance_delay(),
         AVAILABILITY_MAINTENANCE_INTERVAL
     );
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     clock.advance(Duration::from_secs(11));
     assert_eq!(
-        manager.availability_maintenance_delay(),
+        manager.availability.maintenance_delay(),
         Duration::from_secs(19),
         "maintenance wakes at the published retry deadline rather than the next fixed sweep"
     );
@@ -2593,21 +2603,21 @@ async fn retry_deadline_changes_broadcast_service_list_refreshes() {
     .await;
     let mut events = manager.event_sender.subscribe();
 
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     assert_eq!(
         events.recv().await.expect("retry scheduling event"),
         Event::ServiceListChanged
     );
 
     clock.advance(Duration::from_secs(30));
-    manager.defer_overdue_availability_retry(instance_id);
+    manager.availability.defer_overdue_retry(instance_id);
     assert_eq!(
         events.recv().await.expect("retry deferral event"),
         Event::ServiceListChanged
     );
 
     clock.advance(AVAILABILITY_BUSY_RETRY_DELAY);
-    let claim = match manager.automatic_availability_retry_attempt(instance_id) {
+    let claim = match manager.availability.automatic_retry_attempt(instance_id) {
         AvailabilityRetryAttempt::Claimed(claim) => claim,
         other => panic!("expected automatic retry claim, got {other:?}"),
     };
@@ -2621,7 +2631,7 @@ async fn retry_deadline_changes_broadcast_service_list_refreshes() {
         Event::ServiceListChanged
     );
 
-    manager.clear_availability_retry(instance_id);
+    manager.availability.clear_retry(instance_id);
     assert_eq!(
         events.recv().await.expect("retry clearing event"),
         Event::ServiceListChanged
@@ -2641,7 +2651,8 @@ async fn busy_runtime_coordinator_defers_an_overdue_retry_without_advancing_it()
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load busy retry availability");
     availability
@@ -2652,10 +2663,10 @@ async fn busy_runtime_coordinator_defers_an_overdue_retry_without_advancing_it()
         .record_convergence_error("seed busy retry failure".to_owned())
         .await
         .expect("seed busy retry failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     clock.advance(Duration::from_secs(30));
 
-    let coordinator = manager.availability_coordinator(instance_id).await;
+    let coordinator = manager.availability.coordinator(instance_id).await;
     let runtime_guard = coordinator.runtime.lock().await;
     let dispatch = manager.converge_due_project_availability_retries().await;
 
@@ -2693,7 +2704,7 @@ async fn busy_runtime_coordinator_defers_an_overdue_retry_without_advancing_it()
         "the busy coordinator publishes a truthful follow-up after maintenance"
     );
     assert_eq!(
-        manager.availability_maintenance_delay(),
+        manager.availability.maintenance_delay(),
         AVAILABILITY_BUSY_RETRY_DELAY
     );
     drop(runtime_guard);
@@ -2761,7 +2772,7 @@ async fn due_retry_does_not_skip_unrelated_stop_convergence() {
         "stop-project:web".to_owned(),
         availability_test_service(stop_instance, "stop-project", &stop_path, false),
     );
-    manager.record_availability_retry_failure(retry_instance);
+    manager.availability.record_retry_failure(retry_instance);
     clock.advance(locald_core::SHUTDOWN_COOLDOWN.max(Duration::from_secs(30)));
     std::fs::remove_dir_all(&retry_path).expect("make the due retry fail promptly");
 
@@ -2769,7 +2780,8 @@ async fn due_retry_does_not_skip_unrelated_stop_convergence() {
 
     assert!(
         manager
-            .availability_retry_deadline(retry_instance)
+            .availability
+            .retry_deadline(retry_instance)
             .is_none_or(|deadline| deadline > clock.time()),
         "the due retry is consumed or advanced beyond its expired deadline"
     );
@@ -2865,8 +2877,8 @@ async fn queued_retry_does_not_reenter_after_an_ordinary_slow_start() {
             release_prepare.clone(),
         ),
     );
-    manager.record_availability_retry_failure(active_retry);
-    manager.record_availability_retry_failure(queued_retry);
+    manager.availability.record_retry_failure(active_retry);
+    manager.availability.record_retry_failure(queued_retry);
     clock.advance(Duration::from_secs(30));
     std::fs::remove_dir_all(active_path).expect("make active retry fail promptly");
     let manager = Arc::new(manager);
@@ -2975,12 +2987,12 @@ async fn busy_first_retry_does_not_starve_a_later_due_project() {
         ),
     );
     for instance_id in ordered_instances.iter().copied() {
-        manager.record_availability_retry_failure(instance_id);
+        manager.availability.record_retry_failure(instance_id);
     }
     clock.advance(Duration::from_secs(30));
     let manager = Arc::new(manager);
 
-    let busy_coordinator = manager.availability_coordinator(busy_instance).await;
+    let busy_coordinator = manager.availability.coordinator(busy_instance).await;
     let busy_guard = busy_coordinator.runtime.lock().await;
     let sweep = tokio::spawn({
         let manager = manager.clone();
@@ -3031,7 +3043,7 @@ async fn busy_first_retry_does_not_starve_a_later_due_project() {
         "the later due project converges during the same sweep"
     );
     assert_eq!(
-        manager.availability_retry_deadline(later_instance),
+        manager.availability.retry_deadline(later_instance),
         None,
         "successful later convergence clears its retry"
     );
@@ -3051,7 +3063,8 @@ async fn unreadable_availability_defers_an_overdue_retry_without_spinning() {
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load unreadable retry availability");
     availability
@@ -3062,7 +3075,7 @@ async fn unreadable_availability_defers_an_overdue_retry_without_spinning() {
         .record_convergence_error("seed unreadable retry failure".to_owned())
         .await
         .expect("seed unreadable retry failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     clock.advance(Duration::from_secs(30));
     drop(availability);
     std::fs::write(
@@ -3088,7 +3101,7 @@ async fn unreadable_availability_defers_an_overdue_retry_without_spinning() {
         "a pre-claim read error preserves the sequence and schedules a nonzero retry"
     );
     assert_eq!(
-        manager.availability_maintenance_delay(),
+        manager.availability.maintenance_delay(),
         AVAILABILITY_BUSY_RETRY_DELAY
     );
 }
@@ -3112,7 +3125,8 @@ async fn status_during_blocked_explicit_retry_does_not_advance_the_reset_backoff
         &["web"],
     );
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load blocked explicit retry availability");
     availability
@@ -3130,8 +3144,8 @@ async fn status_during_blocked_explicit_retry_does_not_advance_the_reset_backoff
         .record_convergence_error("seed retry failure".to_owned())
         .await
         .expect("seed blocked explicit retry error");
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
 
     let prepare_entered = Arc::new(tokio::sync::Notify::new());
     let release_prepare = Arc::new(tokio::sync::Notify::new());
@@ -3235,7 +3249,8 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load explicit retry restoration availability");
     availability
@@ -3246,13 +3261,12 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
         .record_convergence_error("seed explicit retry restoration failure".to_owned())
         .await
         .expect("seed explicit retry restoration failure");
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let prior_recovery_identity = manager.availability_runtime_identity(instance_id).await;
-    manager.set_availability_runtime_recovery_identity(
-        instance_id,
-        Some(prior_recovery_identity.clone()),
-    );
+    manager
+        .availability
+        .set_runtime_recovery_identity(instance_id, Some(prior_recovery_identity.clone()));
     let prior_retry = manager
         .availability
         .retries()
@@ -3263,7 +3277,7 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
         .await
         .expect("read explicit retry restoration availability");
 
-    let claim = match manager.availability_retry_attempt(
+    let claim = match manager.availability.retry_attempt(
         instance_id,
         ConvergenceDecision::EnsureUp,
         &snapshot,
@@ -3283,7 +3297,9 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
         "the explicit retry remains immediately runnable while its reset claim is live"
     );
     assert!(
-        !manager.availability_runtime_recovery_matches(instance_id, &prior_recovery_identity),
+        !manager
+            .availability
+            .runtime_recovery_matches(instance_id, &prior_recovery_identity),
         "the in-flight explicit attempt owns a fresh runtime-recovery boundary"
     );
 
@@ -3300,10 +3316,14 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
         Some(prior_retry),
         "an error before action finalization restores the prior automatic retry"
     );
-    assert!(manager.availability_runtime_recovery_matches(instance_id, &prior_recovery_identity));
+    assert!(
+        manager
+            .availability
+            .runtime_recovery_matches(instance_id, &prior_recovery_identity)
+    );
 
-    manager.clear_availability_retry(instance_id);
-    let fallback_claim = match manager.availability_retry_attempt(
+    manager.availability.clear_retry(instance_id);
+    let fallback_claim = match manager.availability.retry_attempt(
         instance_id,
         ConvergenceDecision::EnsureUp,
         &snapshot,
@@ -3314,7 +3334,7 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
     };
     drop(fallback_claim);
     assert_eq!(
-        manager.availability_retry_deadline(instance_id),
+        manager.availability.retry_deadline(instance_id),
         Some(clock.time() + Duration::from_secs(30)),
         "a post-action error recreates scheduling even when bookkeeping was absent"
     );
@@ -3337,7 +3357,8 @@ async fn claimed_retry_failure_replaces_a_stale_runtime_recovery_identity() {
         availability_test_service(instance_id, "claimed-retry-recovery", &project_path, false),
     );
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load claimed retry recovery availability");
     availability
@@ -3348,18 +3369,17 @@ async fn claimed_retry_failure_replaces_a_stale_runtime_recovery_identity() {
         .record_convergence_error("timed-out runtime".to_owned())
         .await
         .expect("seed claimed retry recovery failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let stale_recovery_identity = manager.availability_runtime_identity(instance_id).await;
-    manager.set_availability_runtime_recovery_identity(
-        instance_id,
-        Some(stale_recovery_identity.clone()),
-    );
+    manager
+        .availability
+        .set_runtime_recovery_identity(instance_id, Some(stale_recovery_identity.clone()));
     clock.advance(Duration::from_secs(30));
     let snapshot = availability
         .snapshot()
         .await
         .expect("read claimed retry recovery availability");
-    let mut claim = match manager.availability_retry_attempt(
+    let mut claim = match manager.availability.retry_attempt(
         instance_id,
         ConvergenceDecision::EnsureUp,
         &snapshot,
@@ -3386,7 +3406,9 @@ async fn claimed_retry_failure_replaces_a_stale_runtime_recovery_identity() {
     drop(claim);
 
     assert!(
-        !manager.availability_runtime_recovery_matches(instance_id, &stale_recovery_identity),
+        !manager
+            .availability
+            .runtime_recovery_matches(instance_id, &stale_recovery_identity),
         "the prior late-readiness identity cannot mask the current pre-runtime failure"
     );
     assert_eq!(
@@ -3398,7 +3420,7 @@ async fn claimed_retry_failure_replaces_a_stale_runtime_recovery_identity() {
         Some("replacement configuration is invalid")
     );
     assert_eq!(
-        manager.availability_retry_deadline(instance_id),
+        manager.availability.retry_deadline(instance_id),
         Some(clock.time() + Duration::from_mins(1))
     );
 }
@@ -3417,8 +3439,8 @@ async fn prepublication_failure_preserves_or_recreates_retry_bookkeeping() {
     .await;
     let publication_path = availability_path(&availability_data_dir, instance_id);
 
-    manager.record_availability_retry_failure(instance_id);
-    manager.clear_availability_retry(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.clear_retry(instance_id);
     let explicit_error = manager
         .finish_failed_availability_action(
             instance_id,
@@ -3449,7 +3471,7 @@ async fn prepublication_failure_preserves_or_recreates_retry_bookkeeping() {
     );
 
     clock.advance(Duration::from_secs(30));
-    let mut claim = match manager.automatic_availability_retry_attempt(instance_id) {
+    let mut claim = match manager.availability.automatic_retry_attempt(instance_id) {
         AvailabilityRetryAttempt::Claimed(claim) => claim,
         other => panic!("expected automatic retry claim, got {other:?}"),
     };
@@ -3483,7 +3505,7 @@ async fn prepublication_failure_preserves_or_recreates_retry_bookkeeping() {
         "an automatic attempt restores its claimed retry schedule when publication fails"
     );
 
-    manager.clear_availability_retry(instance_id);
+    manager.availability.clear_retry(instance_id);
     let clear_error = manager
         .finish_successful_availability_action(
             instance_id,
@@ -3532,7 +3554,8 @@ async fn automatic_retry_claims_the_deadline_until_the_attempt_finishes() {
         &["web"],
     );
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load blocked automatic retry availability");
     availability
@@ -3550,8 +3573,8 @@ async fn automatic_retry_claims_the_deadline_until_the_attempt_finishes() {
         .record_convergence_error("seed automatic retry failure".to_owned())
         .await
         .expect("seed blocked automatic retry error");
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let deadline = clock.time() + Duration::from_mins(1);
     clock.advance(Duration::from_mins(1));
 
@@ -3663,7 +3686,8 @@ async fn cancelled_automatic_retry_restores_a_bounded_deadline_and_retries_later
         &["web"],
     );
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load cancelled automatic retry availability");
     availability
@@ -3681,8 +3705,8 @@ async fn cancelled_automatic_retry_restores_a_bounded_deadline_and_retries_later
         .record_convergence_error("seed cancelled automatic retry failure".to_owned())
         .await
         .expect("seed cancelled automatic retry error");
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     clock.advance(Duration::from_mins(1));
 
     let prepare_entered = Arc::new(tokio::sync::Notify::new());
@@ -3819,15 +3843,16 @@ async fn detach_preserves_a_surviving_owner_retry_and_stops_the_final_owner_imme
     );
 
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load two-owner detach retry availability");
     availability
         .record_convergence_error("seed two-owner retry failure".to_owned())
         .await
         .expect("seed two-owner retry error");
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let scheduled = AvailabilityRetryState {
         failure_count: 2,
         next_attempt_at: Some(clock.time() + Duration::from_mins(1)),
@@ -3922,7 +3947,8 @@ async fn restart_hydrates_failed_retry_but_restores_healthy_desired_up_immediate
         &["web"],
     );
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load failed restart availability");
     availability
@@ -4017,7 +4043,8 @@ async fn restart_hydrates_failed_retry_but_restores_healthy_desired_up_immediate
         &["web"],
     );
     healthy
-        .load_availability(healthy_id)
+        .availability
+        .load(healthy_id)
         .await
         .expect("load healthy restart availability")
         .ensure_demand(DemandKey::manual_cli())
@@ -4056,7 +4083,8 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load missing retry availability");
     availability
@@ -4102,7 +4130,7 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
     assert!(missing_status.last_error.is_some());
 
     let unrelated = alternate_test_instance_id();
-    manager.record_availability_retry_failure(unrelated);
+    manager.availability.record_retry_failure(unrelated);
     manager.retire_log_buffers_for_instance(instance_id);
     {
         let retries = manager
@@ -4139,7 +4167,7 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
         .clear_convergence_error()
         .await
         .expect("clear stale availability error");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let newer_retry = manager
         .availability
         .retries()
@@ -4209,8 +4237,8 @@ async fn disabling_always_on_preserves_backoff_when_live_demand_remains() {
         .record_convergence_error("seed Always On failure".to_owned())
         .await
         .expect("seed Always On convergence failure");
-    manager.record_availability_retry_failure(instance_id);
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     let retry_before = manager
         .availability
         .retries()
@@ -6447,7 +6475,7 @@ PATH = "/usr/bin:/bin"
         MockServiceFactory::retrying_readiness(creates.clone(), Arc::new(AtomicUsize::new(0))),
     );
     for instance_id in [*slow_instance, *later_instance] {
-        manager.record_availability_retry_failure(instance_id);
+        manager.availability.record_retry_failure(instance_id);
     }
     clock.advance(Duration::from_secs(30));
     for (instance_id, path) in &ordered_instances {
@@ -6497,7 +6525,7 @@ PATH = "/usr/bin:/bin"
         }),
         "the later retry publishes no attempt time while queued behind unbounded preparation"
     );
-    let later_coordinator = manager.availability_coordinator(*later_instance).await;
+    let later_coordinator = manager.availability.coordinator(*later_instance).await;
     let later_foreground_guard = later_coordinator
         .runtime
         .clone()
@@ -6646,7 +6674,7 @@ PATH = "/usr/bin:/bin"
         .expect("read completed queued convergence result");
     assert_eq!(later_snapshot.last_convergence_error(), None);
 
-    let slow_coordinator = manager.availability_coordinator(*slow_instance).await;
+    let slow_coordinator = manager.availability.coordinator(*slow_instance).await;
     let slow_foreground_guard = slow_coordinator.runtime.lock().await;
     let mut later_availability = AvailabilityStore::load(&availability_data_dir, *later_instance)
         .await
@@ -6732,7 +6760,8 @@ PATH = "/usr/bin:/bin"
     .await
     .expect("write ordinary restoration budget config");
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load ordinary restoration availability");
     availability
@@ -6826,7 +6855,8 @@ PATH = "/usr/bin:/bin"
     .await
     .expect("write shared readiness budget config");
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load shared readiness budget availability");
     availability
@@ -6850,7 +6880,7 @@ PATH = "/usr/bin:/bin"
             release_prepare.clone(),
         ),
     );
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     clock.advance(Duration::from_secs(30));
 
     let sweep = tokio::spawn({
@@ -7181,7 +7211,8 @@ PATH = "/usr/bin:/bin"
     );
 
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load readiness availability after timeout");
     let failed = availability
@@ -7295,7 +7326,7 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
         .record_convergence_error("stale service restart failure".to_owned())
         .await
         .expect("seed service restart failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     manager
         .restart("explicit-recovery:web")
         .await
@@ -7322,7 +7353,7 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
         .record_convergence_error("stale service start failure".to_owned())
         .await
         .expect("seed service start failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     manager
         .stop("explicit-recovery:web")
         .await
@@ -7353,7 +7384,7 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
         .record_convergence_error("stale service reset failure".to_owned())
         .await
         .expect("seed service reset failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     manager
         .reset("explicit-recovery:web")
         .await
@@ -7380,7 +7411,7 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
         .record_convergence_error("stale project restart failure".to_owned())
         .await
         .expect("seed project restart failure");
-    manager.record_availability_retry_failure(instance_id);
+    manager.availability.record_retry_failure(instance_id);
     manager
         .restart_project(&project_path)
         .await

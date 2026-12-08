@@ -146,7 +146,8 @@ async fn watched_configuration_change_bypasses_a_stale_retry_deadline() {
         .expect_err("initial convergence records a retryable failure");
     assert_eq!(
         manager
-            .availability_retry_deadline(instance_id)
+            .availability
+            .retry_deadline(instance_id)
             .expect("initial retry deadline"),
         clock.time() + Duration::from_secs(30)
     );
@@ -163,7 +164,7 @@ async fn watched_configuration_change_bypasses_a_stale_retry_deadline() {
         .expect("watched configuration change retries immediately");
 
     assert!(manager.project_runtime_is_ready(instance_id).await);
-    assert_eq!(manager.availability_retry_deadline(instance_id), None);
+    assert_eq!(manager.availability.retry_deadline(instance_id), None);
     assert_eq!(
         AvailabilityStore::load(&availability_data_dir, instance_id)
             .await
@@ -189,7 +190,8 @@ async fn later_ready_prior_runtime_does_not_hide_failed_configuration_projection
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load failed configuration availability");
     availability

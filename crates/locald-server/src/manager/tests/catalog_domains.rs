@@ -2921,7 +2921,8 @@ async fn managed_runtime_identity_recovers_late_readiness_without_catalog_revisi
     )
     .await;
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load late readiness availability");
     availability
@@ -3001,7 +3002,7 @@ async fn managed_runtime_identity_recovers_late_readiness_without_catalog_revisi
         "the late successful probe updates the owned runtime"
     );
     assert_eq!(
-        manager.availability_retry_deadline(instance_id),
+        manager.availability.retry_deadline(instance_id),
         Some(clock.time() + Duration::from_secs(30)),
         "late readiness leaves the authoritative retry schedule intact for cleanup convergence"
     );

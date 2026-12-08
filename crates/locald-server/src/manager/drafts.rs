@@ -98,7 +98,7 @@ impl ProcessManager {
                 Self::registered_instance_for_discovery(&registry, &discovery)
             };
             match instance {
-                Some(instance) => !self.availability_record_exists(instance).await?,
+                Some(instance) => !self.availability.record_exists(instance).await?,
                 None => true,
             }
         } else {
@@ -471,7 +471,8 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             .unwrap();
             assert!(
                 restored
-                    .load_availability(waiting)
+                    .availability
+                    .load(waiting)
                     .await
                     .unwrap()
                     .snapshot()
@@ -505,7 +506,8 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             );
             assert!(
                 restored
-                    .load_availability(waiting)
+                    .availability
+                    .load(waiting)
                     .await
                     .unwrap()
                     .snapshot()
@@ -640,7 +642,8 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             );
             assert!(
                 restored
-                    .load_availability(blocked)
+                    .availability
+                    .load(blocked)
                     .await
                     .unwrap()
                     .snapshot()
@@ -787,7 +790,8 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             .instance_id
             .unwrap();
         let state = pm
-            .load_availability(instance)
+            .availability
+            .load(instance)
             .await
             .unwrap()
             .snapshot()

@@ -1,5 +1,6 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::option_if_let_else)]
+mod availability_convergence;
 mod availability_runtime;
 mod config_apply;
 mod drafts;
@@ -11,16 +12,14 @@ mod runtime_recovery;
 #[cfg(test)]
 mod test_hooks;
 mod watch_cleanup;
-pub(crate) use availability_runtime::AvailabilityRetryDispatch;
 #[cfg(test)]
 use availability_runtime::{
-    AVAILABILITY_BUSY_RETRY_DELAY, AVAILABILITY_MAINTENANCE_INTERVAL, AvailabilityRetryState,
+    AVAILABILITY_BUSY_RETRY_DELAY, AVAILABILITY_MAINTENANCE_INTERVAL,
+    AvailabilityActionFinalization, AvailabilityRetryAttempt, AvailabilityRetryState,
     ReentrantAvailabilityTransition,
 };
 use availability_runtime::{
-    AvailabilityActionFinalization, AvailabilityConvergenceOptions, AvailabilityConvergenceOutcome,
-    AvailabilityCoordinator, AvailabilityManagementState, AvailabilityRetryAttempt,
-    AvailabilityRetryClaim, AvailabilityRetryMode, AvailabilityRuntime,
+    AvailabilityManagementState, AvailabilityRetryMode, AvailabilityRuntime,
     AvailabilityRuntimeIdentity, AvailabilityStartSuperseded, PendingInitialAvailabilityGuard,
     SharedAvailabilityClock,
 };
@@ -86,6 +85,8 @@ use crate::state::StateManager;
 use anyhow::{Context, Result};
 use futures_util::{FutureExt, future::BoxFuture};
 #[cfg(test)]
+use locald_core::AvailabilityStore;
+#[cfg(test)]
 use locald_core::Clock;
 use locald_core::attachments::{
     Attachment, AttachmentCompatibilityEvidence, AttachmentSource, AttachmentStore,
@@ -113,9 +114,9 @@ use locald_core::state::{
 use locald_core::{
     AgentConversationKey, AgentProjectRegistration, AgentProjectStatus, AgentServiceStatus,
     AgentWorkspaceContext, AgentWorktreeStatus, AvailabilityBatch, AvailabilityBatchOperation,
-    AvailabilityDemandStatus, AvailabilityError, AvailabilityReason, AvailabilityStore,
-    CatalogError, CatalogPresence, ConvergenceDecision, DemandKey, DemandKind, DomainClaim,
-    DomainIndex, DomainName, DomainPattern, DomainTarget, EnsureDemandResult, ProjectAvailability,
+    AvailabilityDemandStatus, AvailabilityError, AvailabilityReason, CatalogError, CatalogPresence,
+    ConvergenceDecision, DemandKey, DemandKind, DomainClaim, DomainIndex, DomainName,
+    DomainPattern, DomainTarget, EnsureDemandResult, ProjectAvailability,
     ProjectAvailabilityStatus, ProjectDiscovery, ProjectInstanceId, ProjectInstanceOrigin,
     ProjectLifecycleState, PublishedHttpHealthPolicy, PublishedServiceAdmission,
     PublishedServiceDeclaration, RenewDemandResult, SemanticOrigin, SharedDomainIndex,
@@ -530,141 +531,18 @@ impl ProcessManager {
         self.shutting_down.load(AtomicOrdering::Acquire)
     }
 
-    fn availability_now(&self) -> SystemTime {
-        self.availability.now()
-    }
-
-    fn clear_availability_retry(&self, instance_id: ProjectInstanceId) {
-        self.availability.clear_retry(instance_id);
-    }
-
-    fn set_availability_runtime_recovery_identity(
-        &self,
-        instance_id: ProjectInstanceId,
-        runtime_identity: Option<AvailabilityRuntimeIdentity>,
-    ) {
-        self.availability
-            .set_runtime_recovery_identity(instance_id, runtime_identity);
-    }
-
-    fn advance_availability_runtime_attempt_generation(&self, instance_id: ProjectInstanceId) {
-        self.availability
-            .advance_runtime_attempt_generation(instance_id);
-    }
-
-    fn availability_runtime_recovery_matches(
-        &self,
-        instance_id: ProjectInstanceId,
-        runtime_identity: &AvailabilityRuntimeIdentity,
-    ) -> bool {
-        self.availability
-            .runtime_recovery_matches(instance_id, runtime_identity)
-    }
-
-    async fn availability_runtime_identity(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> AvailabilityRuntimeIdentity {
-        let configuration_revision = self
-            .publication
-            .registry()
-            .lock()
-            .await
-            .configuration_revision(instance_id);
-        let service_runtimes = self
-            .services
-            .lock()
-            .await
-            .iter()
-            .filter(|(key, _)| key.instance() == instance_id)
-            .map(|(key, service)| {
-                (
-                    key.clone(),
-                    (
-                        service.controller_generation,
-                        matches!(&service.runtime_state, ServiceRuntime::Controller(_)),
-                    ),
-                )
-            })
-            .collect();
-        let attempt_generation = self.availability.attempt_generation(instance_id);
-        AvailabilityRuntimeIdentity {
-            configuration_revision,
-            attempt_generation,
-            service_runtimes,
-        }
-    }
-
-    async fn hydrate_availability_retries(&self, instance_ids: &[ProjectInstanceId]) {
-        self.availability.hydrate_retries(instance_ids).await;
-    }
-
-    fn record_availability_retry_failure(&self, instance_id: ProjectInstanceId) {
-        self.availability.record_retry_failure(instance_id);
-    }
-
-    #[cfg(test)]
-    fn automatic_availability_retry_attempt(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> AvailabilityRetryAttempt {
-        self.availability.automatic_retry_attempt(instance_id)
-    }
-
-    fn queue_overdue_availability_retry(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Option<AvailabilityRetryClaim> {
-        self.availability.queue_overdue_retry(instance_id)
-    }
-
-    fn availability_retry_deadline(&self, instance_id: ProjectInstanceId) -> Option<SystemTime> {
-        self.availability.retry_deadline(instance_id)
-    }
-
-    fn defer_overdue_availability_retry(&self, instance_id: ProjectInstanceId) {
-        self.availability.defer_overdue_retry(instance_id);
-    }
-
-    #[cfg(test)]
-    fn availability_maintenance_delay(&self) -> std::time::Duration {
-        self.availability.maintenance_delay()
-    }
-
     pub(crate) async fn wait_for_availability_maintenance(&self) {
         self.availability.wait_for_maintenance().await;
-    }
-
-    fn availability_retry_attempt(
-        &self,
-        instance_id: ProjectInstanceId,
-        decision: ConvergenceDecision,
-        availability: &ProjectAvailability,
-        retry_mode: AvailabilityRetryMode,
-    ) -> AvailabilityRetryAttempt {
-        self.availability
-            .retry_attempt(instance_id, decision, availability, retry_mode)
-    }
-
-    const fn convergence_failure_reason(desired_up: bool) -> &'static str {
-        AvailabilityRuntime::convergence_failure_reason(desired_up)
-    }
-
-    async fn load_availability(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> std::result::Result<AvailabilityStore<SharedAvailabilityClock>, AvailabilityError> {
-        self.availability.load(instance_id).await
     }
 
     async fn trusted_launch_path_if_present(
         &self,
         instance_id: ProjectInstanceId,
     ) -> Result<Option<String>> {
-        if !self.availability_record_exists(instance_id).await? {
+        if !self.availability.record_exists(instance_id).await? {
             return Ok(None);
         }
-        let mut availability = self.load_availability(instance_id).await?;
+        let mut availability = self.availability.load(instance_id).await?;
         Ok(availability
             .snapshot()
             .await?
@@ -1086,7 +964,7 @@ impl ProcessManager {
             // authority result stale.
             Self::published_state_guidance(exact_state)
         } else {
-            let paused = match self.load_availability(record.id).await {
+            let paused = match self.availability.load(record.id).await {
                 Ok(mut availability) => availability
                     .snapshot()
                     .await
@@ -1695,7 +1573,7 @@ impl ProcessManager {
     }
 
     fn retire_log_buffers_for_instance(&self, instance_id: ProjectInstanceId) {
-        self.clear_availability_retry(instance_id);
+        self.availability.clear_retry(instance_id);
         self.availability
             .remove_runtime_attempt_generation(instance_id);
         self.logs.retire_instance(instance_id);
@@ -1865,7 +1743,8 @@ impl ProcessManager {
             .project_policy_revision(instance_id)
             .await;
         let paused = self
-            .load_availability(instance_id)
+            .availability
+            .load(instance_id)
             .await?
             .snapshot()
             .await?
@@ -2631,7 +2510,7 @@ impl ProcessManager {
                 warn!("Project {instance_id} remains unverified: {error:#}");
                 return;
             }
-            self.hydrate_availability_retries(&[instance_id]).await;
+            self.availability.hydrate_retries(&[instance_id]).await;
             self.converge_background_availability_instance(instance_id)
                 .await;
         }))
@@ -3883,7 +3762,7 @@ impl ProcessManager {
                 return Ok(());
             };
             let instance_id = key.instance();
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             let _availability_guard = coordinator.runtime.lock().await;
             let Some((path, _transition_guard, _runtime_projection_guard)) =
                 self.lock_service_runtime_transition(&key).await
@@ -3935,7 +3814,7 @@ impl ProcessManager {
                 return Err(ServiceNotFoundError.into());
             };
             let instance_id = key.instance();
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             let _availability_guard = coordinator.runtime.lock().await;
             let Some((path, _transition_guard, _runtime_projection_guard)) =
                 self.lock_service_runtime_transition(&key).await
@@ -3968,7 +3847,7 @@ impl ProcessManager {
                 }
                 Err(error) => Err(error),
             };
-            return Self::surface_availability_durability(start, durability_error);
+            return AvailabilityRuntime::surface_availability_durability(start, durability_error);
         }
     }
 
@@ -4212,7 +4091,7 @@ impl ProcessManager {
             .await
             .map(|(instance_id, _)| instance_id);
         let coordinator = match instance_id {
-            Some(instance_id) => Some(self.availability_coordinator(instance_id).await),
+            Some(instance_id) => Some(self.availability.coordinator(instance_id).await),
             None => None,
         };
         let _availability_guard = match coordinator.as_ref() {
@@ -4387,7 +4266,7 @@ impl ProcessManager {
                 return Err(ServiceNotFoundError.into());
             };
             let instance_id = key.instance();
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             let _availability_guard = coordinator.runtime.lock().await;
             let Some((path, _transition_guard, _runtime_projection_guard)) =
                 self.lock_service_runtime_transition(&key).await
@@ -4407,7 +4286,7 @@ impl ProcessManager {
             self.ensure_accepting_lifecycle_requests()?;
             self.availability_authorizes_start(instance_id).await?;
             self.stop_service_locked(&key, &path).await?;
-            self.clear_service_stop_suppression(&key).await;
+            self.availability.clear_service_stop_suppression(&key).await;
             self.drafts.set_terminal(&path, None).await?;
             self.watch_config(path.clone()).await;
             self.apply_config_locked(
@@ -4452,7 +4331,7 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
         project_path: PathBuf,
     ) -> Result<()> {
-        let coordinator = self.availability_coordinator(instance_id).await;
+        let coordinator = self.availability.coordinator(instance_id).await;
         let _availability_guard = coordinator.runtime.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.availability_authorizes_start(instance_id).await?;
@@ -4480,7 +4359,9 @@ impl ProcessManager {
             admitted
         };
         self.stop_project_instance_locked(instance_id).await?;
-        self.clear_service_stop_suppressions(instance_id).await;
+        self.availability
+            .clear_service_stop_suppressions(instance_id)
+            .await;
         self.watch_config(project_path.clone()).await;
         self.apply_config_locked(
             project_path,
@@ -4553,7 +4434,7 @@ impl ProcessManager {
             anyhow::bail!("Service {name} not found");
         };
         let instance_id = key.instance();
-        let coordinator = self.availability_coordinator(instance_id).await;
+        let coordinator = self.availability.coordinator(instance_id).await;
         let _availability_guard = coordinator.runtime.lock().await;
         let Some((path, _transition_guard, _runtime_projection_guard)) =
             self.lock_service_runtime_transition(&key).await
@@ -4600,7 +4481,7 @@ impl ProcessManager {
 
         // 1. Stop the service
         self.stop_service_locked(&key, &path).await?;
-        self.clear_service_stop_suppression(&key).await;
+        self.availability.clear_service_stop_suppression(&key).await;
 
         // Clear sticky port on reset
         {
@@ -5432,10 +5313,6 @@ impl ProcessManager {
         }
     }
 
-    async fn availability_record_exists(&self, instance_id: ProjectInstanceId) -> Result<bool> {
-        self.availability.record_exists(instance_id).await
-    }
-
     fn normalize_runtime_evidence_for_initial_migration(
         evidence: &mut AttachmentCompatibilityEvidence,
         effective_at: SystemTime,
@@ -5598,7 +5475,7 @@ impl ProcessManager {
             }
             combined
         };
-        let mut availability = self.load_availability(target.instance_id).await?;
+        let mut availability = self.availability.load(target.instance_id).await?;
         let prepared = availability.prepare_batch(&effective_batch).await?;
         Ok(LifecycleTransaction::new(
             LifecycleTransactionKind::LifecycleMutation,
@@ -5756,8 +5633,8 @@ impl ProcessManager {
                 "project identity changed during editor heartbeat publication"
             );
 
-            let effective_at = self.availability_now();
-            let mut availability = self.load_availability(expected_instance).await?;
+            let effective_at = self.availability.now();
+            let mut availability = self.availability.load(expected_instance).await?;
             let renews_live_owner = availability
                 .snapshot()
                 .await?
@@ -5888,8 +5765,8 @@ impl ProcessManager {
         );
         let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
         let instance_id = target.instance_id;
-        let effective_at = self.availability_now();
-        let include_deferred = !self.availability_record_exists(instance_id).await?;
+        let effective_at = self.availability.now();
+        let include_deferred = !self.availability.record_exists(instance_id).await?;
         let (attachment_base, attachment_target, renews_existing_owner) = {
             let attachments = self.attachments.lock().await;
             let base = attachments.snapshot();
@@ -6000,9 +5877,11 @@ impl ProcessManager {
                 // immediately following Start request. Clear one-off service
                 // stops at this attach boundary so a later explicit stop still
                 // wins while the bounded compatibility fallback is waiting.
-                let coordinator = self.availability_coordinator(instance_id).await;
+                let coordinator = self.availability.coordinator(instance_id).await;
                 let _runtime_guard = coordinator.runtime.lock().await;
-                self.clear_service_stop_suppressions(instance_id).await;
+                self.availability
+                    .clear_service_stop_suppressions(instance_id)
+                    .await;
             }
             // Older CLIs publish this process owner immediately before opening
             // their streamed Start request. Keep this adapter to publication so
@@ -6015,9 +5894,11 @@ impl ProcessManager {
             return Ok(None);
         }
         if activity == AttachmentDemandActivity::SemanticEnsure {
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             let _runtime_guard = coordinator.runtime.lock().await;
-            self.clear_service_stop_suppressions(instance_id).await;
+            self.availability
+                .clear_service_stop_suppressions(instance_id)
+                .await;
             let outcome = self
                 .converge_managed_instance_outcome_locked(
                     instance_id,
@@ -6033,7 +5914,7 @@ impl ProcessManager {
                     instance_id,
                     outcome.decision,
                     &outcome.availability,
-                    self.availability_now(),
+                    self.availability.now(),
                 )
                 .into());
             }
@@ -6050,9 +5931,11 @@ impl ProcessManager {
             self.converge_managed_instance_automatic(instance_id, None, false, false)
                 .await?;
         } else {
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             let _runtime_guard = coordinator.runtime.lock().await;
-            self.clear_service_stop_suppressions(instance_id).await;
+            self.availability
+                .clear_service_stop_suppressions(instance_id)
+                .await;
             self.converge_managed_instance_locked(
                 instance_id,
                 None,
@@ -6099,9 +5982,9 @@ impl ProcessManager {
             || BTreeSet::from([canonical.clone()]),
             Self::catalogued_lifecycle_paths,
         );
-        let effective_at = self.availability_now();
+        let effective_at = self.availability.now();
         let include_deferred = match expected_instance {
-            Some(instance_id) => !self.availability_record_exists(instance_id).await?,
+            Some(instance_id) => !self.availability.record_exists(instance_id).await?,
             None => false,
         };
         let (attachment_base, attachment_target, stop_unresolved_legacy) = {
@@ -6242,9 +6125,9 @@ impl ProcessManager {
             || BTreeSet::from([canonical.clone()]),
             Self::catalogued_lifecycle_paths,
         );
-        let effective_at = self.availability_now();
+        let effective_at = self.availability.now();
         let include_deferred = match expected_instance {
-            Some(instance_id) => !self.availability_record_exists(instance_id).await?,
+            Some(instance_id) => !self.availability.record_exists(instance_id).await?,
             None => false,
         };
         let (attachment_base, attachment_target, renewed_demands, stop_unresolved_legacy) = {
@@ -6431,7 +6314,7 @@ impl ProcessManager {
             .into_catalogued()
             .context("validated project registration did not produce a catalog instance")?
             .instance_id;
-        let coordinator = self.availability_coordinator(expected_instance).await;
+        let coordinator = self.availability.coordinator(expected_instance).await;
         let availability_guard = coordinator.runtime.lock().await;
         let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
@@ -6446,8 +6329,8 @@ impl ProcessManager {
         );
         let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
         let instance_id = target.instance_id;
-        let effective_at = self.availability_now();
-        let include_deferred = !self.availability_record_exists(instance_id).await?;
+        let effective_at = self.availability.now();
+        let include_deferred = !self.availability.record_exists(instance_id).await?;
         let (attachment_base, attachment_target) = {
             let attachments = self.attachments.lock().await;
             let base = attachments.snapshot();
@@ -6477,7 +6360,9 @@ impl ProcessManager {
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
-        self.clear_service_stop_suppressions(instance_id).await;
+        self.availability
+            .clear_service_stop_suppressions(instance_id)
+            .await;
         drop(pending_initial);
         drop(publication_guard);
         drop(availability_guard);
@@ -6506,8 +6391,8 @@ impl ProcessManager {
             .context("project stop requires a catalogued project instance")?;
         let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
         let instance_id = target.instance_id;
-        let effective_at = self.availability_now();
-        let include_deferred = !self.availability_record_exists(instance_id).await?;
+        let effective_at = self.availability.now();
+        let include_deferred = !self.availability.record_exists(instance_id).await?;
         let (attachment_base, attachment_target) = {
             let attachments = self.attachments.lock().await;
             let base = attachments.snapshot();
@@ -7213,7 +7098,7 @@ impl ProcessManager {
             // waits here, preserving one-way nesting. Retain this guard through
             // final status and authorization so a service stop cannot invalidate
             // a Ready response before it is returned.
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             let _runtime_guard = coordinator.runtime.lock().await;
             self.ensure_accepting_lifecycle_requests()?;
             let publication_guard = self.publication.lock().await;
@@ -7228,7 +7113,7 @@ impl ProcessManager {
                 "project identity changed during ensure: expected {instance_id}, discovered {}",
                 target.instance_id
             );
-            let mut batch = AvailabilityBatch::new(self.availability_now());
+            let mut batch = AvailabilityBatch::new(self.availability.now());
             let trusted_launch_path = if agent_conversation.is_some()
                 && self
                     .trusted_launch_path_if_present(instance_id)
@@ -7249,10 +7134,11 @@ impl ProcessManager {
                 }
             });
             let durability_error = if target.catalog_base == target.catalog_target {
-                let mut availability = self.load_availability(instance_id).await?;
+                let mut availability = self.availability.load(instance_id).await?;
                 let was_paused = availability.snapshot().await?.is_paused();
-                let (_, durability_error) =
-                    Self::capture_availability_publication(availability.apply_batch(&batch).await)?;
+                let (_, durability_error) = AvailabilityRuntime::capture_availability_publication(
+                    availability.apply_batch(&batch).await,
+                )?;
                 self.publish_publisher_pause_transition(instance_id, was_paused, false)
                     .await?;
                 durability_error
@@ -7282,7 +7168,9 @@ impl ProcessManager {
             );
             drop(publication_guard);
 
-            self.clear_service_stop_suppressions(instance_id).await;
+            self.availability
+                .clear_service_stop_suppressions(instance_id)
+                .await;
             let convergence = self
                 .converge_managed_instance_outcome_locked(
                     instance_id,
@@ -7293,13 +7181,16 @@ impl ProcessManager {
                     AvailabilityRetryMode::Explicit,
                 )
                 .await;
-            let outcome = Self::surface_availability_durability(convergence, durability_error)?;
+            let outcome = AvailabilityRuntime::surface_availability_durability(
+                convergence,
+                durability_error,
+            )?;
             if !matches!(outcome.decision, ConvergenceDecision::EnsureUp) {
                 return Err(Self::availability_start_superseded(
                     instance_id,
                     outcome.decision,
                     &outcome.availability,
-                    self.availability_now(),
+                    self.availability.now(),
                 )
                 .into());
             }
@@ -7516,8 +7407,10 @@ impl ProcessManager {
         if availability.last_convergence_error().is_some() {
             reasons.push(AvailabilityReason {
                 code: "convergence_failed".to_owned(),
-                message: Self::convergence_failure_reason(availability.desired_up_at(now))
-                    .to_owned(),
+                message: AvailabilityRuntime::convergence_failure_reason(
+                    availability.desired_up_at(now),
+                )
+                .to_owned(),
             });
         }
         if matches!(state, ProjectLifecycleState::CoolingDown) {
@@ -7616,16 +7509,19 @@ impl ProcessManager {
                 self.active_path_for_instance(instance_id).await.is_some(),
                 "project instance {instance_id} is no longer active"
             );
-            let mut availability = self.load_availability(instance_id).await?;
+            let mut availability = self.availability.load(instance_id).await?;
             let was_paused = availability.snapshot().await?.is_paused();
-            let (result, durability_error) =
-                Self::capture_availability_publication(availability.ensure_demand(demand).await)?;
+            let (result, durability_error) = AvailabilityRuntime::capture_availability_publication(
+                availability.ensure_demand(demand).await,
+            )?;
             self.publish_publisher_pause_transition(instance_id, was_paused, false)
                 .await?;
             drop(publication_guard);
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             let _runtime_guard = coordinator.runtime.lock().await;
-            self.clear_service_stop_suppressions(instance_id).await;
+            self.availability
+                .clear_service_stop_suppressions(instance_id)
+                .await;
             let convergence = self
                 .converge_managed_instance_locked(
                     instance_id,
@@ -7635,7 +7531,7 @@ impl ProcessManager {
                     SERVICE_READINESS_TIMEOUT,
                 )
                 .await;
-            Self::surface_availability_durability(convergence, durability_error)?;
+            AvailabilityRuntime::surface_availability_durability(convergence, durability_error)?;
             Ok(result.expect("successful availability publication returns its demand result"))
         })
         .await
@@ -7658,14 +7554,15 @@ impl ProcessManager {
                 self.active_path_for_instance(instance_id).await.is_some(),
                 "project instance {instance_id} is no longer active"
             );
-            let mut availability = self.load_availability(instance_id).await?;
-            let (result, durability_error) =
-                Self::capture_availability_publication(availability.renew_demand(demand).await)?;
+            let mut availability = self.availability.load(instance_id).await?;
+            let (result, durability_error) = AvailabilityRuntime::capture_availability_publication(
+                availability.renew_demand(demand).await,
+            )?;
             drop(publication_guard);
             let convergence = self
                 .converge_managed_instance_automatic(instance_id, None, false, false)
                 .await;
-            Self::surface_availability_durability(convergence, durability_error)?;
+            AvailabilityRuntime::surface_availability_durability(convergence, durability_error)?;
             Ok(matches!(result, Some(RenewDemandResult::Renewed(_))))
         })
         .await
@@ -7703,10 +7600,12 @@ impl ProcessManager {
                 retained && (pending || self.active_path_for_instance(instance_id).await.is_some()),
                 "project instance {instance_id} is no longer active"
             );
-            let mut availability = self.load_availability(instance_id).await?;
+            let mut availability = self.availability.load(instance_id).await?;
             let was_paused = availability.snapshot().await?.is_paused();
             let (changed, durability_error) =
-                Self::capture_availability_publication(availability.pause_project().await)?;
+                AvailabilityRuntime::capture_availability_publication(
+                    availability.pause_project().await,
+                )?;
             self.publish_publisher_pause_transition(instance_id, was_paused, true)
                 .await?;
             drop(publication_guard);
@@ -7717,7 +7616,7 @@ impl ProcessManager {
                 let cleanup = self
                     .recover_previous_processes_for_instance(instance_id, true)
                     .await;
-                return Self::surface_availability_durability(
+                return AvailabilityRuntime::surface_availability_durability(
                     cleanup.map(|()| changed.expect("published Pause result")),
                     durability_error,
                 );
@@ -7725,7 +7624,7 @@ impl ProcessManager {
             let convergence = self
                 .converge_managed_instance(instance_id, None, false, false)
                 .await;
-            Self::surface_availability_durability(convergence, durability_error)?;
+            AvailabilityRuntime::surface_availability_durability(convergence, durability_error)?;
             Ok(changed.expect("successful availability publication returns its change result"))
         })
         .await
@@ -7804,7 +7703,7 @@ impl ProcessManager {
             return Ok(());
         }
 
-        let effective_at = self.availability_now();
+        let effective_at = self.availability.now();
         let (catalog_base, catalog_path) = {
             let registry = self.publication.registry().lock().await;
             (registry.clone(), registry.storage_path().to_path_buf())
@@ -7910,7 +7809,7 @@ impl ProcessManager {
                 Self::normalize_runtime_evidence_for_initial_migration(&mut evidence, effective_at);
             }
             let plan = plan_project_lifecycle_migration(record.pinned, &evidence, effective_at)?;
-            let mut availability = self.load_availability(*instance_id).await?;
+            let mut availability = self.availability.load(*instance_id).await?;
             let (always_on, compatibility_attachments, compatibility_manually_stopped) =
                 if availability_exists {
                     let authoritative = availability.snapshot().await?;
@@ -8107,7 +8006,7 @@ impl ProcessManager {
                     .availability()
                     .is_some_and(ProjectAvailability::is_paused);
                 let mut availability = self
-                    .load_availability(prepared.project_instance_id())
+                    .availability.load(prepared.project_instance_id())
                     .await?;
                 let publication = availability.apply_prepared_batch(prepared).await;
                 let authoritative = publication.is_ok()
@@ -8200,7 +8099,8 @@ impl ProcessManager {
         if phase.requires_availability_targets() {
             for prepared in transaction.availability() {
                 let mut availability = self
-                    .load_availability(prepared.project_instance_id())
+                    .availability
+                    .load(prepared.project_instance_id())
                     .await?;
                 let observed = availability
                     .prepare_batch(&AvailabilityBatch::new(transaction.effective_at()))
@@ -8377,7 +8277,7 @@ impl ProcessManager {
             initial_resolution.into_mutation_target(&canonical, "project removal")?;
         let expected_instance = initial_target.as_ref().map(|target| target.instance_id);
         let availability_guard = if let Some(instance_id) = expected_instance {
-            let coordinator = self.availability_coordinator(instance_id).await;
+            let coordinator = self.availability.coordinator(instance_id).await;
             Some(coordinator.runtime.clone().lock_owned().await)
         } else {
             None
@@ -8414,7 +8314,7 @@ impl ProcessManager {
         }
 
         let mut retired_paths = transition_paths.iter().cloned().collect::<HashSet<_>>();
-        let effective_at = self.availability_now();
+        let effective_at = self.availability.now();
         let transaction = if let Some(mut target) = target {
             target.catalog_target.unregister_project(&canonical)?;
             let surviving_paths = Self::catalog_paths(&target.catalog_target);
@@ -8468,7 +8368,9 @@ impl ProcessManager {
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         if let Some(instance_id) = expected_instance {
-            self.clear_service_stop_suppressions(instance_id).await;
+            self.availability
+                .clear_service_stop_suppressions(instance_id)
+                .await;
         }
 
         if let Some(instance_id) = expected_instance {
@@ -8552,12 +8454,12 @@ impl ProcessManager {
         if self.project_verification_pending(instance_id) {
             return Ok(Some(self.pending_project_verification_status(instance_id)));
         }
-        if !self.availability_record_exists(instance_id).await? {
+        if !self.availability.record_exists(instance_id).await? {
             return Ok(None);
         }
 
-        let now = self.availability_now();
-        let mut store = self.load_availability(instance_id).await?;
+        let now = self.availability.now();
+        let mut store = self.availability.load(instance_id).await?;
         let availability = store.snapshot().await?;
         let pause_through_generation = availability.pause_through_generation();
         let live_demands = availability
@@ -8619,13 +8521,15 @@ impl ProcessManager {
         let recovered_runtime = presence == CatalogPresence::Active
             && desired
             && runtime_ready
-            && self.availability_runtime_recovery_matches(instance_id, runtime_identity);
+            && self
+                .availability
+                .runtime_recovery_matches(instance_id, runtime_identity);
         let last_error = (!recovered_runtime)
             .then(|| availability.last_convergence_error().map(ToOwned::to_owned))
             .flatten();
         let convergence_failed = desired && last_error.is_some();
         let retry_deadline = convergence_failed
-            .then(|| self.availability_retry_deadline(instance_id))
+            .then(|| self.availability.retry_deadline(instance_id))
             .flatten();
         let state = if presence == CatalogPresence::Missing {
             ProjectLifecycleState::Missing
@@ -8669,7 +8573,7 @@ impl ProcessManager {
         if last_error.is_some() {
             reasons.push(AvailabilityReason {
                 code: "convergence_failed".to_owned(),
-                message: Self::convergence_failure_reason(desired).to_owned(),
+                message: AvailabilityRuntime::convergence_failure_reason(desired).to_owned(),
             });
         }
         if !suppressed.is_empty() {
@@ -9246,7 +9150,7 @@ impl ProcessManager {
                 );
                 let transaction = LifecycleTransaction::new(
                     LifecycleTransactionKind::LifecycleMutation,
-                    self.availability_now(),
+                    self.availability.now(),
                     Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
                     Vec::new(),
                     AttachmentTransactionImages::new(attachment_base, attachment_target),
@@ -9278,8 +9182,8 @@ impl ProcessManager {
             };
             anyhow::ensure!(changed, "Project not found in registry");
             let instance_id = target.instance_id;
-            let effective_at = self.availability_now();
-            let include_deferred = !self.availability_record_exists(instance_id).await?;
+            let effective_at = self.availability.now();
+            let include_deferred = !self.availability.record_exists(instance_id).await?;
             let attachment_base = self.attachments.lock().await.snapshot();
             let mut attachment_target = attachment_base.clone();
             if enabled {
@@ -9342,9 +9246,11 @@ impl ProcessManager {
             drop(publication_guard);
             drop(transition_guard);
             if enabled {
-                let coordinator = self.availability_coordinator(instance_id).await;
+                let coordinator = self.availability.coordinator(instance_id).await;
                 let _runtime_guard = coordinator.runtime.lock().await;
-                self.clear_service_stop_suppressions(instance_id).await;
+                self.availability
+                    .clear_service_stop_suppressions(instance_id)
+                    .await;
                 self.converge_managed_instance_locked(
                     instance_id,
                     None,
@@ -9374,7 +9280,7 @@ impl ProcessManager {
             .collect::<Vec<_>>();
         let mut availability_guards = Vec::with_capacity(initial_instance_ids.len());
         for instance_id in &initial_instance_ids {
-            let coordinator = self.availability_coordinator(*instance_id).await;
+            let coordinator = self.availability.coordinator(*instance_id).await;
             availability_guards.push(coordinator.runtime.clone().lock_owned().await);
         }
 
@@ -9421,7 +9327,7 @@ impl ProcessManager {
                     )
                 })?;
             let always_on = if availability_exists {
-                let mut availability = self.load_availability(*instance_id).await?;
+                let mut availability = self.availability.load(*instance_id).await?;
                 availability.snapshot().await?.always_on()
             } else {
                 record.pinned
@@ -9477,10 +9383,10 @@ impl ProcessManager {
             self.stop_project_locked(path).await?;
         }
 
-        let effective_at = self.availability_now();
+        let effective_at = self.availability.now();
         let mut prepared_availability = Vec::with_capacity(removed_instance_ids.len());
         for instance_id in &removed_instance_ids {
-            let mut availability = self.load_availability(*instance_id).await?;
+            let mut availability = self.availability.load(*instance_id).await?;
             prepared_availability.push(
                 availability
                     .prepare_batch(
@@ -9541,7 +9447,7 @@ impl ProcessManager {
         if self.is_shutting_down() {
             return Ok(());
         }
-        let effective_at = self.availability_now();
+        let effective_at = self.availability.now();
         let project_paths = {
             let snapshot = self.attachments.lock().await.snapshot();
             // Do not canonicalize every saved locator merely to enumerate
@@ -9624,669 +9530,6 @@ impl ProcessManager {
         }
     }
 
-    /// Re-evaluate every project that has entered the availability lifecycle.
-    pub async fn converge_all_project_availability(&self) {
-        self.converge_all_project_availability_with_prior_dispatch(None)
-            .await;
-    }
-
-    pub(crate) async fn converge_all_project_availability_after_retry_dispatch(
-        &self,
-        prior_dispatch: AvailabilityRetryDispatch,
-    ) {
-        self.converge_all_project_availability_with_prior_dispatch(Some(prior_dispatch))
-            .await;
-    }
-
-    async fn converge_all_project_availability_with_prior_dispatch(
-        &self,
-        prior_dispatch: Option<AvailabilityRetryDispatch>,
-    ) {
-        if self.is_shutting_down() {
-            return;
-        }
-        self.retry_deferred_generated_file_cleanups().await;
-        let instance_ids = self.ordered_catalog_instance_ids().await;
-        let dispatch = self
-            .converge_due_project_availability_retries_for(&instance_ids)
-            .await;
-        let mut retry_instances_seen_this_sweep = prior_dispatch
-            .as_ref()
-            .map_or_else(HashSet::new, |dispatch| {
-                dispatch.retry_instances_seen.clone()
-            });
-        retry_instances_seen_this_sweep.extend(dispatch.retry_instances_seen.iter().copied());
-
-        futures_util::future::join_all(instance_ids.into_iter().map(|instance_id| {
-            let lifecycle_only = retry_instances_seen_this_sweep.contains(&instance_id);
-            async move {
-                if lifecycle_only {
-                    self.converge_background_availability_lifecycle_only(instance_id)
-                        .await;
-                } else {
-                    self.converge_background_availability_instance(instance_id)
-                        .await;
-                }
-            }
-        }))
-        .await;
-        // Publishing queued follow-up deadlines is the final act of the full
-        // sweep, after ordinary lifecycle work can no longer consume them in
-        // this maintenance pass.
-        drop(dispatch);
-        drop(prior_dispatch);
-    }
-
-    /// Dispatch only retry deadlines that have arrived, without sweeping
-    /// unrelated lifecycle leases. The maintenance loop uses this before the
-    /// bulk compatibility-owner reaper so a slow unrelated owner cannot hide
-    /// an advertised retry deadline. Live owners of the due instances are
-    /// revalidated first.
-    pub(crate) async fn converge_due_project_availability_retries(
-        &self,
-    ) -> AvailabilityRetryDispatch {
-        if self.is_shutting_down() {
-            return AvailabilityRetryDispatch {
-                retry_instances_seen: HashSet::new(),
-                queued_retries: Vec::new(),
-            };
-        }
-        let instance_ids = {
-            let registry = self.publication.registry().lock().await;
-            registry.instances.keys().copied().collect::<Vec<_>>()
-        };
-        let due_instance_ids = self.due_availability_retry_instance_ids(&instance_ids);
-        let due_instance_set = due_instance_ids.iter().copied().collect::<HashSet<_>>();
-        let failed_revalidations = self
-            .reconcile_legacy_attachment_owners_for_instances(&due_instance_set)
-            .await;
-        let eligible_instance_ids = due_instance_ids
-            .into_iter()
-            .filter(|instance_id| !failed_revalidations.contains(instance_id))
-            .collect::<Vec<_>>();
-        let mut dispatch = self
-            .converge_due_project_availability_retries_for(&eligible_instance_ids)
-            .await;
-        for instance_id in failed_revalidations {
-            dispatch.retry_instances_seen.insert(instance_id);
-            if let Some(claim) = self.queue_overdue_availability_retry(instance_id) {
-                dispatch.queued_retries.push(claim);
-            }
-        }
-        for instance_id in dispatch.retry_instances_seen.iter().copied() {
-            self.converge_background_availability_lifecycle_only(instance_id)
-                .await;
-            if self.is_shutting_down() {
-                break;
-            }
-        }
-        dispatch
-    }
-
-    fn due_availability_retry_instance_ids(
-        &self,
-        instance_ids: &[ProjectInstanceId],
-    ) -> Vec<ProjectInstanceId> {
-        self.availability.due_retry_instance_ids(instance_ids)
-    }
-
-    async fn converge_due_project_availability_retries_for(
-        &self,
-        instance_ids: &[ProjectInstanceId],
-    ) -> AvailabilityRetryDispatch {
-        let due_retries = self.availability.sorted_due_retries(instance_ids);
-
-        // Reserve the one background projection slot with the first idle
-        // project. Once selected, every other due retry enters a deadline-free
-        // queue so status promises only attempt times that locald can honor.
-        let mut active_retry = None;
-        let mut skipped_busy_retries = Vec::new();
-        for (_, instance_id) in due_retries.iter().copied() {
-            if let Some(runtime_guard) = self.try_availability_runtime_guard(instance_id).await {
-                active_retry = Some((instance_id, runtime_guard));
-                break;
-            }
-            skipped_busy_retries.push(instance_id);
-        }
-
-        let mut retry_instances_seen_this_sweep = HashSet::new();
-        let queued_retries = if let Some((active_retry, runtime_guard)) = active_retry {
-            retry_instances_seen_this_sweep.insert(active_retry);
-            let queued_retries = due_retries
-                .into_iter()
-                .filter(|(_, instance_id)| *instance_id != active_retry)
-                .filter_map(|(_, instance_id)| {
-                    self.queue_overdue_availability_retry(instance_id)
-                        .inspect(|_| {
-                            retry_instances_seen_this_sweep.insert(instance_id);
-                        })
-                })
-                .collect::<Vec<_>>();
-            self.converge_background_availability_instance_with_guard(active_retry, runtime_guard)
-                .await;
-            queued_retries
-        } else {
-            let mut queued_retries = Vec::new();
-            for instance_id in skipped_busy_retries {
-                retry_instances_seen_this_sweep.insert(instance_id);
-                if let Some(claim) = self.queue_overdue_availability_retry(instance_id) {
-                    queued_retries.push(claim);
-                }
-            }
-            queued_retries
-        };
-
-        AvailabilityRetryDispatch {
-            retry_instances_seen: retry_instances_seen_this_sweep,
-            queued_retries,
-        }
-    }
-
-    async fn converge_background_availability_instance(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> bool {
-        self.converge_background_availability_instance_with_mode(
-            instance_id,
-            AvailabilityRetryMode::Automatic,
-        )
-        .await
-    }
-
-    async fn converge_background_availability_lifecycle_only(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> bool {
-        self.converge_background_availability_instance_with_mode(
-            instance_id,
-            AvailabilityRetryMode::AutomaticLifecycleOnly,
-        )
-        .await
-    }
-
-    async fn converge_background_availability_instance_with_mode(
-        &self,
-        instance_id: ProjectInstanceId,
-        retry_mode: AvailabilityRetryMode,
-    ) -> bool {
-        if self.is_shutting_down() {
-            return false;
-        }
-        let Some(runtime_guard) = self.try_availability_runtime_guard(instance_id).await else {
-            self.defer_overdue_availability_retry(instance_id);
-            return false;
-        };
-        self.converge_background_availability_instance_with_guard_and_mode(
-            instance_id,
-            runtime_guard,
-            retry_mode,
-        )
-        .await
-    }
-
-    async fn converge_background_availability_instance_with_guard(
-        &self,
-        instance_id: ProjectInstanceId,
-        runtime_guard: OwnedMutexGuard<()>,
-    ) -> bool {
-        self.converge_background_availability_instance_with_guard_and_mode(
-            instance_id,
-            runtime_guard,
-            AvailabilityRetryMode::Automatic,
-        )
-        .await
-    }
-
-    async fn converge_background_availability_instance_with_guard_and_mode(
-        &self,
-        instance_id: ProjectInstanceId,
-        _runtime_guard: OwnedMutexGuard<()>,
-        retry_mode: AvailabilityRetryMode,
-    ) -> bool {
-        if self.is_shutting_down() {
-            return false;
-        }
-        match self.availability_is_managed(instance_id).await {
-            Ok(true) => {
-                match self
-                    .converge_managed_instance_locked_with_mode(
-                        instance_id,
-                        None,
-                        false,
-                        false,
-                        BACKGROUND_SERVICE_READINESS_TIMEOUT,
-                        retry_mode,
-                    )
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(error) => {
-                        warn!("Failed to converge availability for {instance_id}: {error:#}");
-                        self.defer_overdue_availability_retry(instance_id);
-                    }
-                }
-                true
-            }
-            Ok(false) => false,
-            Err(error) => {
-                warn!("Failed to inspect availability for {instance_id}: {error:#}");
-                self.defer_overdue_availability_retry(instance_id);
-                false
-            }
-        }
-    }
-
-    async fn availability_instance_for_path(
-        &self,
-        path: &Path,
-    ) -> Option<(ProjectInstanceId, PathBuf)> {
-        if let Some(resolution) = self.pending_catalog_projection_for_path(path).await {
-            // This grants no new physical identity. Decreasing authority (Pause)
-            // must remain possible while the exact saved locator is being checked.
-            return match resolution {
-                LifecycleTargetResolution::Catalogued(target) => {
-                    Some((target.instance_id, target.path))
-                }
-                LifecycleTargetResolution::Ambiguous
-                | LifecycleTargetResolution::UnregisteredPhysical { .. }
-                | LifecycleTargetResolution::UnresolvedLegacy => None,
-            };
-        }
-        let canonical = Self::canonicalize_path(path);
-        if let Ok(discovery) = Registry::discover(canonical.clone()).await {
-            let registry = self.publication.registry().lock().await;
-            let mut candidate = registry.clone();
-            let instance_id = candidate.register_project(discovery, None).ok()?;
-            return registry
-                .instances
-                .contains_key(&instance_id)
-                .then_some((instance_id, canonical));
-        }
-
-        let registry = self.publication.registry().lock().await;
-        registry.instances.iter().find_map(|(instance_id, record)| {
-            (record.presence == CatalogPresence::Active
-                && record.current_path.as_deref() == Some(canonical.as_path()))
-            .then_some((*instance_id, canonical.clone()))
-        })
-    }
-
-    async fn required_availability_instance_for_path(
-        &self,
-        path: &Path,
-    ) -> Result<(ProjectInstanceId, PathBuf)> {
-        self.availability_instance_for_path(path)
-            .await
-            .with_context(|| {
-                format!(
-                    "project `{}` is not registered in the identity catalog",
-                    path.display()
-                )
-            })
-    }
-
-    async fn availability_management_state(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Result<AvailabilityManagementState> {
-        if self.availability.record_exists(instance_id).await? {
-            return Ok(AvailabilityManagementState::Managed);
-        }
-        if self.availability.is_pending_initial(instance_id) {
-            return Ok(AvailabilityManagementState::PendingInitial);
-        }
-        anyhow::ensure!(
-            self.publication
-                .lifecycle_journal()
-                .migration_marker()
-                .await?
-                .is_none(),
-            "project instance {instance_id} is missing availability state after lifecycle-v2 migration; restart locald to recover authoritative lifecycle state"
-        );
-        Ok(AvailabilityManagementState::LegacyUnmanaged)
-    }
-
-    async fn availability_is_managed(&self, instance_id: ProjectInstanceId) -> Result<bool> {
-        Ok(matches!(
-            self.availability_management_state(instance_id).await?,
-            AvailabilityManagementState::Managed
-        ))
-    }
-
-    async fn sweep_availability(
-        availability: &mut AvailabilityStore<SharedAvailabilityClock>,
-    ) -> Result<(ConvergenceDecision, Option<anyhow::Error>)> {
-        AvailabilityRuntime::sweep_availability(availability).await
-    }
-
-    fn capture_availability_publication<Output>(
-        result: std::result::Result<Output, AvailabilityError>,
-    ) -> Result<(Option<Output>, Option<anyhow::Error>)> {
-        AvailabilityRuntime::capture_availability_publication(result)
-    }
-
-    fn merge_availability_durability(
-        current: &mut Option<anyhow::Error>,
-        next: Option<anyhow::Error>,
-    ) {
-        AvailabilityRuntime::merge_availability_durability(current, next);
-    }
-
-    fn surface_availability_durability<Output>(
-        result: Result<Output>,
-        durability_error: Option<anyhow::Error>,
-    ) -> Result<Output> {
-        AvailabilityRuntime::surface_availability_durability(result, durability_error)
-    }
-
-    async fn ensure_service_start_availability_locked(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Result<Option<anyhow::Error>> {
-        let _publication_guard = self.publication.lock().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_lifecycle_publication_available()?;
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {}
-            AvailabilityManagementState::PendingInitial => anyhow::bail!(
-                "project instance {instance_id} is awaiting its initial availability publication"
-            ),
-            AvailabilityManagementState::LegacyUnmanaged => return Ok(None),
-        }
-        anyhow::ensure!(
-            self.active_path_for_instance(instance_id).await.is_some(),
-            "project instance {instance_id} is no longer active"
-        );
-        let mut availability = self.load_availability(instance_id).await?;
-        let was_paused = availability.snapshot().await?.is_paused();
-        let (_, durability_error) = Self::capture_availability_publication(
-            availability
-                .ensure_demand(DemandKey::stopped_page_resume())
-                .await,
-        )?;
-        self.publish_publisher_pause_transition(instance_id, was_paused, false)
-            .await?;
-        Ok(durability_error)
-    }
-
-    async fn finish_explicit_runtime_recovery(&self, instance_id: ProjectInstanceId) -> Result<()> {
-        let _publication_guard = self.publication.lock().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_lifecycle_publication_available()?;
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {}
-            AvailabilityManagementState::PendingInitial => anyhow::bail!(
-                "project instance {instance_id} is awaiting its initial availability publication"
-            ),
-            AvailabilityManagementState::LegacyUnmanaged => return Ok(()),
-        }
-        let mut availability = self.load_availability(instance_id).await?;
-        let (_, durability_error) =
-            Self::capture_availability_publication(availability.clear_convergence_error().await)?;
-        self.clear_availability_retry(instance_id);
-        Self::surface_availability_durability(Ok(()), durability_error)
-    }
-
-    async fn finish_explicit_runtime_recovery_if_ready(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Result<()> {
-        if self.project_runtime_is_fully_ready(instance_id).await {
-            self.finish_explicit_runtime_recovery(instance_id).await
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn availability_authorizes_start(&self, instance_id: ProjectInstanceId) -> Result<()> {
-        let _publication_guard = self.publication.lock().await;
-        self.availability_authorizes_start_locked(instance_id).await
-    }
-
-    async fn availability_authorizes_start_locked(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Result<()> {
-        self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_lifecycle_publication_available()?;
-        anyhow::ensure!(
-            !self.project_verification_pending(instance_id),
-            "project instance {instance_id} is still awaiting verification"
-        );
-        self.ensure_previous_runtime_recovered(instance_id).await?;
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {}
-            AvailabilityManagementState::PendingInitial => anyhow::bail!(
-                "project instance {instance_id} is awaiting its initial availability publication"
-            ),
-            AvailabilityManagementState::LegacyUnmanaged => return Ok(()),
-        }
-        let mut availability = self.load_availability(instance_id).await?;
-        let decision = availability.sweep_and_decide().await?;
-        if matches!(decision, ConvergenceDecision::EnsureUp) {
-            Ok(())
-        } else {
-            let snapshot = availability.snapshot().await?;
-            Err(Self::availability_start_superseded(
-                instance_id,
-                decision,
-                &snapshot,
-                self.availability_now(),
-            )
-            .into())
-        }
-    }
-
-    async fn availability_allows_inflight_transition(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Result<()> {
-        let _publication_guard = self.publication.lock().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_lifecycle_publication_available()?;
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {}
-            AvailabilityManagementState::PendingInitial => anyhow::bail!(
-                "project instance {instance_id} is awaiting its initial availability publication"
-            ),
-            AvailabilityManagementState::LegacyUnmanaged => return Ok(()),
-        }
-        let mut availability = self.load_availability(instance_id).await?;
-        let decision = availability.sweep_and_decide().await?;
-        if matches!(decision, ConvergenceDecision::EnsureUp) {
-            Ok(())
-        } else {
-            let snapshot = availability.snapshot().await?;
-            Err(Self::availability_start_superseded(
-                instance_id,
-                decision,
-                &snapshot,
-                self.availability_now(),
-            )
-            .into())
-        }
-    }
-
-    async fn availability_coordinator(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Arc<AvailabilityCoordinator> {
-        self.availability.coordinator(instance_id).await
-    }
-
-    async fn active_path_for_instance(&self, instance_id: ProjectInstanceId) -> Option<PathBuf> {
-        let registry = self.publication.registry().lock().await;
-        registry.instances.get(&instance_id).and_then(|record| {
-            (record.presence == CatalogPresence::Active)
-                .then(|| record.current_path.clone())
-                .flatten()
-        })
-    }
-
-    async fn watch_active_instance(&self, instance_id: ProjectInstanceId) {
-        if self.is_shutting_down() {
-            return;
-        }
-        if let Some(path) = self.active_path_for_instance(instance_id).await {
-            let (path, transition_lock) = self.transition_lock_for_path(&path).await;
-            let _transition_guard = transition_lock.lock().await;
-            if !self.is_shutting_down() && self.path_matches_instance(&path, instance_id).await {
-                self.watch_cleanup.unforget_path(&path).await;
-                self.watch_config(path).await;
-            }
-        }
-    }
-
-    async fn path_matches_instance(&self, path: &Path, instance_id: ProjectInstanceId) -> bool {
-        let record = self
-            .publication
-            .registry()
-            .lock()
-            .await
-            .instances
-            .get(&instance_id)
-            .cloned();
-        let Some(record) = record else {
-            return false;
-        };
-        if record.current_path.as_deref() != Some(path) {
-            return false;
-        }
-        self.inspect_catalog_locator(path, &record)
-            .await
-            .unwrap_or(false)
-    }
-
-    async fn project_runtime_exists(&self, instance_id: ProjectInstanceId) -> bool {
-        let services = self.services.lock().await;
-        services.values().any(|service| {
-            service.instance_id == instance_id
-                && (matches!(&service.runtime_state, ServiceRuntime::Controller(_))
-                    || service.health_status != HealthStatus::Unknown)
-        })
-    }
-
-    async fn project_runtime_is_ready(&self, instance_id: ProjectInstanceId) -> bool {
-        let suppressed = self
-            .availability
-            .suppressions_for_instance(instance_id)
-            .await
-            .into_iter()
-            .collect::<HashSet<_>>();
-        self.project_runtime_is_ready_except(instance_id, &suppressed)
-            .await
-    }
-
-    async fn project_runtime_is_fully_ready(&self, instance_id: ProjectInstanceId) -> bool {
-        self.project_runtime_is_ready_except(instance_id, &HashSet::new())
-            .await
-    }
-
-    async fn project_runtime_is_ready_except(
-        &self,
-        instance_id: ProjectInstanceId,
-        suppressed: &HashSet<ServiceKey>,
-    ) -> bool {
-        let runtimes = {
-            let services = self.services.lock().await;
-            services
-                .iter()
-                .filter(|(_, service)| service.instance_id == instance_id)
-                .map(|(name, service)| {
-                    (
-                        name.clone(),
-                        service.runtime_state.clone(),
-                        service.health_status,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        if runtimes.is_empty() {
-            let registry = self.publication.registry().lock().await;
-            return registry
-                .published_declarations_for_instance(instance_id)
-                .is_some_and(|declarations| !declarations.is_empty());
-        }
-
-        for (name, runtime, health_status) in runtimes {
-            if suppressed.contains(&name) {
-                continue;
-            }
-            if health_status != HealthStatus::Healthy {
-                return false;
-            }
-            match runtime {
-                ServiceRuntime::None => return false,
-                ServiceRuntime::Controller(controller) => {
-                    if controller.lock().await.read_state().await.status != ServiceState::Running {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    async fn clear_service_stop_suppression(&self, key: &ServiceKey) {
-        self.availability.clear_service_stop_suppression(key).await;
-    }
-
-    async fn clear_service_stop_suppressions_for(
-        &self,
-        _instance_id: ProjectInstanceId,
-        service_keys: &HashSet<ServiceKey>,
-    ) {
-        self.availability
-            .clear_service_stop_suppressions_for(service_keys)
-            .await;
-    }
-
-    async fn clear_service_stop_suppressions(&self, instance_id: ProjectInstanceId) {
-        self.availability
-            .clear_service_stop_suppressions(instance_id)
-            .await;
-    }
-
-    async fn stop_project_instance(&self, instance_id: ProjectInstanceId) -> Result<()> {
-        let mut paths = {
-            let services = self.services.lock().await;
-            services
-                .values()
-                .filter(|service| service.instance_id == instance_id)
-                .map(|service| Self::canonicalize_path(&service.path))
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        if let Some(record) = self
-            .publication
-            .registry()
-            .lock()
-            .await
-            .instances
-            .get(&instance_id)
-        {
-            paths.push(Self::canonicalize_path(&record.last_known_path));
-            paths.extend(
-                record
-                    .current_path
-                    .iter()
-                    .map(|path| Self::canonicalize_path(path)),
-            );
-        }
-        paths.sort();
-        paths.dedup();
-
-        let mut transition_guards = Vec::with_capacity(paths.len());
-        for path in paths {
-            let (_, transition_lock) = self.transition_lock_for_path(&path).await;
-            transition_guards.push(transition_lock.lock_owned().await);
-        }
-        let result = self.stop_project_instance_locked(instance_id).await;
-        drop(transition_guards);
-        result
-    }
-
     async fn start_catalogued_instance(
         &self,
         instance_id: ProjectInstanceId,
@@ -10302,7 +9545,7 @@ impl ProcessManager {
         } = request;
         let transition_guard = self.attachment_transition_lock.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
-        let coordinator = self.availability_coordinator(instance_id).await;
+        let coordinator = self.availability.coordinator(instance_id).await;
         let availability_guard = coordinator.runtime.lock().await;
         let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
@@ -10348,8 +9591,8 @@ impl ProcessManager {
             }
         };
         let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
-        let effective_at = self.availability_now();
-        let include_deferred = !self.availability_record_exists(instance_id).await?;
+        let effective_at = self.availability.now();
+        let include_deferred = !self.availability.record_exists(instance_id).await?;
         let attachment_base = self.attachments.lock().await.snapshot();
         let mut attachment_target = attachment_base.clone();
         for path in &lifecycle_paths {
@@ -10449,7 +9692,9 @@ impl ProcessManager {
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
-        self.clear_service_stop_suppressions(instance_id).await;
+        self.availability
+            .clear_service_stop_suppressions(instance_id)
+            .await;
         drop(publication_guard);
         drop(availability_guard);
         drop(transition_guard);
@@ -10460,645 +9705,6 @@ impl ProcessManager {
         self.converge_managed_instance(instance_id, event_tx, verbose, true)
             .await?;
         Ok(())
-    }
-
-    async fn reload_catalogued_instance(
-        &self,
-        instance_id: ProjectInstanceId,
-        requested_path: PathBuf,
-    ) -> Result<()> {
-        let coordinator = self.availability_coordinator(instance_id).await;
-        let _runtime_guard = coordinator.runtime.lock().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        let requested_path = if self
-            .path_matches_instance(&requested_path, instance_id)
-            .await
-        {
-            Some(Self::canonicalize_path(&requested_path))
-        } else {
-            None
-        };
-
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {
-                self.converge_availability_locked(
-                    instance_id,
-                    requested_path,
-                    None,
-                    AvailabilityConvergenceOptions {
-                        verbose: false,
-                        apply_config_when_up: true,
-                        defer_config_reload_during_cooldown: true,
-                        service_readiness_timeout: SERVICE_READINESS_TIMEOUT,
-                        share_service_readiness_budget: false,
-                        retry_mode: AvailabilityRetryMode::ConfigurationChange,
-                    },
-                )
-                .await?;
-                return Ok(());
-            }
-            AvailabilityManagementState::PendingInitial => return Ok(()),
-            AvailabilityManagementState::LegacyUnmanaged => {}
-        }
-
-        let path = requested_path
-            .or(self.active_path_for_instance(instance_id).await)
-            .context("catalogued project instance has no active path")?;
-        let action = self
-            .apply_config_for_instance(path, None, false, Some(instance_id), true)
-            .await;
-
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {
-                self.converge_availability_locked(
-                    instance_id,
-                    None,
-                    None,
-                    AvailabilityConvergenceOptions {
-                        verbose: false,
-                        apply_config_when_up: true,
-                        defer_config_reload_during_cooldown: true,
-                        service_readiness_timeout: SERVICE_READINESS_TIMEOUT,
-                        share_service_readiness_budget: false,
-                        retry_mode: AvailabilityRetryMode::ConfigurationChange,
-                    },
-                )
-                .await?;
-                Ok(())
-            }
-            AvailabilityManagementState::PendingInitial
-            | AvailabilityManagementState::LegacyUnmanaged => action,
-        }
-    }
-
-    async fn converge_managed_instance(
-        &self,
-        instance_id: ProjectInstanceId,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        apply_config_when_up: bool,
-    ) -> Result<ConvergenceDecision> {
-        self.converge_managed_instance_with_readiness_timeout(
-            instance_id,
-            event_tx,
-            verbose,
-            apply_config_when_up,
-            SERVICE_READINESS_TIMEOUT,
-        )
-        .await
-    }
-
-    async fn converge_managed_instance_automatic(
-        &self,
-        instance_id: ProjectInstanceId,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        apply_config_when_up: bool,
-    ) -> Result<ConvergenceDecision> {
-        let coordinator = self.availability_coordinator(instance_id).await;
-        let _runtime_guard = coordinator.runtime.lock().await;
-        self.converge_managed_instance_locked_with_mode(
-            instance_id,
-            event_tx,
-            verbose,
-            apply_config_when_up,
-            SERVICE_READINESS_TIMEOUT,
-            AvailabilityRetryMode::Automatic,
-        )
-        .await
-    }
-
-    async fn try_availability_runtime_guard(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> Option<OwnedMutexGuard<()>> {
-        self.availability.try_runtime_guard(instance_id).await
-    }
-
-    async fn converge_managed_instance_with_readiness_timeout(
-        &self,
-        instance_id: ProjectInstanceId,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        apply_config_when_up: bool,
-        service_readiness_timeout: std::time::Duration,
-    ) -> Result<ConvergenceDecision> {
-        let coordinator = self.availability_coordinator(instance_id).await;
-        let _runtime_guard = coordinator.runtime.lock().await;
-        self.converge_managed_instance_locked(
-            instance_id,
-            event_tx,
-            verbose,
-            apply_config_when_up,
-            service_readiness_timeout,
-        )
-        .await
-    }
-
-    async fn converge_managed_instance_locked(
-        &self,
-        instance_id: ProjectInstanceId,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        apply_config_when_up: bool,
-        service_readiness_timeout: std::time::Duration,
-    ) -> Result<ConvergenceDecision> {
-        self.converge_managed_instance_locked_with_mode(
-            instance_id,
-            event_tx,
-            verbose,
-            apply_config_when_up,
-            service_readiness_timeout,
-            AvailabilityRetryMode::Explicit,
-        )
-        .await
-    }
-
-    async fn converge_managed_instance_locked_with_mode(
-        &self,
-        instance_id: ProjectInstanceId,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        apply_config_when_up: bool,
-        service_readiness_timeout: std::time::Duration,
-        retry_mode: AvailabilityRetryMode,
-    ) -> Result<ConvergenceDecision> {
-        Ok(self
-            .converge_managed_instance_outcome_locked(
-                instance_id,
-                event_tx,
-                verbose,
-                apply_config_when_up,
-                service_readiness_timeout,
-                retry_mode,
-            )
-            .await?
-            .decision)
-    }
-
-    async fn converge_managed_instance_outcome_locked(
-        &self,
-        instance_id: ProjectInstanceId,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        apply_config_when_up: bool,
-        service_readiness_timeout: std::time::Duration,
-        retry_mode: AvailabilityRetryMode,
-    ) -> Result<AvailabilityConvergenceOutcome> {
-        self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_project_verified(instance_id).await?;
-        let was_active = self.active_path_for_instance(instance_id).await.is_some();
-        self.watch_active_instance(instance_id).await;
-        let outcome = self
-            .converge_availability_locked(
-                instance_id,
-                None,
-                event_tx,
-                AvailabilityConvergenceOptions {
-                    verbose,
-                    apply_config_when_up,
-                    defer_config_reload_during_cooldown: false,
-                    service_readiness_timeout,
-                    share_service_readiness_budget: matches!(
-                        retry_mode,
-                        AvailabilityRetryMode::Automatic
-                            | AvailabilityRetryMode::AutomaticLifecycleOnly
-                    ) && service_readiness_timeout
-                        == BACKGROUND_SERVICE_READINESS_TIMEOUT,
-                    retry_mode,
-                },
-            )
-            .await?;
-        if !was_active && self.active_path_for_instance(instance_id).await.is_some() {
-            self.watch_active_instance(instance_id).await;
-        }
-        Ok(outcome)
-    }
-
-    async fn converge_availability_locked(
-        &self,
-        instance_id: ProjectInstanceId,
-        mut requested_path: Option<PathBuf>,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        options: AvailabilityConvergenceOptions,
-    ) -> Result<AvailabilityConvergenceOutcome> {
-        let mut durability_error = None;
-        loop {
-            self.ensure_accepting_lifecycle_requests()?;
-            let publication_guard = self.publication.lock().await;
-            self.ensure_lifecycle_publication_available()?;
-            let mut availability = match self.load_availability(instance_id).await {
-                Ok(availability) => availability,
-                Err(error) => {
-                    return Self::surface_availability_durability(
-                        Err(error.into()),
-                        durability_error,
-                    );
-                }
-            };
-            let (decision, sweep_durability_error) =
-                match Self::sweep_availability(&mut availability).await {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return Self::surface_availability_durability(Err(error), durability_error);
-                    }
-                };
-            Self::merge_availability_durability(&mut durability_error, sweep_durability_error);
-            let snapshot = match availability.snapshot().await {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    return Self::surface_availability_durability(
-                        Err(error.into()),
-                        durability_error,
-                    );
-                }
-            };
-            if matches!(decision, ConvergenceDecision::EnsureUp)
-                && !matches!(options.retry_mode, AvailabilityRetryMode::Explicit)
-                && let Some(path) = self.active_path_for_instance(instance_id).await
-                && self
-                    .drafts
-                    .read(&path)
-                    .await?
-                    .is_some_and(|draft| draft.terminal.is_some())
-            {
-                self.clear_availability_retry(instance_id);
-                return Self::surface_availability_durability(
-                    Ok(AvailabilityConvergenceOutcome {
-                        decision,
-                        availability: snapshot,
-                    }),
-                    durability_error,
-                );
-            }
-            let mut retry_claim = match self.availability_retry_attempt(
-                instance_id,
-                decision,
-                &snapshot,
-                options.retry_mode,
-            ) {
-                AvailabilityRetryAttempt::Proceed => None,
-                AvailabilityRetryAttempt::Claimed(claim) => Some(claim),
-                AvailabilityRetryAttempt::Deferred => {
-                    drop(publication_guard);
-                    return Self::surface_availability_durability(
-                        Ok(AvailabilityConvergenceOutcome {
-                            decision,
-                            availability: snapshot,
-                        }),
-                        durability_error,
-                    );
-                }
-            };
-            drop(publication_guard);
-            let mut project_path = requested_path
-                .take()
-                .or(self.active_path_for_instance(instance_id).await);
-            let mut restore_error = None;
-            if project_path.is_none() && matches!(decision, ConvergenceDecision::EnsureUp) {
-                match self
-                    .try_restore_missing_project_for_convergence(
-                        instance_id,
-                        matches!(options.retry_mode, AvailabilityRetryMode::Explicit),
-                    )
-                    .await
-                {
-                    Ok(Some(restored)) => {
-                        project_path = Some(restored);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        restore_error = Some(error);
-                    }
-                }
-            }
-
-            let Some(project_path) = project_path else {
-                let action = self.stop_project_instance(instance_id).await;
-                let _publication_guard = self.publication.lock().await;
-                self.ensure_lifecycle_publication_available()?;
-                if matches!(decision, ConvergenceDecision::EnsureUp) && action.is_ok() {
-                    let message = restore_error.map_or_else(
-                        || format!("project instance {instance_id} is missing from the filesystem"),
-                        |error| format!("{error:#}"),
-                    );
-                    self.set_availability_runtime_recovery_identity(instance_id, None);
-                    let publication = availability.record_convergence_error(message.clone()).await;
-                    let result = self.finish_failed_availability_action(
-                        instance_id,
-                        decision,
-                        anyhow::anyhow!(message),
-                        publication,
-                        retry_claim.as_mut(),
-                    );
-                    let result = match result {
-                        Ok(_) => unreachable!("a failed availability action cannot succeed"),
-                        Err(error) => Err(error),
-                    };
-                    return Self::surface_availability_durability(result, durability_error);
-                }
-                let result = match self
-                    .finish_availability_action_locked(
-                        &mut availability,
-                        instance_id,
-                        decision,
-                        AvailabilityActionFinalization {
-                            result: action,
-                            attempted_runtime_identity: None,
-                            clear_on_success: matches!(decision, ConvergenceDecision::EnsureDown),
-                        },
-                        retry_claim.as_mut(),
-                    )
-                    .await
-                {
-                    Ok(decision) => availability.snapshot().await.map_or_else(
-                        |error| Err(error.into()),
-                        |availability| {
-                            Ok(AvailabilityConvergenceOutcome {
-                                decision,
-                                availability,
-                            })
-                        },
-                    ),
-                    Err(error) => Err(error),
-                };
-                return Self::surface_availability_durability(result, durability_error);
-            };
-
-            let runtime_identity_before_action =
-                self.availability_runtime_identity(instance_id).await;
-            let (action, clear_on_success, applied_config) = match decision {
-                ConvergenceDecision::EnsureUp => {
-                    let has_pending_reload =
-                        self.watch_cleanup.has_pending_reload(instance_id).await;
-                    let should_apply = options.apply_config_when_up
-                        || has_pending_reload
-                        || snapshot.last_convergence_error().is_some()
-                        || !self.project_runtime_is_ready(instance_id).await;
-                    if should_apply {
-                        let action = async {
-                            self.draft_attempt_gate(&project_path, instance_id, matches!(options.retry_mode, AvailabilityRetryMode::Explicit)).await?;
-                            self.apply_config_for_instance_with_options(
-                                project_path.clone(),
-                                event_tx.clone(),
-                                options.verbose,
-                                Some(instance_id),
-                                false,
-                                ConfigApplyOptions::start_all_with_readiness_timeout(
-                                    options.service_readiness_timeout,
-                                    options.share_service_readiness_budget
-                                        && retry_claim.is_some(),
-                                ),
-                            )
-                            .await?;
-                            anyhow::ensure!(
-                                self.project_runtime_is_ready(instance_id).await,
-                                "project instance {instance_id} did not become ready after availability convergence"
-                            );
-                            Ok(())
-                        }
-                        .await;
-                        let failure = if action.is_err() {
-                            Some(self.draft_completed_outcome(instance_id).await.unwrap_or_else(|| "The command did not become ready. Inspect its logs, repair the command, then Resume to retry.".to_owned()))
-                        } else {
-                            None
-                        };
-                        self.drafts.record_attempt(&project_path, failure).await?;
-                        (action, true, true)
-                    } else {
-                        (Ok(()), true, false)
-                    }
-                }
-                ConvergenceDecision::PreserveRuntimeUntil { .. } => {
-                    if options.defer_config_reload_during_cooldown {
-                        self.watch_cleanup.mark_pending_reload(instance_id).await;
-                    }
-                    (Ok(()), false, false)
-                }
-                ConvergenceDecision::EnsureDown => {
-                    if self.project_runtime_exists(instance_id).await {
-                        (self.stop_project_instance(instance_id).await, true, false)
-                    } else {
-                        (Ok(()), true, false)
-                    }
-                }
-            };
-
-            if action.is_ok() && applied_config {
-                self.watch_cleanup.clear_pending_reload(instance_id).await;
-            }
-            let attempted_runtime_identity = if applied_config {
-                let identity_after_action = self.availability_runtime_identity(instance_id).await;
-                (identity_after_action != runtime_identity_before_action)
-                    .then_some(identity_after_action)
-            } else {
-                None
-            };
-
-            let _publication_guard = self.publication.lock().await;
-            self.ensure_lifecycle_publication_available()?;
-            let (latest_decision, latest_durability_error) =
-                match Self::sweep_availability(&mut availability).await {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return Self::surface_availability_durability(Err(error), durability_error);
-                    }
-                };
-            Self::merge_availability_durability(&mut durability_error, latest_durability_error);
-            if action
-                .as_ref()
-                .is_err_and(|error| error.downcast_ref::<DaemonShuttingDown>().is_some())
-            {
-                let Err(error) = action else {
-                    unreachable!("checked error action")
-                };
-                return Self::surface_availability_durability(Err(error), durability_error);
-            }
-            if latest_decision != decision {
-                match &action {
-                    Ok(()) if clear_on_success => {
-                        let (_, clear_durability_error) =
-                            match Self::capture_availability_publication(
-                                availability.clear_convergence_error().await,
-                            ) {
-                                Ok(result) => result,
-                                Err(error) => {
-                                    return Self::surface_availability_durability(
-                                        Err(error),
-                                        durability_error,
-                                    );
-                                }
-                            };
-                        Self::merge_availability_durability(
-                            &mut durability_error,
-                            clear_durability_error,
-                        );
-                    }
-                    Err(error)
-                        if error
-                            .downcast_ref::<AvailabilityStartSuperseded>()
-                            .is_none() =>
-                    {
-                        let (_, record_durability_error) =
-                            match Self::capture_availability_publication(
-                                availability
-                                    .record_convergence_error(format!("{error:#}"))
-                                    .await,
-                            ) {
-                                Ok(result) => result,
-                                Err(record_error) => {
-                                    return Self::surface_availability_durability(
-                                        Err(record_error.context(format!(
-                                            "failed to record availability convergence error after: {error:#}"
-                                        ))),
-                                        durability_error,
-                                    );
-                                }
-                            };
-                        Self::merge_availability_durability(
-                            &mut durability_error,
-                            record_durability_error,
-                        );
-                    }
-                    Ok(()) | Err(_) => {}
-                }
-                continue;
-            }
-
-            if action.as_ref().is_err_and(|error| {
-                error
-                    .downcast_ref::<AvailabilityStartSuperseded>()
-                    .is_some()
-            }) {
-                continue;
-            }
-
-            let result = match self
-                .finish_availability_action_locked(
-                    &mut availability,
-                    instance_id,
-                    decision,
-                    AvailabilityActionFinalization {
-                        result: action,
-                        attempted_runtime_identity,
-                        clear_on_success,
-                    },
-                    retry_claim.as_mut(),
-                )
-                .await
-            {
-                Ok(decision) => availability.snapshot().await.map_or_else(
-                    |error| Err(error.into()),
-                    |availability| {
-                        Ok(AvailabilityConvergenceOutcome {
-                            decision,
-                            availability,
-                        })
-                    },
-                ),
-                Err(error) => Err(error),
-            };
-            return Self::surface_availability_durability(result, durability_error);
-        }
-    }
-
-    async fn finish_availability_action_locked(
-        &self,
-        availability: &mut AvailabilityStore<SharedAvailabilityClock>,
-        instance_id: ProjectInstanceId,
-        decision: ConvergenceDecision,
-        finalization: AvailabilityActionFinalization,
-        retry_claim: Option<&mut AvailabilityRetryClaim>,
-    ) -> Result<ConvergenceDecision> {
-        self.ensure_lifecycle_publication_available()?;
-        match finalization.result {
-            Ok(()) => {
-                let clear_publication = if finalization.clear_on_success {
-                    availability.clear_convergence_error().await
-                } else {
-                    Ok(false)
-                };
-                self.finish_successful_availability_action(
-                    instance_id,
-                    decision,
-                    clear_publication,
-                    retry_claim,
-                )
-            }
-            Err(error) => {
-                let recovery_identity = if matches!(decision, ConvergenceDecision::EnsureUp)
-                    && !self.project_runtime_is_ready(instance_id).await
-                {
-                    finalization.attempted_runtime_identity
-                } else {
-                    None
-                };
-                self.set_availability_runtime_recovery_identity(instance_id, recovery_identity);
-                let message = format!("{error:#}");
-                let publication = availability.record_convergence_error(message).await;
-                self.finish_failed_availability_action(
-                    instance_id,
-                    decision,
-                    error,
-                    publication,
-                    retry_claim,
-                )
-            }
-        }
-    }
-
-    fn finish_successful_availability_action(
-        &self,
-        instance_id: ProjectInstanceId,
-        decision: ConvergenceDecision,
-        clear_publication: std::result::Result<bool, AvailabilityError>,
-        retry_claim: Option<&mut AvailabilityRetryClaim>,
-    ) -> Result<ConvergenceDecision> {
-        let clear_durability_error = match Self::capture_availability_publication(clear_publication)
-        {
-            Ok((_, durability_error)) => durability_error,
-            Err(clear_error) => {
-                if matches!(decision, ConvergenceDecision::EnsureUp) && retry_claim.is_none() {
-                    self.record_availability_retry_failure(instance_id);
-                }
-                return Err(clear_error.context("failed to clear availability convergence error"));
-            }
-        };
-        self.clear_availability_retry(instance_id);
-        if let Some(claim) = retry_claim {
-            claim.disarm();
-        }
-        Self::surface_availability_durability(Ok(decision), clear_durability_error)
-    }
-
-    fn finish_failed_availability_action(
-        &self,
-        instance_id: ProjectInstanceId,
-        decision: ConvergenceDecision,
-        error: anyhow::Error,
-        publication: std::result::Result<bool, AvailabilityError>,
-        retry_claim: Option<&mut AvailabilityRetryClaim>,
-    ) -> Result<ConvergenceDecision> {
-        let record_durability_error = match Self::capture_availability_publication(publication) {
-            Ok((_, durability_error)) => durability_error,
-            Err(record_error) => {
-                if matches!(decision, ConvergenceDecision::EnsureUp) && retry_claim.is_none() {
-                    self.record_availability_retry_failure(instance_id);
-                }
-                return Err(error.context(format!(
-                    "failed to record availability convergence error: {record_error}"
-                )));
-            }
-        };
-        if matches!(decision, ConvergenceDecision::EnsureUp) {
-            self.record_availability_retry_failure(instance_id);
-        } else {
-            self.clear_availability_retry(instance_id);
-        }
-        if let Some(claim) = retry_claim {
-            claim.disarm();
-        }
-        Self::surface_availability_durability(Err(error), record_durability_error)
     }
 
     fn canonicalize_path(path: &Path) -> PathBuf {
