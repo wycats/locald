@@ -1852,7 +1852,7 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
         )
         .await
         .expect("prepare cold v1 availability target");
-    let attachments = manager.attachments.lock().await.snapshot();
+    let attachments = manager.attachments.snapshot().await;
     let transaction = LifecycleTransaction::new(
         LifecycleTransactionKind::LegacyV1Migration,
         effective_at,
@@ -2090,7 +2090,7 @@ async fn completed_migration_rejects_uncatalogued_attachment_authority_before_re
         .await
         .expect("publish completed migration marker");
     let catalog_before = manager.publication.registry().lock().await.clone();
-    let attachments_before = manager.attachments.lock().await.snapshot();
+    let attachments_before = manager.attachments.snapshot().await;
 
     let error = manager
         .recover_and_migrate_lifecycle_state()
@@ -2099,10 +2099,7 @@ async fn completed_migration_rejects_uncatalogued_attachment_authority_before_re
 
     assert!(format!("{error:#}").contains("uncatalogued project instance"));
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert_eq!(
-        manager.attachments.lock().await.snapshot(),
-        attachments_before
-    );
+    assert_eq!(manager.attachments.snapshot().await, attachments_before);
 }
 
 #[tokio::test]
@@ -2127,7 +2124,7 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
     let malformed = b"{ malformed availability";
     std::fs::write(&availability_file, malformed).expect("write malformed availability");
     let catalog_before = manager.publication.registry().lock().await.clone();
-    let attachments_before = manager.attachments.lock().await.snapshot();
+    let attachments_before = manager.attachments.snapshot().await;
 
     manager
         .recover_and_migrate_lifecycle_state()
@@ -2145,10 +2142,7 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
             .is_err()
     );
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert_eq!(
-        manager.attachments.lock().await.snapshot(),
-        attachments_before
-    );
+    assert_eq!(manager.attachments.snapshot().await, attachments_before);
     assert_eq!(
         std::fs::read(availability_file).expect("read preserved malformed availability"),
         malformed
@@ -2162,7 +2156,7 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
     let (manager, _instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "compatibility-phase").await;
     let catalog = manager.publication.registry().lock().await.clone();
-    let attachment_base = manager.attachments.lock().await.snapshot();
+    let attachment_base = manager.attachments.snapshot().await;
     let mut attachment_target = attachment_base.clone();
     attachment_target.replace_project(
         &project_path,
@@ -2195,7 +2189,7 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
         .expect_err("rolled-back compatibility state must block journal clear");
 
     assert!(format!("{error:#}").contains("compatibility target is not authoritative"));
-    assert_eq!(manager.attachments.lock().await.snapshot(), attachment_base);
+    assert_eq!(manager.attachments.snapshot().await, attachment_base);
     assert_eq!(
         manager
             .publication
@@ -2570,7 +2564,7 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
         .await
         .expect("publish completed migration marker");
     let catalog_before = manager.publication.registry().lock().await.clone();
-    let attachments_before = manager.attachments.lock().await.snapshot();
+    let attachments_before = manager.attachments.snapshot().await;
 
     manager
         .recover_and_migrate_lifecycle_state()
@@ -2590,10 +2584,7 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
     assert!(format!("{recovery_error:#}").contains("availability policy is missing"));
     assert!(format!("{recovery_error:#}").contains(&instance_id.to_string()));
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert_eq!(
-        manager.attachments.lock().await.snapshot(),
-        attachments_before
-    );
+    assert_eq!(manager.attachments.snapshot().await, attachments_before);
     assert!(manager.services.lock().await.is_empty());
 }
 
@@ -2610,7 +2601,7 @@ async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_author
         .await
         .expect("publish completed migration marker");
     let catalog_before = manager.publication.registry().lock().await.clone();
-    let attachments_before = manager.attachments.lock().await.snapshot();
+    let attachments_before = manager.attachments.snapshot().await;
 
     let error = manager
         .project_force_start(project_path)
@@ -2620,10 +2611,7 @@ async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_author
     assert!(message.contains("missing availability state after lifecycle-v2 migration"));
     assert!(message.contains(&instance_id.to_string()));
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert_eq!(
-        manager.attachments.lock().await.snapshot(),
-        attachments_before
-    );
+    assert_eq!(manager.attachments.snapshot().await, attachments_before);
     assert!(!availability_path(&availability_data_dir, instance_id).exists());
     assert!(
         manager
@@ -2878,7 +2866,7 @@ async fn legacy_pin_attachment_maps_owner_only_pause_to_always_on_policy() {
         .expect("read enabled Always On policy");
     assert!(enabled.always_on());
     assert!(!enabled.is_paused());
-    let compatibility = manager.attachments.lock().await.snapshot();
+    let compatibility = manager.attachments.snapshot().await;
     assert!(!compatibility.project(&project_path).manually_stopped);
     assert_eq!(compatibility.instance_owner(&project_path), None);
     assert!(compatibility.project(&project_path).attachments.is_empty());
@@ -3415,7 +3403,7 @@ async fn shutdown_gate_rejects_an_attachment_write_queued_before_teardown() {
     let project_path = dir.path().join("shutdown-attachment-project");
     let (manager, _instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "shutdown-attachment").await;
-    let transition_guard = manager.attachment_transition_lock.lock().await;
+    let transition_guard = manager.attachments.lock_transition().await;
     let attach_task = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();
