@@ -2130,10 +2130,9 @@ async fn availability_convergence_cooldown_preserves_stopped_runtime() {
     assert!(manager.services.lock().await.is_empty());
     assert!(
         manager
-            .watchers
-            .lock()
+            .watch_cleanup
+            .has_watcher(&ProcessManager::canonicalize_path(&project_path))
             .await
-            .contains_key(&ProcessManager::canonicalize_path(&project_path))
     );
 }
 
@@ -4982,7 +4981,7 @@ async fn availability_convergence_remove_moved_instance_stops_stale_path_runtime
     );
     manager.watch_config(old_path.clone()).await;
     let canonical_old = ProcessManager::canonicalize_path(&old_path);
-    assert!(manager.watchers.lock().await.contains_key(&canonical_old));
+    assert!(manager.watch_cleanup.has_watcher(&canonical_old).await);
 
     std::fs::rename(&old_path, &new_path).expect("move removable project directory");
     let canonical_new = std::fs::canonicalize(&new_path).expect("canonical removable moved path");
@@ -5020,13 +5019,12 @@ async fn availability_convergence_remove_moved_instance_stops_stale_path_runtime
             .instances
             .contains_key(&instance_id)
     );
-    assert!(!manager.watchers.lock().await.contains_key(&canonical_old));
+    assert!(!manager.watch_cleanup.has_watcher(&canonical_old).await);
     assert!(
         manager
-            .forgotten_reload_paths
-            .lock()
+            .watch_cleanup
+            .is_path_forgotten(&canonical_old)
             .await
-            .contains(&canonical_old)
     );
 }
 

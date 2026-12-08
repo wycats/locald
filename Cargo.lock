@@ -3591,6 +3591,7 @@ dependencies = [
  "notify",
  "percent-encoding",
  "portable-pty",
+ "proptest",
  "rand 0.8.5",
  "rcgen",
  "regex",

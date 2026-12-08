@@ -1389,24 +1389,18 @@ pub(super) fn insert_buffered_test_log(
     service_name: &str,
     message: &str,
 ) {
-    let mut logs = LogBuffer::new(LOG_BUFFER_SIZE);
-    logs.push(LogEntry {
-        timestamp: 1,
-        service: format!("test:{service_name}"),
-        instance_id: Some(instance_id),
-        service_name: Some(service_name.to_owned()),
-        service_domain: None,
-        stream: locald_core::ipc::LogStream::Stdout,
-        message: message.to_owned(),
-    });
-    manager
-        .log_buffers
-        .lock()
-        .expect("log buffer mutex poisoned")
-        .insert(
-            ServiceKey::new(instance_id, service_name),
-            InstanceLogBuffer { instance_id, logs },
-        );
+    manager.logs.push_buffered_log_for_test(
+        ServiceKey::new(instance_id, service_name),
+        LogEntry {
+            timestamp: 1,
+            service: format!("test:{service_name}"),
+            instance_id: Some(instance_id),
+            service_name: Some(service_name.to_owned()),
+            service_domain: None,
+            stream: locald_core::ipc::LogStream::Stdout,
+            message: message.to_owned(),
+        },
+    );
 }
 
 pub(super) fn insert_test_service(
@@ -2158,17 +2152,19 @@ pub(super) async fn watch_config_with_manual_events(manager: &ProcessManager, pr
     watcher
         .watch(&canonical_project, RecursiveMode::NonRecursive)
         .expect("watch fixture project");
-    let mut watchers = manager.watchers.lock().await;
-    let config_watcher = watchers
-        .get_mut(&canonical_project)
+    manager
+        .watch_cleanup
+        .with_watcher_mut_for_test(&canonical_project, |config_watcher| {
+            // Replacing only the callback backend must preserve every registration
+            // represented by the existing watch bookkeeping. Otherwise a later
+            // unwatch sees WatchNotFound for an entry this fixture silently dropped.
+            for directory in &config_watcher.generated_directories {
+                watcher
+                    .watch(directory, RecursiveMode::NonRecursive)
+                    .expect("preserve fixture generated-directory registration");
+            }
+            config_watcher.watcher = watcher;
+        })
+        .await
         .expect("fixture watcher");
-    // Replacing only the callback backend must preserve every registration
-    // represented by the existing watch bookkeeping. Otherwise a later
-    // unwatch sees WatchNotFound for an entry this fixture silently dropped.
-    for directory in &config_watcher.generated_directories {
-        watcher
-            .watch(directory, RecursiveMode::NonRecursive)
-            .expect("preserve fixture generated-directory registration");
-    }
-    config_watcher.watcher = watcher;
 }

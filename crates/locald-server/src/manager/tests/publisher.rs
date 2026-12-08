@@ -2097,18 +2097,13 @@ async fn registry_clean_synchronizes_released_domain_claims() {
     let calls = Arc::new(StdMutex::new(Vec::new()));
     manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
     let unrelated_instance = alternate_test_instance_id();
-    {
-        #[allow(clippy::expect_used)]
-        let mut buffers = manager
-            .log_buffers
-            .lock()
-            .expect("log buffer mutex poisoned");
-        for (buffered_instance, message) in [
-            (instance_id, "retired history"),
-            (unrelated_instance, "preserved history"),
-        ] {
-            let mut logs = LogBuffer::new(LOG_BUFFER_SIZE);
-            logs.push(LogEntry {
+    for (buffered_instance, message) in [
+        (instance_id, "retired history"),
+        (unrelated_instance, "preserved history"),
+    ] {
+        manager.logs.push_buffered_log_for_test(
+            ServiceKey::new(buffered_instance, "workbench"),
+            LogEntry {
                 timestamp: 1,
                 service: "workbench".to_owned(),
                 instance_id: Some(buffered_instance),
@@ -2116,15 +2111,8 @@ async fn registry_clean_synchronizes_released_domain_claims() {
                 service_domain: None,
                 stream: locald_core::ipc::LogStream::Stdout,
                 message: message.to_owned(),
-            });
-            buffers.insert(
-                ServiceKey::new(buffered_instance, "workbench"),
-                InstanceLogBuffer {
-                    instance_id: buffered_instance,
-                    logs,
-                },
-            );
-        }
+            },
+        );
     }
     let mut events = manager.event_sender.subscribe();
 
@@ -2312,9 +2300,9 @@ async fn removing_project_synchronizes_released_domain_claims() {
     let calls = Arc::new(StdMutex::new(Vec::new()));
     manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
     let mut events = manager.event_sender.subscribe();
-    {
-        let mut logs = LogBuffer::new(LOG_BUFFER_SIZE);
-        logs.push(LogEntry {
+    manager.logs.push_buffered_log_for_test(
+        ServiceKey::new(instance_id, "web"),
+        LogEntry {
             timestamp: 1,
             service: "removed:web".to_owned(),
             instance_id: Some(instance_id),
@@ -2322,17 +2310,8 @@ async fn removing_project_synchronizes_released_domain_claims() {
             service_domain: None,
             stream: locald_core::ipc::LogStream::Stdout,
             message: "retired history".to_owned(),
-        });
-        #[allow(clippy::expect_used)]
-        manager
-            .log_buffers
-            .lock()
-            .expect("log buffer mutex poisoned")
-            .insert(
-                ServiceKey::new(instance_id, "web"),
-                InstanceLogBuffer { instance_id, logs },
-            );
-    }
+        },
+    );
 
     manager
         .remove_project(&project_path)

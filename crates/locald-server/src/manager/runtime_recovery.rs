@@ -3,7 +3,7 @@
 //! A PID or group shared by two records is one recovery operation; uncertainty
 //! blocks every affected instance and never authorizes signalling by PID alone.
 
-use super::{DeferredGeneratedFileCleanup, ProcessManager, RuntimeRestorePlan};
+use super::{ProcessManager, RuntimeRestorePlan};
 use crate::lifecycle_migration::{
     availability_demand_for_attachment_source, manual_cli_session_demand,
 };
@@ -442,40 +442,10 @@ impl ProcessManager {
         &self,
         retained: Vec<crate::generated_files::StartupGeneratedFileCleanup>,
     ) {
-        let records = self
-            .previous_runtime_groups()
-            .into_iter()
-            .flat_map(|group| {
-                group
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .records
-                    .clone()
-            })
-            .collect::<Vec<_>>();
-        let mut deferred = self.deferred_generated_file_cleanups.lock().await;
-        for retained in retained {
-            let keys = records
-                .iter()
-                .filter_map(|service| service.service_key.clone())
-                .filter(|key| {
-                    retained
-                        .service_resource_ids
-                        .contains(std::ffi::OsStr::new(&key.resource_id()))
-                })
-                .collect();
-            if !deferred
-                .iter()
-                .any(|pending| pending.generated_files == retained.generated_files)
-            {
-                deferred.push(DeferredGeneratedFileCleanup {
-                    instance_id: retained.instance_id,
-                    keys,
-                    generated_files: retained.generated_files,
-                });
-            }
-        }
+        let records = self.retained_previous_runtime_records();
+        self.watch_cleanup
+            .retain_startup_cleanups(retained, &records)
+            .await;
     }
 
     pub(super) fn retained_previous_runtime_records(&self) -> Vec<PersistedServiceState> {
@@ -780,30 +750,9 @@ impl ProcessManager {
             .collect::<Vec<_>>();
         let retained_generated_files =
             crate::generated_files::cleanup_all_instances(&self.availability_data_dir).await?;
-        if !retained_generated_files.is_empty() {
-            let mut deferred = self.deferred_generated_file_cleanups.lock().await;
-            for retained in retained_generated_files {
-                let keys = previous_records
-                    .iter()
-                    .filter_map(|service| service.service_key.clone())
-                    .filter(|key| {
-                        retained
-                            .service_resource_ids
-                            .contains(std::ffi::OsStr::new(&key.resource_id()))
-                    })
-                    .collect();
-                if !deferred
-                    .iter()
-                    .any(|pending| pending.generated_files == retained.generated_files)
-                {
-                    deferred.push(DeferredGeneratedFileCleanup {
-                        instance_id: retained.instance_id,
-                        keys,
-                        generated_files: retained.generated_files,
-                    });
-                }
-            }
-        }
+        self.watch_cleanup
+            .retain_startup_cleanups(retained_generated_files, &previous_records)
+            .await;
 
         // Runtime snapshots authorize stale-process cleanup only. Availability
         // migration establishes every future restart decision before IPC is

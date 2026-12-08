@@ -3190,9 +3190,9 @@ async fn removing_project_preserves_claim_and_controller_when_stop_fails() {
         .lock()
         .await
         .insert_display("busy:web".to_owned(), service);
-    {
-        let mut logs = LogBuffer::new(LOG_BUFFER_SIZE);
-        logs.push(LogEntry {
+    manager.logs.push_buffered_log_for_test(
+        ServiceKey::new(instance_id, "web"),
+        LogEntry {
             timestamp: 1,
             service: "busy:web".to_owned(),
             instance_id: Some(instance_id),
@@ -3200,17 +3200,8 @@ async fn removing_project_preserves_claim_and_controller_when_stop_fails() {
             service_domain: None,
             stream: locald_core::ipc::LogStream::Stderr,
             message: "preserved failure history".to_owned(),
-        });
-        #[allow(clippy::expect_used)]
-        manager
-            .log_buffers
-            .lock()
-            .expect("log buffer mutex poisoned")
-            .insert(
-                ServiceKey::new(instance_id, "web"),
-                InstanceLogBuffer { instance_id, logs },
-            );
-    }
+        },
+    );
 
     let error = manager
         .remove_project(&project_path)
@@ -4796,7 +4787,7 @@ async fn same_name_instances_keep_runtime_routing_instance_scoped() {
         .lock()
         .await
         .insert_display("app:web".to_owned(), first_service);
-    let mut instance_logs = manager.instance_log_sender.subscribe();
+    let mut instance_logs = manager.instance_log_sender().subscribe();
 
     let first_key = test_service_key(first_instance, "app:web");
     let second_key = test_service_key(second_instance, "app:web");

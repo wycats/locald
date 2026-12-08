@@ -371,31 +371,18 @@ async fn availability_convergence_remove_moved_instance_preserves_reused_path_wa
     assert_ne!(replacement_id, moved_id);
     manager.watch_config(reused_path.clone()).await;
     let canonical_reused = ProcessManager::canonicalize_path(&reused_path);
-    assert!(
-        manager
-            .watchers
-            .lock()
-            .await
-            .contains_key(&canonical_reused)
-    );
+    assert!(manager.watch_cleanup.has_watcher(&canonical_reused).await);
 
     manager
         .remove_project(&moved_path)
         .await
         .expect("remove moved owner");
-    assert!(
-        manager
-            .watchers
-            .lock()
-            .await
-            .contains_key(&canonical_reused)
-    );
+    assert!(manager.watch_cleanup.has_watcher(&canonical_reused).await);
     assert!(
         !manager
-            .forgotten_reload_paths
-            .lock()
+            .watch_cleanup
+            .is_path_forgotten(&canonical_reused)
             .await
-            .contains(&canonical_reused)
     );
 
     manager
@@ -459,13 +446,13 @@ PATH = "/usr/bin:/bin"
         .await
         .expect("start forgotten project");
     let canonical = ProcessManager::canonicalize_path(&project_path);
-    assert!(manager.watchers.lock().await.contains_key(&canonical));
+    assert!(manager.watch_cleanup.has_watcher(&canonical).await);
 
     manager
         .remove_project(&project_path)
         .await
         .expect("remove forgotten project");
-    assert!(!manager.watchers.lock().await.contains_key(&canonical));
+    assert!(!manager.watch_cleanup.has_watcher(&canonical).await);
 
     manager
         .reload_config(project_path.clone())
@@ -490,7 +477,7 @@ PATH = "/usr/bin:/bin"
         .await
         .expect("resolve replacement instance");
     assert_ne!(replacement_id, instance_id);
-    assert!(manager.watchers.lock().await.contains_key(&canonical));
+    assert!(manager.watch_cleanup.has_watcher(&canonical).await);
     assert!(
         manager
             .get_service_controller("forgotten:web")
@@ -651,13 +638,7 @@ async fn availability_convergence_reload_rechecks_authority_before_stopping_runt
         .await
         .expect("retain original controller");
     assert!(Arc::ptr_eq(&retained, &controller));
-    assert!(
-        manager
-            .pending_config_reloads
-            .lock()
-            .await
-            .contains(&instance_id)
-    );
+    assert!(manager.watch_cleanup.has_pending_reload(instance_id).await);
 }
 
 #[tokio::test]
@@ -901,7 +882,7 @@ async fn explicit_cli_start_persists_replaces_and_reuses_trusted_path_on_reload(
         )
         .await
         .expect("start with trusted CLI PATH");
-    manager.watchers.lock().await.clear();
+    manager.watch_cleanup.clear_watchers().await;
 
     let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
         .await
@@ -1115,19 +1096,12 @@ async fn registry_clean_preserves_watcher_for_reused_worktree_path() {
         manager.registry_clean().await.expect("clean old worktree"),
         1
     );
-    assert!(
-        manager
-            .watchers
-            .lock()
-            .await
-            .contains_key(&canonical_reused)
-    );
+    assert!(manager.watch_cleanup.has_watcher(&canonical_reused).await);
     assert!(
         !manager
-            .forgotten_reload_paths
-            .lock()
+            .watch_cleanup
+            .is_path_forgotten(&canonical_reused)
             .await
-            .contains(&canonical_reused)
     );
     let registry = manager.registry.lock().await;
     assert!(!registry.instances.contains_key(&first_id));
@@ -1248,19 +1222,12 @@ PATH = "/usr/bin:/bin"
         .await
         .expect("resolve registered replacement");
     assert_ne!(replacement_id, removed_id);
-    assert!(
-        manager
-            .watchers
-            .lock()
-            .await
-            .contains_key(&canonical_reused)
-    );
+    assert!(manager.watch_cleanup.has_watcher(&canonical_reused).await);
     assert!(
         !manager
-            .forgotten_reload_paths
-            .lock()
+            .watch_cleanup
+            .is_path_forgotten(&canonical_reused)
             .await
-            .contains(&canonical_reused)
     );
     assert!(
         manager
@@ -1729,16 +1696,20 @@ source = "config/link/nested/runtime.json"
         .update_generated_source_watches(test_instance_id(), &project_path, &config)
         .await;
 
-    let watchers = manager.watchers.lock().await;
-    let watcher = watchers.get(&project_path).expect("project watcher exists");
-    assert_eq!(
-        watcher.generated_directories,
-        HashSet::from([
-            project_path.join("config"),
-            std::fs::canonicalize(shared_nested).expect("canonical source target"),
-        ]),
-        "locald watches both the mutable lexical link parent and its current target"
-    );
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&project_path, |watcher| {
+            assert_eq!(
+                watcher.generated_directories,
+                HashSet::from([
+                    project_path.join("config"),
+                    std::fs::canonicalize(shared_nested).expect("canonical source target"),
+                ]),
+                "locald watches both the mutable lexical link parent and its current target"
+            );
+        })
+        .await
+        .expect("project watcher exists");
 }
 
 #[tokio::test]
@@ -1768,78 +1739,81 @@ source = "config/nested/runtime.json"
     manager
         .update_generated_source_watches(test_instance_id(), &project_path, &config)
         .await;
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&project_path).expect("project watcher exists");
-        assert!(
-            watcher
-                .generated_sources
-                .lock()
-                .expect("read generated sources")
-                .contains(&source)
-        );
-        assert!(
-            watcher.generated_directories.is_empty(),
-            "the project-root watcher covers a wholly missing source hierarchy"
-        );
-    }
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&project_path, |watcher| {
+            assert!(
+                watcher
+                    .generated_sources
+                    .lock()
+                    .expect("read generated sources")
+                    .contains(&source)
+            );
+            assert!(
+                watcher.generated_directories.is_empty(),
+                "the project-root watcher covers a wholly missing source hierarchy"
+            );
+        })
+        .await
+        .expect("project watcher exists");
 
     let config_directory = project_path.join("config");
     std::fs::create_dir(&config_directory).expect("create first source ancestor");
     manager
         .update_generated_source_watches(test_instance_id(), &project_path, &config)
         .await;
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&project_path).expect("project watcher exists");
-        assert_eq!(
-            watcher.generated_directories,
-            HashSet::from([config_directory.clone()])
-        );
-    }
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&project_path, |watcher| {
+            assert_eq!(
+                watcher.generated_directories,
+                HashSet::from([config_directory.clone()])
+            );
+        })
+        .await
+        .expect("project watcher exists");
 
     let nested_directory = config_directory.join("nested");
     std::fs::create_dir(&nested_directory).expect("create final source ancestor");
     manager
         .update_generated_source_watches(test_instance_id(), &project_path, &config)
         .await;
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&project_path).expect("project watcher exists");
-        assert_eq!(
-            watcher.generated_directories,
-            HashSet::from([nested_directory.clone()])
-        );
-    }
-
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&project_path).expect("project watcher exists");
-        watcher
-            .invalidated_generated_watch_paths
-            .lock()
-            .expect("record replaced generated directory")
-            .insert(nested_directory.clone());
-    }
     manager
-        .update_generated_source_watches(test_instance_id(), &project_path, &config)
-        .await;
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&project_path).expect("project watcher exists");
-        assert_eq!(
-            watcher.generated_directories,
-            HashSet::from([nested_directory]),
-            "an invalidated path is unregistered and watched again"
-        );
-        assert!(
+        .watch_cleanup
+        .with_watcher_for_test(&project_path, |watcher| {
+            assert_eq!(
+                watcher.generated_directories,
+                HashSet::from([nested_directory.clone()])
+            );
             watcher
                 .invalidated_generated_watch_paths
                 .lock()
-                .expect("read invalidated generated watches")
-                .is_empty()
-        );
-    }
+                .expect("record replaced generated directory")
+                .insert(nested_directory.clone());
+        })
+        .await
+        .expect("project watcher exists");
+    manager
+        .update_generated_source_watches(test_instance_id(), &project_path, &config)
+        .await;
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&project_path, |watcher| {
+            assert_eq!(
+                watcher.generated_directories,
+                HashSet::from([nested_directory]),
+                "an invalidated path is unregistered and watched again"
+            );
+            assert!(
+                watcher
+                    .invalidated_generated_watch_paths
+                    .lock()
+                    .expect("read invalidated generated watches")
+                    .is_empty()
+            );
+        })
+        .await
+        .expect("project watcher exists");
 
     manager
         .update_generated_source_watches(
@@ -1848,16 +1822,20 @@ source = "config/nested/runtime.json"
             &LocaldConfig::default(),
         )
         .await;
-    let watchers = manager.watchers.lock().await;
-    let watcher = watchers.get(&project_path).expect("project watcher exists");
-    assert!(watcher.generated_directories.is_empty());
-    assert!(
-        watcher
-            .generated_sources
-            .lock()
-            .expect("read generated sources")
-            .is_empty()
-    );
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&project_path, |watcher| {
+            assert!(watcher.generated_directories.is_empty());
+            assert!(
+                watcher
+                    .generated_sources
+                    .lock()
+                    .expect("read generated sources")
+                    .is_empty()
+            );
+        })
+        .await
+        .expect("project watcher exists");
 }
 
 #[tokio::test]
@@ -1900,7 +1878,10 @@ project_path = "runtime.locald.json"
         .await
         .expect("initial start");
     let canonical_project = ProcessManager::canonicalize_path(&project_path);
-    manager.watchers.lock().await.remove(&canonical_project);
+    manager
+        .watch_cleanup
+        .remove_watcher_for_test(&canonical_project)
+        .await;
     let target = project_path.join("runtime.locald.json");
     let owned = std::fs::read(&target).expect("read owned projection");
     std::fs::write(&target, b"user modification").expect("modify projection");
@@ -1925,7 +1906,10 @@ project_path = "runtime.locald.json"
     assert_eq!(creates.load(Ordering::SeqCst), 1);
     // Restoration occurs with no watcher installed; the explicit start
     // must recover synchronously instead of depending on a debounced event.
-    manager.watchers.lock().await.remove(&canonical_project);
+    manager
+        .watch_cleanup
+        .remove_watcher_for_test(&canonical_project)
+        .await;
     std::fs::write(&target, &owned).expect("restore recorded bytes");
 
     let other_root = dir.path().join("other-project");
@@ -1970,7 +1954,7 @@ project_path = "runtime.locald.json"
         other_owned
     );
     {
-        let pending = manager.deferred_generated_file_cleanups.lock().await;
+        let pending = manager.watch_cleanup.deferred_cleanups_snapshot().await;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].instance_id, Some(other_key.instance()));
     }
@@ -2058,31 +2042,31 @@ RUNTIME_CONFIG = "${services.api.worker.generated.runtime.path}"
 
     let canonical_project =
         std::fs::canonicalize(&project_path).expect("canonical generated-file project");
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers
-            .get(&canonical_project)
-            .expect("project watcher exists");
-        assert!(
-            watcher
-                .generated_sources
-                .lock()
-                .expect("read generated source watches")
-                .contains(&canonical_project.join("config/runtime.jsonc"))
-        );
-        assert!(
-            watcher
-                .generated_projections
-                .lock()
-                .expect("read generated projection watches")
-                .contains(&canonical_project.join("config/runtime.locald.json"))
-        );
-        assert!(
-            watcher
-                .generated_directories
-                .contains(&canonical_project.join("config"))
-        );
-    }
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(
+                watcher
+                    .generated_sources
+                    .lock()
+                    .expect("read generated source watches")
+                    .contains(&canonical_project.join("config/runtime.jsonc"))
+            );
+            assert!(
+                watcher
+                    .generated_projections
+                    .lock()
+                    .expect("read generated projection watches")
+                    .contains(&canonical_project.join("config/runtime.locald.json"))
+            );
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("config"))
+            );
+        })
+        .await
+        .expect("project watcher exists");
 
     let env = captured_env
         .lock()
@@ -2166,7 +2150,7 @@ RUNTIME_CONFIG = "${services.api.worker.generated.runtime.path}"
         );
     }
     assert_eq!(
-        manager.deferred_generated_file_cleanups.lock().await.len(),
+        manager.watch_cleanup.deferred_cleanups_len().await,
         1,
         "failed cleanup remains independently owned for retry"
     );
@@ -2185,7 +2169,7 @@ RUNTIME_CONFIG = "${services.api.worker.generated.runtime.path}"
         "availability convergence respects the finalized service stop"
     );
     assert_eq!(
-        manager.deferred_generated_file_cleanups.lock().await.len(),
+        manager.watch_cleanup.deferred_cleanups_len().await,
         1,
         "failed background retry remains queued"
     );
@@ -2220,7 +2204,10 @@ RUNTIME_CONFIG = "${services.api.worker.generated.runtime.path}"
         "the stopped-service event reports deferred generated-file cleanup"
     );
 
-    manager.watchers.lock().await.remove(&canonical_project);
+    manager
+        .watch_cleanup
+        .remove_watcher_for_test(&canonical_project)
+        .await;
     tokio::fs::write(
         project_path.join("locald.toml"),
         r#"
@@ -2246,21 +2233,14 @@ PATH = "/usr/bin:/bin"
         !manager.services.lock().await.contains_key(&key),
         "service removal drops the projection without dropping cleanup ownership"
     );
-    assert_eq!(
-        manager.deferred_generated_file_cleanups.lock().await.len(),
-        1
-    );
+    assert_eq!(manager.watch_cleanup.deferred_cleanups_len().await, 1);
 
     tokio::fs::remove_file(&generation_dir)
         .await
         .expect("remove cleanup blocker");
     manager.converge_all_project_availability().await;
     assert!(
-        manager
-            .deferred_generated_file_cleanups
-            .lock()
-            .await
-            .is_empty(),
+        manager.watch_cleanup.deferred_cleanups_is_empty().await,
         "background convergence retries cleanup after the service record is gone"
     );
     assert_eq!(
@@ -2350,22 +2330,24 @@ RUNTIME_CONFIG = "${services.worker.generated.runtime.path}"
     );
     let canonical_project =
         std::fs::canonicalize(&project_path).expect("canonical generated-file project");
-    let watchers = manager.watchers.lock().await;
-    let watcher = watchers
-        .get(&canonical_project)
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(
+                watcher
+                    .generated_sources
+                    .lock()
+                    .expect("read generated source watches")
+                    .contains(&canonical_project.join("config/runtime.json"))
+            );
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("config"))
+            );
+        })
+        .await
         .expect("project watcher survives failed preparation");
-    assert!(
-        watcher
-            .generated_sources
-            .lock()
-            .expect("read generated source watches")
-            .contains(&canonical_project.join("config/runtime.json"))
-    );
-    assert!(
-        watcher
-            .generated_directories
-            .contains(&canonical_project.join("config"))
-    );
 }
 
 #[tokio::test]
@@ -2607,7 +2589,7 @@ project_path = "config/second.locald.json"
         .expect_err("both staged cleanups fail");
     assert!(format!("{error:#}").contains("2 error(s)"));
     assert_eq!(
-        manager.deferred_generated_file_cleanups.lock().await.len(),
+        manager.watch_cleanup.deferred_cleanups_len().await,
         2,
         "every failed staged set remains retry-owned"
     );
@@ -2617,13 +2599,7 @@ project_path = "config/second.locald.json"
     std::fs::write(&first_target, &originals[0]).expect("restore first projection");
     std::fs::write(&second_target, &originals[1]).expect("restore second projection");
     manager.retry_deferred_generated_file_cleanups().await;
-    assert!(
-        manager
-            .deferred_generated_file_cleanups
-            .lock()
-            .await
-            .is_empty()
-    );
+    assert!(manager.watch_cleanup.deferred_cleanups_is_empty().await);
     assert!(!first_target.exists());
     assert!(!second_target.exists());
 }
@@ -2706,13 +2682,7 @@ project_path = "config/second.locald.json"
         .expect_err("changed projection retains cleanup ownership");
     std::fs::write(&first_target, original).expect("restore first projection");
     manager.retry_deferred_generated_file_cleanups().await;
-    assert!(
-        manager
-            .deferred_generated_file_cleanups
-            .lock()
-            .await
-            .is_empty()
-    );
+    assert!(manager.watch_cleanup.deferred_cleanups_is_empty().await);
     assert!(!first_target.exists());
     assert!(!project_path.join("config/second.locald.json").exists());
 }
@@ -2942,13 +2912,7 @@ project_path = "config/runtime.locald.json"
             } else {
                 assert!(!target.exists());
             }
-            assert!(
-                manager
-                    .deferred_generated_file_cleanups
-                    .lock()
-                    .await
-                    .is_empty()
-            );
+            assert!(manager.watch_cleanup.deferred_cleanups_is_empty().await);
         }
     }
 }
@@ -3054,7 +3018,7 @@ project_path = "config/runtime.locald.json"
         .await
         .expect("startup isolates retained projection");
     {
-        let deferred = manager.deferred_generated_file_cleanups.lock().await;
+        let deferred = manager.watch_cleanup.deferred_cleanups_snapshot().await;
         assert_eq!(deferred.len(), 1);
         assert!(
             deferred[0].keys.is_empty(),
@@ -3071,11 +3035,7 @@ project_path = "config/runtime.locald.json"
         "the projection event queues reconciliation after consuming restored ownership"
     );
     assert!(
-        manager
-            .deferred_generated_file_cleanups
-            .lock()
-            .await
-            .is_empty(),
+        manager.watch_cleanup.deferred_cleanups_is_empty().await,
         "the running daemon consumes startup-retained ownership after restoration"
     );
     assert!(!target.exists());
@@ -3265,34 +3225,33 @@ async fn case_varied_projection_paths_watch_canonical_parents_and_reconcile_even
         .await;
     let canonical_pending = canonical_parent.join("pending/runtime.locald.json");
     assert!(!canonical_pending.exists());
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&canonical_project).expect("watcher");
-        assert!(watcher.generated_directories.contains(&canonical_parent));
-        assert_eq!(
-            watcher.pending_generated_projections,
-            HashSet::from([
-                canonical_project.join("CHAT/pending/runtime.locald.json"),
-                canonical_pending.clone(),
-            ]),
-            "pending candidates retain canonical spelling before their parent or leaf exists"
-        );
-        let projections = watcher
-            .generated_projections
-            .lock()
-            .expect("projection paths");
-        assert!(projections.contains(&canonical_pending));
-        assert!(projections.contains(&canonical_active));
-        assert!(projections.contains(&canonical_project.join("chat/runtime.locald.json")));
-    }
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(watcher.generated_directories.contains(&canonical_parent));
+            assert_eq!(
+                watcher.pending_generated_projections,
+                HashSet::from([
+                    canonical_project.join("CHAT/pending/runtime.locald.json"),
+                    canonical_pending.clone(),
+                ]),
+                "pending candidates retain canonical spelling before their parent or leaf exists"
+            );
+            let projections = watcher
+                .generated_projections
+                .lock()
+                .expect("projection paths");
+            assert!(projections.contains(&canonical_pending));
+            assert!(projections.contains(&canonical_active));
+            assert!(projections.contains(&canonical_project.join("chat/runtime.locald.json")));
+        })
+        .await
+        .expect("watcher");
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel(10);
     manager
-        .watchers
-        .lock()
-        .await
-        .get_mut(&canonical_project)
-        .expect("watcher")
-        .reload_tx = reload_tx;
+        .watch_cleanup
+        .replace_reload_tx_for_test(&canonical_project, reload_tx)
+        .await;
     let repaired_parent = canonical_parent.join("pending");
     std::fs::create_dir(&repaired_parent).expect("repair candidate parent");
     manager
@@ -3311,19 +3270,21 @@ async fn case_varied_projection_paths_watch_canonical_parents_and_reconcile_even
         } else {
             std::fs::remove_file(&canonical_active).expect("remove active projection");
         }
-        {
-            let watchers = manager.watchers.lock().await;
-            let watcher = watchers.get(&canonical_project).expect("watcher");
-            assert!(watcher.pending_generated_projections.is_empty());
-            assert!(watcher.generated_directories.contains(&canonical_parent));
-            assert!(projection_reconciliation_event_is_relevant(
-                std::slice::from_ref(&canonical_active),
-                &watcher
-                    .generated_projections
-                    .lock()
-                    .expect("projection paths"),
-            ));
-        }
+        manager
+            .watch_cleanup
+            .with_watcher_for_test(&canonical_project, |watcher| {
+                assert!(watcher.pending_generated_projections.is_empty());
+                assert!(watcher.generated_directories.contains(&canonical_parent));
+                assert!(projection_reconciliation_event_is_relevant(
+                    std::slice::from_ref(&canonical_active),
+                    &watcher
+                        .generated_projections
+                        .lock()
+                        .expect("projection paths"),
+                ));
+            })
+            .await
+            .expect("watcher");
         assert!(
             manager
                 .generated_projection_change_requires_reconciliation(key.instance())
@@ -3389,26 +3350,25 @@ async fn deferred_projection_watches_survive_in_flight_and_cancelled_cleanup() {
         )
         .await;
     let canonical_project = ProcessManager::canonicalize_path(&project_path);
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&canonical_project).expect("watcher");
-        assert!(
-            watcher
-                .generated_directories
-                .contains(&canonical_project.join("chat"))
-        );
-        assert!(
-            watcher
-                .generated_projections
-                .lock()
-                .expect("projection paths")
-                .contains(&canonical_project.join("chat/runtime.locald.json"))
-        );
-    }
-    assert_eq!(
-        manager.deferred_generated_file_cleanups.lock().await.len(),
-        1
-    );
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("chat"))
+            );
+            assert!(
+                watcher
+                    .generated_projections
+                    .lock()
+                    .expect("projection paths")
+                    .contains(&canonical_project.join("chat/runtime.locald.json"))
+            );
+        })
+        .await
+        .expect("watcher");
+    assert_eq!(manager.watch_cleanup.deferred_cleanups_len().await, 1);
     retry.abort();
     assert!(
         retry
@@ -3416,10 +3376,7 @@ async fn deferred_projection_watches_survive_in_flight_and_cancelled_cleanup() {
             .expect_err("cancel boundary-blocked retry")
             .is_cancelled()
     );
-    assert_eq!(
-        manager.deferred_generated_file_cleanups.lock().await.len(),
-        1
-    );
+    assert_eq!(manager.watch_cleanup.deferred_cleanups_len().await, 1);
     assert_eq!(
         std::fs::read(&target).expect("ownership survives cancellation"),
         owned_bytes
@@ -3438,16 +3395,20 @@ async fn deferred_projection_watches_survive_in_flight_and_cancelled_cleanup() {
         )
         .await;
     assert!(!target.exists());
-    let watchers = manager.watchers.lock().await;
-    let watcher = watchers.get(&canonical_project).expect("watcher");
-    assert!(watcher.generated_directories.is_empty());
-    assert!(
-        watcher
-            .generated_projections
-            .lock()
-            .expect("projection paths")
-            .is_empty()
-    );
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(watcher.generated_directories.is_empty());
+            assert!(
+                watcher
+                    .generated_projections
+                    .lock()
+                    .expect("projection paths")
+                    .is_empty()
+            );
+        })
+        .await
+        .expect("watcher");
 }
 
 #[tokio::test]
@@ -3516,28 +3477,30 @@ project_path = "old/runtime.locald.json"
         .await
         .expect("start successor with old cleanup retained");
     let canonical_project = ProcessManager::canonicalize_path(&project_path);
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&canonical_project).expect("watcher");
-        assert!(
-            watcher
-                .generated_directories
-                .contains(&canonical_project.join("old"))
-        );
-        assert!(
-            watcher
-                .generated_directories
-                .contains(&canonical_project.join("new"))
-        );
-        assert!(
-            watcher
-                .generated_projections
-                .lock()
-                .expect("projection paths")
-                .contains(&canonical_project.join("old/runtime.locald.json"))
-        );
-        assert!(watcher.pending_generated_projections.is_empty());
-    }
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("old"))
+            );
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("new"))
+            );
+            assert!(
+                watcher
+                    .generated_projections
+                    .lock()
+                    .expect("projection paths")
+                    .contains(&canonical_project.join("old/runtime.locald.json"))
+            );
+            assert!(watcher.pending_generated_projections.is_empty());
+        })
+        .await
+        .expect("watcher");
     assert_eq!(
         std::fs::read(&old_target).expect("preserved old file"),
         b"user modification"
@@ -3569,12 +3532,9 @@ project_path = "old/runtime.locald.json"
 
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel(10);
     manager
-        .watchers
-        .lock()
-        .await
-        .get_mut(&canonical_project)
-        .expect("watcher")
-        .reload_tx = reload_tx;
+        .watch_cleanup
+        .replace_reload_tx_for_test(&canonical_project, reload_tx)
+        .await;
     std::fs::write(&old_target, &old_bytes).expect("restore old ownership bytes");
     manager
         .reconcile_generated_projection_event(&project_path, std::slice::from_ref(&old_target))
@@ -3588,32 +3548,36 @@ project_path = "old/runtime.locald.json"
         other_bytes
     );
     {
-        let deferred = manager.deferred_generated_file_cleanups.lock().await;
+        let deferred = manager.watch_cleanup.deferred_cleanups_snapshot().await;
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].instance_id, Some(other_key.instance()));
     }
     manager
         .refresh_generated_source_watches(instance_id, &project_path, &config, false)
         .await;
-    let watchers = manager.watchers.lock().await;
-    let watcher = watchers.get(&canonical_project).expect("watcher");
-    assert!(
-        !watcher
-            .generated_directories
-            .contains(&canonical_project.join("old"))
-    );
-    assert!(
-        watcher
-            .generated_directories
-            .contains(&canonical_project.join("new"))
-    );
-    assert!(
-        !watcher
-            .generated_projections
-            .lock()
-            .expect("projection paths")
-            .contains(&canonical_project.join("old/runtime.locald.json"))
-    );
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(
+                !watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("old"))
+            );
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("new"))
+            );
+            assert!(
+                !watcher
+                    .generated_projections
+                    .lock()
+                    .expect("projection paths")
+                    .contains(&canonical_project.join("old/runtime.locald.json"))
+            );
+        })
+        .await
+        .expect("watcher");
 }
 
 #[tokio::test]
@@ -3645,34 +3609,33 @@ async fn rejected_projection_candidate_preserves_active_watches_and_requeues_par
         .await
         .expect_err("missing candidate parent rejects preparation without stopping active runtime");
     assert!(manager.loaded_generated_sources_match(key.instance()).await);
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers.get(&canonical_project).expect("watcher");
-        let projections = watcher
-            .generated_projections
-            .lock()
-            .expect("projection paths");
-        assert!(projection_reconciliation_event_is_relevant(
-            std::slice::from_ref(&active_target),
-            &projections
-        ));
-        assert!(
-            watcher
-                .generated_directories
-                .contains(&canonical_project.join("chat"))
-        );
-    }
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            let projections = watcher
+                .generated_projections
+                .lock()
+                .expect("projection paths");
+            assert!(projection_reconciliation_event_is_relevant(
+                std::slice::from_ref(&active_target),
+                &projections
+            ));
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("chat"))
+            );
+        })
+        .await
+        .expect("watcher");
     // Drive the same post-debounce handler directly, with an observable
     // reload channel, so the regression depends on ordering rather than
     // operating-system notification timing.
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel(10);
     manager
-        .watchers
-        .lock()
-        .await
-        .get_mut(&canonical_project)
-        .expect("watcher")
-        .reload_tx = reload_tx;
+        .watch_cleanup
+        .replace_reload_tx_for_test(&canonical_project, reload_tx)
+        .await;
     let parent = project_path.join("new-parent");
     std::fs::create_dir(&parent).expect("repair missing candidate parent");
     manager
@@ -3704,16 +3667,20 @@ async fn rejected_projection_candidate_preserves_active_watches_and_requeues_par
     manager
         .refresh_generated_source_watches(key.instance(), &project_path, &candidate, false)
         .await;
-    let watchers = manager.watchers.lock().await;
-    let watcher = watchers.get(&canonical_project).expect("watcher");
-    assert!(watcher.pending_generated_projections.is_empty());
-    assert!(
-        !watcher
-            .generated_projections
-            .lock()
-            .expect("projection paths")
-            .contains(&canonical_project.join("chat/runtime.locald.json"))
-    );
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(watcher.pending_generated_projections.is_empty());
+            assert!(
+                !watcher
+                    .generated_projections
+                    .lock()
+                    .expect("projection paths")
+                    .contains(&canonical_project.join("chat/runtime.locald.json"))
+            );
+        })
+        .await
+        .expect("watcher");
 }
 
 #[tokio::test]
@@ -3764,12 +3731,9 @@ project_path = "missing/runtime.locald.json"
     assert!(manager.loaded_generated_sources_match(instance_id).await);
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel(10);
     manager
-        .watchers
-        .lock()
-        .await
-        .get_mut(&ProcessManager::canonicalize_path(&project_path))
-        .expect("watcher")
-        .reload_tx = reload_tx;
+        .watch_cleanup
+        .replace_reload_tx_for_test(&ProcessManager::canonicalize_path(&project_path), reload_tx)
+        .await;
     let parent = project_path.join("missing");
     std::fs::create_dir(&parent).expect("repair initial parent");
     manager

@@ -3018,10 +3018,9 @@ PATH = "/usr/bin:/bin"
     );
     assert!(
         manager
-            .watchers
-            .lock()
+            .watch_cleanup
+            .has_watcher(&ProcessManager::canonicalize_path(&project_path))
             .await
-            .contains_key(&ProcessManager::canonicalize_path(&project_path))
     );
     assert!(
         manager
@@ -5159,19 +5158,14 @@ async fn removing_unresolved_legacy_project_retires_only_instances_without_survi
             make_service(shared_instance, "survivor", surviving_path),
         );
     }
-    {
-        #[allow(clippy::expect_used)]
-        let mut buffers = manager
-            .log_buffers
-            .lock()
-            .expect("log buffer mutex poisoned");
-        for (key, message) in [
-            (retired_key, "retired"),
-            (shared_removed_key, "shared removed"),
-            (shared_survivor_key.clone(), "shared survivor"),
-        ] {
-            let mut logs = LogBuffer::new(LOG_BUFFER_SIZE);
-            logs.push(LogEntry {
+    for (key, message) in [
+        (retired_key, "retired"),
+        (shared_removed_key, "shared removed"),
+        (shared_survivor_key.clone(), "shared survivor"),
+    ] {
+        manager.logs.push_buffered_log_for_test(
+            key.clone(),
+            LogEntry {
                 timestamp: 1,
                 service: format!("unresolved:{}", key.name()),
                 instance_id: Some(key.instance()),
@@ -5179,15 +5173,8 @@ async fn removing_unresolved_legacy_project_retires_only_instances_without_survi
                 service_domain: None,
                 stream: locald_core::ipc::LogStream::Stdout,
                 message: message.to_owned(),
-            });
-            buffers.insert(
-                key.clone(),
-                InstanceLogBuffer {
-                    instance_id: key.instance(),
-                    logs,
-                },
-            );
-        }
+            },
+        );
     }
     let mut events = manager.event_sender.subscribe();
 

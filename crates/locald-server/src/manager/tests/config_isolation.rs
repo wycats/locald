@@ -722,10 +722,10 @@ async fn shutdown_clears_config_watchers_and_ignores_late_reloads() {
         .await
         .unwrap();
     manager.watch_config(path.clone()).await;
-    assert!(manager.watchers.lock().await.contains_key(&path));
+    assert!(manager.watch_cleanup.has_watcher(&path).await);
 
     manager.shutdown().await.unwrap();
-    assert!(manager.watchers.lock().await.is_empty());
+    assert!(manager.watch_cleanup.watchers_is_empty().await);
 
     std::fs::remove_dir_all(&path).unwrap();
     std::fs::create_dir(&path).unwrap();

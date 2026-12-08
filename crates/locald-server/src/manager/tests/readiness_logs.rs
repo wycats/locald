@@ -540,34 +540,22 @@ fn clearing_retired_instance_logs_preserves_other_instances() {
     let manager = readiness_test_manager(dir.path());
     let first_instance = test_instance_id();
     let second_instance = alternate_test_instance_id();
-    let buffered = |instance_id, message: &str| {
-        let mut logs = LogBuffer::new(LOG_BUFFER_SIZE);
-        logs.push(LogEntry {
-            timestamp: 1,
-            service: "app:workbench".to_owned(),
-            instance_id: Some(instance_id),
-            service_name: Some("workbench".to_owned()),
-            service_domain: None,
-            stream: locald_core::ipc::LogStream::Stdout,
-            message: message.to_owned(),
-        });
-        InstanceLogBuffer { instance_id, logs }
+    let push_log = |instance_id, message: &str| {
+        manager.logs.push_buffered_log_for_test(
+            ServiceKey::new(instance_id, "workbench"),
+            LogEntry {
+                timestamp: 1,
+                service: "app:workbench".to_owned(),
+                instance_id: Some(instance_id),
+                service_name: Some("workbench".to_owned()),
+                service_domain: None,
+                stream: locald_core::ipc::LogStream::Stdout,
+                message: message.to_owned(),
+            },
+        );
     };
-    {
-        #[allow(clippy::expect_used)]
-        let mut buffers = manager
-            .log_buffers
-            .lock()
-            .expect("log buffer mutex poisoned");
-        buffers.insert(
-            ServiceKey::new(first_instance, "workbench"),
-            buffered(first_instance, "retired"),
-        );
-        buffers.insert(
-            ServiceKey::new(second_instance, "workbench"),
-            buffered(second_instance, "preserved"),
-        );
-    }
+    push_log(first_instance, "retired");
+    push_log(second_instance, "preserved");
 
     manager.retire_log_buffers_for_instance(first_instance);
 
@@ -659,10 +647,9 @@ PATH = "/usr/bin:/bin"
     let canonical_project =
         std::fs::canonicalize(&project_path).expect("canonical generated dependency project");
     let old_watcher = manager
-        .watchers
-        .lock()
+        .watch_cleanup
+        .remove_watcher_for_test(&canonical_project)
         .await
-        .remove(&canonical_project)
         .expect("remove the initial project watcher");
     drop(old_watcher);
     std::fs::create_dir(project_path.join("config"))
@@ -698,20 +685,20 @@ PATH = "/usr/bin:/bin"
     )
     .expect("add generated dependency configuration");
     manager.watch_config(canonical_project.clone()).await;
-    {
-        let watchers = manager.watchers.lock().await;
-        let watcher = watchers
-            .get(&canonical_project)
-            .expect("replacement project watcher exists");
-        assert!(
-            watcher
-                .generated_sources
-                .lock()
-                .expect("read generated sources before convergence")
-                .is_empty(),
-            "the generated source is new to this convergence"
-        );
-    }
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(
+                watcher
+                    .generated_sources
+                    .lock()
+                    .expect("read generated sources before convergence")
+                    .is_empty(),
+                "the generated source is new to this convergence"
+            );
+        })
+        .await
+        .expect("replacement project watcher exists");
     let error = manager
         .converge_managed_instance(instance_id, None, false, true)
         .await
@@ -748,22 +735,24 @@ PATH = "/usr/bin:/bin"
         &manager.domain_index.snapshot()
     ));
     assert_eq!(*manager.registry.lock().await, active_catalog);
-    let watchers = manager.watchers.lock().await;
-    let watcher = watchers
-        .get(&canonical_project)
+    manager
+        .watch_cleanup
+        .with_watcher_for_test(&canonical_project, |watcher| {
+            assert!(
+                watcher
+                    .generated_sources
+                    .lock()
+                    .expect("read generated sources after failed convergence")
+                    .contains(&canonical_project.join("config/runtime.json"))
+            );
+            assert!(
+                watcher
+                    .generated_directories
+                    .contains(&canonical_project.join("config"))
+            );
+        })
+        .await
         .expect("project watcher survives failed generated preparation");
-    assert!(
-        watcher
-            .generated_sources
-            .lock()
-            .expect("read generated sources after failed convergence")
-            .contains(&canonical_project.join("config/runtime.json"))
-    );
-    assert!(
-        watcher
-            .generated_directories
-            .contains(&canonical_project.join("config"))
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1828,7 +1817,7 @@ async fn verbose_boot_logs_are_filtered_by_project_instance() {
     let _forwarder = manager.forward_boot_logs_for_instance(target_instance, event_tx);
 
     manager
-        .instance_log_sender
+        .instance_log_sender()
         .send(InstanceLogEntry {
             instance_id: foreign_instance,
             entry: LogEntry {
@@ -1843,7 +1832,7 @@ async fn verbose_boot_logs_are_filtered_by_project_instance() {
         })
         .expect("foreign log has a subscriber");
     manager
-        .instance_log_sender
+        .instance_log_sender()
         .send(InstanceLogEntry {
             instance_id: target_instance,
             entry: LogEntry {
