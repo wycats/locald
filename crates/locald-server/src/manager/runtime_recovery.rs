@@ -166,7 +166,7 @@ impl ProcessManager {
             catalog.instances.contains_key(&instance),
             "project was removed during attachment revalidation"
         );
-        let effective_at = self.availability_now();
+        let effective_at = self.availability.now();
         let snapshot = self.attachments.lock().await.snapshot();
         let mut live_demands = BTreeSet::new();
         for evidence in
@@ -197,7 +197,7 @@ impl ProcessManager {
         for operation in Self::live_owner_renewal_operations(&live_demands) {
             batch.push(operation);
         }
-        let mut availability = self.load_availability(instance).await?;
+        let mut availability = self.availability.load(instance).await?;
         let prepared = availability.prepare_batch(&batch).await?;
         let transaction = LifecycleTransaction::new(
             LifecycleTransactionKind::LifecycleMutation,

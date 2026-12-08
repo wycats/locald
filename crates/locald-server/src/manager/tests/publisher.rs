@@ -1361,7 +1361,7 @@ async fn published_but_not_durable_failure_advances_automatic_retry_bookkeeping(
     );
 
     clock.advance(Duration::from_secs(30));
-    let mut claim = match manager.automatic_availability_retry_attempt(instance_id) {
+    let mut claim = match manager.availability.automatic_retry_attempt(instance_id) {
         AvailabilityRetryAttempt::Claimed(claim) => claim,
         other => panic!("expected automatic retry claim, got {other:?}"),
     };
@@ -3778,14 +3778,15 @@ domains = ["workbench"]
         .expect("stop-all has no managed runtime to stop");
 
     let mut availability = manager
-        .load_availability(instance_id)
+        .availability
+        .load(instance_id)
         .await
         .expect("load published-only availability");
     let snapshot = availability
         .snapshot()
         .await
         .expect("read published-only availability");
-    assert!(snapshot.desired_up_at(manager.availability_now()));
+    assert!(snapshot.desired_up_at(manager.availability.now()));
     assert!(!snapshot.is_paused());
     assert!(manager.services.lock().await.is_empty());
     let project_status = manager
@@ -3882,14 +3883,15 @@ domains = ["workbench"]
         .expect("stop every managed service without pausing routes");
 
     let mut availability = manager
-        .load_availability(managed_key.instance())
+        .availability
+        .load(managed_key.instance())
         .await
         .expect("load mixed-project availability");
     let snapshot = availability
         .snapshot()
         .await
         .expect("read mixed-project availability");
-    assert!(snapshot.desired_up_at(manager.availability_now()));
+    assert!(snapshot.desired_up_at(manager.availability.now()));
     assert!(!snapshot.is_paused());
     assert_eq!(stop_count.load(Ordering::SeqCst), 1);
     assert!(
@@ -4136,7 +4138,8 @@ domains = ["workbench"]
 
     assert!(
         manager
-            .load_availability(instance_id)
+            .availability
+            .load(instance_id)
             .await
             .expect("load restarted project availability")
             .desired_up()

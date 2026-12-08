@@ -223,7 +223,7 @@ impl ProcessManager {
             tokio::fs::try_exists(&policy_path).await?,
             "availability policy is missing for project instance {instance_id}"
         );
-        self.load_availability(instance_id).await?;
+        self.availability.load(instance_id).await?;
         self.recover_previous_runtime_for_instance(instance_id)
             .await?;
         self.revalidate_previous_attachment_owners(instance_id)
@@ -253,7 +253,7 @@ impl ProcessManager {
             let attachments = self.attachments.lock().await.snapshot();
             let transaction = LifecycleTransaction::new(
                 LifecycleTransactionKind::LifecycleMutation,
-                self.availability_now(),
+                self.availability.now(),
                 Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
                 Vec::new(),
                 AttachmentTransactionImages::new(attachments.clone(), attachments),
@@ -352,7 +352,7 @@ impl ProcessManager {
         let attachments = self.attachments.lock().await.snapshot();
         let transaction = LifecycleTransaction::new(
             LifecycleTransactionKind::LifecycleMutation,
-            self.availability_now(),
+            self.availability.now(),
             Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
             Vec::new(),
             AttachmentTransactionImages::new(attachments.clone(), attachments),

@@ -1432,7 +1432,6 @@ impl ProcessManager {
         let persisted_state_after_drop =
             if let Some(published_domain_index) = published_domain_index {
                 self.apply_committed_service_projections(
-                    instance_id,
                     path,
                     config,
                     published_domain_index,
@@ -1497,7 +1496,7 @@ impl ProcessManager {
                     publisher_preparation,
                     self.prepare_project_lifecycle_transaction(
                         target,
-                        &AvailabilityBatch::new(self.availability_now()),
+                        &AvailabilityBatch::new(self.availability.now()),
                         attachment_base.clone(),
                         attachment_base,
                     ),
@@ -1536,7 +1535,6 @@ impl ProcessManager {
     #[allow(clippy::too_many_arguments)]
     async fn apply_committed_service_projections(
         &self,
-        instance_id: ProjectInstanceId,
         path: &Path,
         config: &LocaldConfig,
         published_domain_index: DomainIndex,
@@ -1599,7 +1597,8 @@ impl ProcessManager {
         }
         if !removed_service_names.is_empty() {
             let removed_service_names = removed_service_names.iter().cloned().collect();
-            self.clear_service_stop_suppressions_for(instance_id, &removed_service_names)
+            self.availability
+                .clear_service_stop_suppressions_for(&removed_service_names)
                 .await;
         }
     }
@@ -1695,7 +1694,8 @@ impl ProcessManager {
         // generation advances even when every controller is reusable, so late
         // readiness can be attributed to this exact attempt without treating
         // a configuration-loading failure as a runtime attempt.
-        self.advance_availability_runtime_attempt_generation(instance_id);
+        self.availability
+            .advance_runtime_attempt_generation(instance_id);
         let service_readiness_deadline = share_service_readiness_budget
             .then(|| tokio::time::Instant::now() + service_readiness_timeout);
 
@@ -2297,7 +2297,8 @@ impl ProcessManager {
         };
 
         if let Some(service_names) = &committed.service_activation {
-            self.clear_service_stop_suppressions_for(instance_id, service_names)
+            self.availability
+                .clear_service_stop_suppressions_for(service_names)
                 .await;
         }
 
