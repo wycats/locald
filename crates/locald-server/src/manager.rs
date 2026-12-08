@@ -5,6 +5,7 @@ mod drafts;
 mod log_hub;
 mod project_verification;
 mod publication_store;
+mod publisher_runtime;
 mod runtime_recovery;
 #[cfg(test)]
 mod test_hooks;
@@ -28,8 +29,15 @@ use log_hub::LogBuffer;
 use log_hub::LogHub;
 pub use publication_store::HostSetWriter;
 use publication_store::{
-    CatalogPublicationOutcome, CompleteHostSetSyncFailure, PublicationContext, PublicationGuard,
-    PublicationStore, catalog_publication_outcome,
+    CatalogPublicationOutcome, PublicationContext, PublicationGuard, PublicationStore,
+    catalog_publication_outcome,
+};
+#[cfg(test)]
+use publisher_runtime::PublisherBeginOperations;
+use publisher_runtime::{
+    PublisherAcquisitionOperation, PublisherBeginAdmission, PublisherBeginCompletion,
+    PublisherBeginOwnerAdmissionGuard, PublisherBeginRequest, PublisherColdAdmission,
+    PublisherRuntime, ServiceListenerRuntime,
 };
 #[cfg(test)]
 use test_hooks::{ConfigPublicationHook, HookPoint, TestCounter, TestHooks};
@@ -69,8 +77,8 @@ use crate::port_allocator::{PortAllocator, PortGuard};
 #[cfg(test)]
 use crate::publication::PublisherAcquisitionPreparation;
 use crate::publication::{
-    PublisherAuthority, PublisherCandidateAcquisitionPreparation, PublisherPreparationDeadline,
-    PublisherPreparationWaiter, PublisherPrincipal, RetainedListenerCapability,
+    PublisherAuthority, PublisherCandidateAcquisitionPreparation, PublisherPreparationWaiter,
+    PublisherPrincipal, RetainedListenerCapability,
 };
 use crate::runtime::Runtime;
 use crate::state::StateManager;
@@ -104,12 +112,11 @@ use locald_core::{
     AgentWorkspaceContext, AgentWorktreeStatus, AvailabilityBatch, AvailabilityBatchOperation,
     AvailabilityDemandStatus, AvailabilityError, AvailabilityReason, AvailabilityStore,
     CatalogError, CatalogPresence, ConvergenceDecision, DemandKey, DemandKind, DomainClaim,
-    DomainError, DomainIndex, DomainName, DomainPattern, DomainTarget, EnsureDemandResult,
-    ProjectAvailability, ProjectAvailabilityStatus, ProjectDiscovery, ProjectInstanceId,
-    ProjectInstanceOrigin, ProjectLifecycleState, PublishedHttpHealthPolicy,
-    PublishedServiceAdmission, PublishedServiceDeclaration, RenewDemandResult, SemanticOrigin,
-    SharedDomainIndex, availability_path, sanitize_project_name_for_dns,
-    sanitize_service_name_for_dns,
+    DomainIndex, DomainName, DomainPattern, DomainTarget, EnsureDemandResult, ProjectAvailability,
+    ProjectAvailabilityStatus, ProjectDiscovery, ProjectInstanceId, ProjectInstanceOrigin,
+    ProjectLifecycleState, PublishedHttpHealthPolicy, PublishedServiceAdmission,
+    PublishedServiceDeclaration, RenewDemandResult, SemanticOrigin, SharedDomainIndex,
+    availability_path, sanitize_project_name_for_dns, sanitize_service_name_for_dns,
 };
 #[cfg(test)]
 use locald_hosts::HostSet;
@@ -125,7 +132,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::SystemTime;
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast};
 use tracing::{error, info, warn};
 
 const LOG_BUFFER_SIZE: usize = 2000;
@@ -140,7 +147,6 @@ const BACKGROUND_SERVICE_READINESS_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 const PROXY_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const SERVICE_READINESS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-const MAX_PUBLISHER_BEGIN_OPERATIONS: usize = 256;
 
 fn domain_target_remains_compatible(
     index: &DomainIndex,
@@ -244,12 +250,6 @@ pub(crate) struct Service {
 }
 
 impl Service {}
-
-#[derive(Debug)]
-struct ServiceListenerRuntime {
-    bindings: ServiceRuntimeBindings,
-    guards: Vec<PortGuard>,
-}
 
 #[derive(Debug)]
 struct StagedServiceRuntime {
@@ -402,275 +402,6 @@ struct ConfigApplyOutcome {
     publisher_preparation: Option<PublisherCandidateAcquisitionPreparation>,
 }
 
-type PublisherBeginCompletion =
-    Result<publisher_protocol::BeginAcquisitionResult, publisher_protocol::ProtocolError>;
-type PublisherBeginSender = watch::Sender<Option<PublisherBeginCompletion>>;
-
-#[derive(Clone, PartialEq, Eq)]
-struct PublisherBeginRequest {
-    principal: PublisherPrincipal,
-    replacement: Option<publisher_protocol::AcquisitionAttemptHandle>,
-}
-
-struct PublisherBeginOperation {
-    id: u64,
-    request: PublisherBeginRequest,
-    sender: PublisherBeginSender,
-    validated: bool,
-    deadline: Option<PublisherPreparationDeadline>,
-}
-
-#[derive(Default)]
-struct PublisherBeginOperationState {
-    entries: HashMap<ServiceKey, PublisherBeginOperation>,
-    unvalidated_by_instance: HashMap<ProjectInstanceId, ServiceKey>,
-}
-
-#[derive(Clone)]
-struct PublisherBeginOperations {
-    state: Arc<StdMutex<PublisherBeginOperationState>>,
-    next_id: Arc<AtomicU64>,
-    max_operations: usize,
-}
-
-impl fmt::Debug for PublisherBeginOperations {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PublisherBeginOperations")
-            .field("state", &"<redacted publisher operations>")
-            .finish_non_exhaustive()
-    }
-}
-
-enum PublisherBeginAdmission {
-    Owner {
-        id: u64,
-        receiver: watch::Receiver<Option<PublisherBeginCompletion>>,
-    },
-    Joined(watch::Receiver<Option<PublisherBeginCompletion>>),
-}
-
-struct PublisherBeginOwnerAdmissionGuard {
-    operations: PublisherBeginOperations,
-    key: ServiceKey,
-    id: u64,
-    armed: bool,
-}
-
-impl PublisherBeginOwnerAdmissionGuard {
-    fn new(operations: PublisherBeginOperations, key: ServiceKey, id: u64) -> Self {
-        Self {
-            operations,
-            key,
-            id,
-            armed: true,
-        }
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PublisherBeginOwnerAdmissionGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.operations.finish(
-                &self.key,
-                self.id,
-                Err(publisher_protocol::ProtocolError::new(
-                    publisher_protocol::StableErrorCode::OperationCanceled,
-                    "publisher preparation admission was canceled",
-                    None,
-                )),
-            );
-        }
-    }
-}
-
-impl PublisherBeginOperations {
-    fn new() -> Self {
-        Self::with_max_operations(MAX_PUBLISHER_BEGIN_OPERATIONS)
-    }
-
-    fn with_max_operations(max_operations: usize) -> Self {
-        Self {
-            state: Arc::new(StdMutex::new(PublisherBeginOperationState::default())),
-            next_id: Arc::new(AtomicU64::new(1)),
-            max_operations,
-        }
-    }
-
-    fn admit(
-        &self,
-        key: &ServiceKey,
-        request: PublisherBeginRequest,
-    ) -> Result<PublisherBeginAdmission, publisher_protocol::ProtocolError> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(current) = state.entries.get(key) {
-            if current.request == request {
-                return Ok(PublisherBeginAdmission::Joined(current.sender.subscribe()));
-            }
-            return Err(publisher_protocol::ProtocolError::new(
-                publisher_protocol::StableErrorCode::AcquisitionInProgress,
-                "another publisher request owns preparation for this service",
-                Some("wait for the current preparation to finish, then retry".to_owned()),
-            ));
-        }
-        if state.unvalidated_by_instance.contains_key(&key.instance()) {
-            return Err(publisher_protocol::ProtocolError::new(
-                publisher_protocol::StableErrorCode::AcquisitionInProgress,
-                "another unvalidated publisher request is being admitted for this project instance",
-                Some("wait for declaration validation to finish, then retry".to_owned()),
-            ));
-        }
-        if state.entries.len() >= self.max_operations {
-            return Err(publisher_protocol::ProtocolError::new(
-                publisher_protocol::StableErrorCode::Internal,
-                "publisher preparation capacity is temporarily exhausted",
-                Some(
-                    "wait for an in-flight publisher preparation to finish, then retry".to_owned(),
-                ),
-            ));
-        }
-        let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
-        let (sender, receiver) = watch::channel(None);
-        state
-            .unvalidated_by_instance
-            .insert(key.instance(), key.clone());
-        state.entries.insert(
-            key.clone(),
-            PublisherBeginOperation {
-                id,
-                request,
-                sender,
-                validated: false,
-                deadline: None,
-            },
-        );
-        Ok(PublisherBeginAdmission::Owner { id, receiver })
-    }
-
-    /// Convert the project-level provisional slot into the exact validated
-    /// service slot. The operation ID fences a timed-out predecessor from
-    /// validating or reserving authority after a successor was admitted.
-    fn mark_validated(&self, key: &ServiceKey, id: u64) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(operation) = state.entries.get_mut(key) else {
-            return false;
-        };
-        if operation.id != id {
-            return false;
-        }
-        operation.validated = true;
-        if state.unvalidated_by_instance.get(&key.instance()) == Some(key) {
-            state.unvalidated_by_instance.remove(&key.instance());
-        }
-        true
-    }
-
-    fn set_deadline(
-        &self,
-        key: &ServiceKey,
-        id: u64,
-        deadline: PublisherPreparationDeadline,
-    ) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(operation) = state.entries.get_mut(key) else {
-            return false;
-        };
-        if operation.id != id {
-            return false;
-        }
-        operation.deadline = Some(deadline);
-        true
-    }
-
-    #[cfg(test)]
-    fn deadline(&self, key: &ServiceKey) -> Option<PublisherPreparationDeadline> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .get(key)
-            .and_then(|operation| operation.deadline.clone())
-    }
-
-    fn is_current(&self, key: &ServiceKey, id: u64) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .get(key)
-            .is_some_and(|operation| operation.id == id)
-    }
-
-    fn finish(&self, key: &ServiceKey, id: u64, completion: PublisherBeginCompletion) {
-        let sender = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state
-                .entries
-                .get(key)
-                .is_none_or(|operation| operation.id != id)
-            {
-                return;
-            }
-            let operation = state
-                .entries
-                .remove(key)
-                .expect("publisher operation was just fenced by ID");
-            if !operation.validated
-                && state.unvalidated_by_instance.get(&key.instance()) == Some(key)
-            {
-                state.unvalidated_by_instance.remove(&key.instance());
-            }
-            Some(operation.sender)
-        };
-        if let Some(sender) = sender {
-            sender.send_replace(Some(completion));
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PublisherColdAdmission<'a> {
-    operation_id: u64,
-    key: &'a ServiceKey,
-    deadline: &'a PublisherPreparationDeadline,
-    principal: &'a PublisherPrincipal,
-    replacement: Option<&'a publisher_protocol::AcquisitionAttemptHandle>,
-}
-
-struct PublisherAcquisitionOperation {
-    arguments: publisher_protocol::BeginAcquisitionArguments,
-    principal: PublisherPrincipal,
-    project_locator: PathBuf,
-    resolved: ProjectInstanceId,
-    key: ServiceKey,
-    operation_id: u64,
-    deadline: PublisherPreparationDeadline,
-}
-
-/// The result of publishing one catalog target together with the authority to
-/// project that target into runtime state.
-///
-/// A catalog rename can make the target authoritative before a later journal
-/// operation reports an error. Conversely, durable-catalog verification can
-/// deliberately disable routing while the in-memory registry still contains
-/// that target. Callers must therefore consume this explicit outcome instead
-/// of reconstructing publication authority from registry equality.
 #[derive(Clone, Copy, Debug)]
 struct ConfigApplyOptions<'a> {
     start_services: bool,
@@ -787,7 +518,6 @@ pub(crate) enum RuntimeSnapshot {
 #[derive(Clone, Debug)]
 pub struct ProcessManager {
     services: Arc<Mutex<HashMap<ServiceKey, Service>>>,
-    listener_runtimes: Arc<Mutex<HashMap<ServiceKey, ServiceListenerRuntime>>>,
     logs: LogHub,
     pub event_sender: broadcast::Sender<Event>,
     state_manager: Arc<StateManager>,
@@ -796,9 +526,7 @@ pub struct ProcessManager {
     proxy_ports_changed: Arc<Notify>,
     watch_cleanup: WatchAndCleanup,
     publication: PublicationStore,
-    publisher_authority: PublisherAuthority,
-    publisher_begin_operations: PublisherBeginOperations,
-    publisher_transition_lock: Arc<Mutex<()>>,
+    publisher: PublisherRuntime,
     attachments: Arc<Mutex<AttachmentStore>>,
     attachment_transition_lock: Arc<Mutex<()>>,
     availability: AvailabilityRuntime,
@@ -886,7 +614,8 @@ impl ProcessManager {
         display_name: &str,
     ) -> Result<ServiceListenerRuntime> {
         let previous = self
-            .listener_runtimes
+            .publisher
+            .listener_runtimes()
             .lock()
             .await
             .get(key)
@@ -1083,13 +812,11 @@ impl ProcessManager {
     }
 
     async fn release_listener_guards(&self, key: &ServiceKey) {
-        if let Some(runtime) = self.listener_runtimes.lock().await.get_mut(key) {
-            runtime.guards.clear();
-        }
+        self.publisher.release_listener_guards(key).await;
     }
 
     async fn remove_listener_runtime(&self, key: &ServiceKey) {
-        self.listener_runtimes.lock().await.remove(key);
+        self.publisher.remove_listener_runtime(key).await;
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -1257,8 +984,8 @@ impl ProcessManager {
 
     fn publication_context(&self) -> PublicationContext<'_> {
         PublicationContext {
-            publisher_authority: &self.publisher_authority,
-            publisher_transition_lock: &self.publisher_transition_lock,
+            publisher_authority: self.publisher.authority(),
+            publisher_transition_lock: self.publisher.transition_lock(),
             #[cfg(test)]
             test_hooks: &self.test_hooks,
         }
@@ -1390,6 +1117,7 @@ impl ProcessManager {
 
         let (publication, publisher_authority) =
             PublicationStore::new(registry, &availability_data_dir)?;
+        let publisher = PublisherRuntime::new(publisher_authority);
         let drafts = crate::drafts::DraftStore::new(&availability_data_dir);
         let availability =
             AvailabilityRuntime::new(availability_data_dir, availability_clock, event_tx.clone());
@@ -1413,7 +1141,6 @@ impl ProcessManager {
 
         Ok(Self {
             services,
-            listener_runtimes: Arc::new(Mutex::new(HashMap::new())),
             logs,
             event_sender: event_tx,
             state_manager,
@@ -1422,9 +1149,7 @@ impl ProcessManager {
             proxy_ports_changed,
             watch_cleanup: WatchAndCleanup::new(),
             publication,
-            publisher_authority,
-            publisher_begin_operations: PublisherBeginOperations::new(),
-            publisher_transition_lock: Arc::new(Mutex::new(())),
+            publisher,
             attachments,
             attachment_transition_lock: Arc::new(Mutex::new(())),
             availability,
@@ -1668,7 +1393,7 @@ impl ProcessManager {
                         record.id,
                         ServiceName::new(declaration.service_name.as_str()),
                     );
-                    let projection = self.publisher_authority.projection(&key).await;
+                    let projection = self.publisher.authority().projection(&key).await;
                     match projection {
                         Ok(Some((state, _))) => Self::published_state_guidance(state),
                         Ok(None) => {
@@ -1763,35 +1488,7 @@ impl ProcessManager {
     fn published_state_guidance(
         state: PublicationState,
     ) -> (PublicationState, String, Option<String>) {
-        let (explanation, next_step) = match state {
-            PublicationState::WaitingForPublisher => (
-                "The stable service identity is declared, but no external publisher currently fulfills it.",
-                Some("Start the service with its owning workflow."),
-            ),
-            PublicationState::CheckingEndpoint => (
-                "The owning workflow has published an exact endpoint, but locald has not authorized it for routing yet.",
-                Some("Wait for locald to verify the published endpoint."),
-            ),
-            PublicationState::EndpointUnhealthy => (
-                "The owning workflow is publishing this service, but its exact endpoint is unhealthy.",
-                Some("Inspect the owning workflow and its `/api/health` endpoint."),
-            ),
-            PublicationState::Ready => (
-                "The owning workflow is publishing a healthy endpoint through this stable origin.",
-                None,
-            ),
-            PublicationState::RoutePaused => (
-                "The project route is paused; locald is preserving this published origin without routing it.",
-                Some("Resume the project to allow its owning workflow to restore publication."),
-            ),
-            PublicationState::InstanceMissing => (
-                "The worktree for this published service is missing; locald is preserving its stable origin without routing it.",
-                Some(
-                    "Restore the worktree, or explicitly forget the project if this identity is no longer needed.",
-                ),
-            ),
-        };
-        (state, explanation.to_owned(), next_step.map(str::to_owned))
+        PublisherRuntime::published_state_guidance(state)
     }
 
     pub async fn set_http_port(&self, port: Option<u16>) {
@@ -1928,73 +1625,19 @@ impl ProcessManager {
         claims: &[DomainClaim],
         advertised_https_port: u16,
     ) -> Result<Vec<PublishedServiceAdmission>> {
-        let mut admissions = Vec::new();
-        for (configured_name, service_config) in &config.services {
-            let Some(published) = service_config.published() else {
-                continue;
-            };
-            let runtime_name = format!("{}:{configured_name}", config.project.name);
-            let mut domain_claims = BTreeSet::new();
-            let mut primary_domain = None;
-            for claim in claims {
-                let DomainTarget::Service {
-                    project_instance_id,
-                    service_name: Some(service_name),
-                    primary,
-                } = &claim.target
-                else {
-                    continue;
-                };
-                if *project_instance_id != instance_id || service_name != &runtime_name {
-                    continue;
-                }
-                domain_claims.insert(claim.domain.clone());
-                if *primary {
-                    anyhow::ensure!(
-                        primary_domain.is_none(),
-                        "published service `{configured_name}` has more than one primary domain"
-                    );
-                    let DomainPattern::Exact(domain) = &claim.domain else {
-                        anyhow::bail!(
-                            "published service `{configured_name}` has a wildcard primary domain"
-                        );
-                    };
-                    primary_domain = Some(domain.clone());
-                }
-            }
-            let primary_domain = primary_domain.with_context(|| {
-                format!("published service `{configured_name}` has no primary exact domain")
-            })?;
-            let health = published.normalized_health_check();
-            admissions.push(PublishedServiceAdmission {
-                service_name: ServiceName::new(configured_name.clone()),
-                origin: SemanticOrigin::https(&primary_domain, advertised_https_port),
-                domain_claims,
-                health_policy: PublishedHttpHealthPolicy::new(
-                    health.path(),
-                    health.interval_secs(),
-                    health.timeout_secs(),
-                )?,
-            });
-        }
-        Ok(admissions)
+        PublisherRuntime::build_published_service_admissions(
+            instance_id,
+            config,
+            claims,
+            advertised_https_port,
+        )
     }
 
     fn admitted_published_service_projection(
         registry: &Registry,
         instance_id: ProjectInstanceId,
     ) -> Vec<PublishedServiceAdmission> {
-        registry
-            .published_declarations_for_instance(instance_id)
-            .into_iter()
-            .flat_map(|declarations| declarations.values())
-            .map(|declaration| PublishedServiceAdmission {
-                service_name: declaration.service_name.clone(),
-                origin: declaration.origin.clone(),
-                domain_claims: declaration.domain_claims.clone(),
-                health_policy: declaration.health_policy.clone(),
-            })
-            .collect()
+        PublisherRuntime::admitted_published_service_projection(registry, instance_id)
     }
 
     fn relative_service_domain(
@@ -2549,8 +2192,9 @@ impl ProcessManager {
         // have committed while a resume barrier was pending; retrying the
         // idempotent lifecycle operation must heal endpoint authority rather
         // than returning early from the durable no-op.
-        let _publisher_transition = self.publisher_transition_lock.lock().await;
-        self.publisher_authority
+        let _publisher_transition = self.publisher.transition_lock().lock().await;
+        self.publisher
+            .authority()
             .set_project_paused(instance_id, is_paused)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))
@@ -2705,7 +2349,7 @@ impl ProcessManager {
     /// transport after a request has crossed the manager's preparation gate.
     #[must_use]
     pub(crate) fn publisher_authority(&self) -> PublisherAuthority {
-        self.publisher_authority.clone()
+        self.publisher.clone_authority()
     }
 
     /// Reconcile durable catalog identity and availability pause policy into
@@ -2713,18 +2357,20 @@ impl ProcessManager {
     /// advertised.
     pub(crate) async fn hydrate_publisher_availability_state(&self) -> Result<()> {
         let _publication_guard = self.publication.lock().await;
-        let _publisher_transition = self.publisher_transition_lock.lock().await;
+        let _publisher_transition = self.publisher.transition_lock().lock().await;
         self.ensure_lifecycle_publication_available()?;
         let catalog = self.publication.registry().lock().await.clone();
         for instance_id in catalog.instances.keys().copied() {
             if self.project_verification_pending(instance_id) {
-                self.publisher_authority
+                self.publisher
+                    .authority()
                     .set_project_verification_pending(instance_id)
                     .await
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             }
         }
-        self.publisher_authority
+        self.publisher
+            .authority()
             .reconcile_catalog(&catalog)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))
@@ -2741,7 +2387,8 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
     ) -> Result<()> {
         let revision = self
-            .publisher_authority
+            .publisher
+            .authority()
             .project_policy_revision(instance_id)
             .await;
         let paused = self
@@ -2751,9 +2398,10 @@ impl ProcessManager {
             .await?
             .is_paused();
         let _publication_guard = self.publication.lock().await;
-        let _publisher_transition = self.publisher_transition_lock.lock().await;
+        let _publisher_transition = self.publisher.transition_lock().lock().await;
         self.ensure_lifecycle_publication_available()?;
-        self.publisher_authority
+        self.publisher
+            .authority()
             .hydrate_project_policy(instance_id, revision, paused)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))
@@ -2829,46 +2477,52 @@ impl ProcessManager {
             principal: principal.clone(),
             replacement: arguments.replace_terminal_attempt_handle.clone(),
         };
-        let admission = self.publisher_begin_operations.admit(&key, request)?;
+        let admission = self.publisher.begin_operations().admit(&key, request)?;
         let receiver = match admission {
             PublisherBeginAdmission::Joined(receiver) => receiver,
             PublisherBeginAdmission::Owner { id, receiver } => {
                 if let Err(error) = lifecycle_availability {
-                    self.publisher_begin_operations.finish(&key, id, Err(error));
-                    return Self::wait_for_publisher_begin(receiver).await;
+                    self.publisher
+                        .begin_operations()
+                        .finish(&key, id, Err(error));
+                    return PublisherRuntime::wait_for_begin(receiver).await;
                 }
                 let admission_guard = PublisherBeginOwnerAdmissionGuard::new(
-                    self.publisher_begin_operations.clone(),
+                    self.publisher.begin_operations().clone(),
                     key.clone(),
                     id,
                 );
                 let deadline = match self
-                    .publisher_authority
+                    .publisher
+                    .authority()
                     .begin_candidate_preparation_deadline()
                     .await
                 {
                     Ok(deadline) => deadline,
                     Err(error) => {
-                        self.publisher_begin_operations.finish(&key, id, Err(error));
+                        self.publisher
+                            .begin_operations()
+                            .finish(&key, id, Err(error));
                         admission_guard.disarm();
-                        return Self::wait_for_publisher_begin(receiver).await;
+                        return PublisherRuntime::wait_for_begin(receiver).await;
                     }
                 };
                 if !self
-                    .publisher_begin_operations
+                    .publisher
+                    .begin_operations()
                     .set_deadline(&key, id, deadline.clone())
                 {
                     admission_guard.disarm();
-                    return Self::wait_for_publisher_begin(receiver).await;
+                    return PublisherRuntime::wait_for_begin(receiver).await;
                 }
-                self.monitor_publisher_admission_deadline(
+                self.publisher.monitor_admission_deadline(
                     key.clone(),
                     id,
                     deadline.clone(),
                     receiver.clone(),
                 );
                 let worker_manager = self.clone();
-                let completion_manager = self.clone();
+                let completion_publisher = self.publisher.clone();
                 let worker_key = key.clone();
                 let completion_key = key.clone();
                 let worker = tokio::spawn(async move {
@@ -2893,17 +2547,15 @@ impl ProcessManager {
                             Some("retry publication after locald recovers".to_owned()),
                         )),
                     };
-                    completion_manager.publisher_begin_operations.finish(
-                        &completion_key,
-                        id,
-                        completion,
-                    );
+                    completion_publisher
+                        .begin_operations()
+                        .finish(&completion_key, id, completion);
                 });
                 admission_guard.disarm();
                 receiver
             }
         };
-        Self::wait_for_publisher_begin(receiver).await
+        PublisherRuntime::wait_for_begin(receiver).await
     }
 
     async fn execute_published_endpoint_acquisition(
@@ -2950,7 +2602,8 @@ impl ProcessManager {
                 unreachable!("joined preparation was just matched");
             };
             return self
-                .publisher_authority
+                .publisher
+                .authority()
                 .wait_for_candidate_preparation(waiter)
                 .await;
         }
@@ -3019,7 +2672,7 @@ impl ProcessManager {
                         self.test_hooks
                             .inc(TestCounter::PublisherFinalTransitionWait);
                     }
-                    self.publisher_transition_lock.lock().await
+                    self.publisher.transition_lock().lock().await
                 },
             )
             .await
@@ -3039,27 +2692,10 @@ impl ProcessManager {
         else {
             unreachable!("joined preparation returned before post-admission convergence");
         };
-        self.publisher_authority
+        self.publisher
+            .authority()
             .complete_candidate_acquisition_preparation(*permit)
             .await
-    }
-
-    async fn wait_for_publisher_begin(
-        mut receiver: watch::Receiver<Option<PublisherBeginCompletion>>,
-    ) -> PublisherBeginCompletion {
-        loop {
-            let completion = receiver.borrow().clone();
-            if let Some(completion) = completion {
-                return completion;
-            }
-            if receiver.changed().await.is_err() {
-                return Err(publisher_protocol::ProtocolError::new(
-                    publisher_protocol::StableErrorCode::OperationCanceled,
-                    "publisher preparation coordination ended before completion",
-                    None,
-                ));
-            }
-        }
     }
 
     fn monitor_publisher_candidate_preparation(
@@ -3068,67 +2704,24 @@ impl ProcessManager {
         operation_id: u64,
         waiter: PublisherPreparationWaiter,
     ) {
-        let manager = self.clone();
-        tokio::spawn(async move {
-            let completion = manager
-                .publisher_authority
-                .wait_for_candidate_preparation(waiter)
-                .await;
-            manager
-                .publisher_begin_operations
-                .finish(&key, operation_id, completion);
-        });
-    }
-
-    fn monitor_publisher_admission_deadline(
-        &self,
-        key: ServiceKey,
-        operation_id: u64,
-        deadline: PublisherPreparationDeadline,
-        completion: watch::Receiver<Option<PublisherBeginCompletion>>,
-    ) {
-        let manager = self.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                error = manager
-                    .publisher_authority
-                    .wait_for_candidate_preparation_deadline(deadline) => {
-                    manager.publisher_begin_operations.finish(
-                        &key,
-                        operation_id,
-                        Err(error),
-                    );
-                }
-                _ = Self::wait_for_publisher_begin(completion) => {}
-            }
-        });
-    }
-
-    fn publisher_candidate_canceled_protocol_error() -> publisher_protocol::ProtocolError {
-        publisher_protocol::ProtocolError::new(
-            publisher_protocol::StableErrorCode::OperationCanceled,
-            "publisher candidate convergence is no longer current",
-            None,
-        )
-    }
-
-    fn publisher_candidate_canceled_error() -> anyhow::Error {
-        anyhow::Error::new(Self::publisher_candidate_canceled_protocol_error())
+        self.publisher
+            .monitor_candidate_preparation(key, operation_id, waiter);
     }
 
     fn ensure_publisher_cold_admission_current(
         &self,
         admission: Option<PublisherColdAdmission<'_>>,
     ) -> Result<()> {
-        if let Some(admission) = admission {
-            if !self
-                .publisher_begin_operations
-                .is_current(admission.key, admission.operation_id)
-            {
-                return Err(Self::publisher_candidate_canceled_error());
-            }
-        }
-        Ok(())
+        self.publisher.ensure_cold_admission_current(admission)
+    }
+
+    fn ensure_publisher_candidate_convergence_current(
+        &self,
+        admission: Option<PublisherColdAdmission<'_>>,
+        preparation: Option<&PublisherCandidateAcquisitionPreparation>,
+    ) -> Result<()> {
+        self.publisher
+            .ensure_candidate_convergence_current(admission, preparation)
     }
 
     async fn await_publisher_cold_admission<T, F>(
@@ -3139,48 +2732,7 @@ impl ProcessManager {
     where
         F: Future<Output = T>,
     {
-        self.ensure_publisher_cold_admission_current(admission)?;
-        let output = if let Some(admission) = admission {
-            tokio::select! {
-                biased;
-                error = self.publisher_authority.wait_for_candidate_preparation_deadline(
-                    admission.deadline.clone(),
-                ) => {
-                    return Err(anyhow::Error::new(error));
-                }
-                output = future => output,
-            }
-        } else {
-            future.await
-        };
-        self.ensure_publisher_cold_admission_current(admission)?;
-        Ok(output)
-    }
-
-    fn ensure_publisher_candidate_convergence_current(
-        &self,
-        admission: Option<PublisherColdAdmission<'_>>,
-        preparation: Option<&PublisherCandidateAcquisitionPreparation>,
-    ) -> Result<()> {
-        let Some(admission) = admission else {
-            return Ok(());
-        };
-        if !self
-            .publisher_begin_operations
-            .is_current(admission.key, admission.operation_id)
-        {
-            return Err(Self::publisher_candidate_canceled_error());
-        }
-        if preparation.is_some_and(|preparation| {
-            matches!(
-                preparation,
-                PublisherCandidateAcquisitionPreparation::Required(permit)
-                    if permit.is_cancelled()
-            )
-        }) {
-            return Err(Self::publisher_candidate_canceled_error());
-        }
-        Ok(())
+        self.publisher.await_cold_admission(admission, future).await
     }
 
     async fn await_publisher_candidate_convergence<T, F>(
@@ -3192,46 +2744,9 @@ impl ProcessManager {
     where
         F: Future<Output = T>,
     {
-        self.ensure_publisher_candidate_convergence_current(admission, preparation.as_ref())?;
-        let output = match (admission, preparation.as_mut()) {
-            (Some(admission), Some(PublisherCandidateAcquisitionPreparation::Required(permit))) => {
-                tokio::select! {
-                    biased;
-                    () = permit.cancelled() => {
-                        return Err(Self::publisher_candidate_canceled_error());
-                    }
-                    error = self.publisher_authority.wait_for_candidate_preparation_deadline(
-                        admission.deadline.clone(),
-                    ) => {
-                        return Err(anyhow::Error::new(error));
-                    }
-                    output = future => output,
-                }
-            }
-            (Some(admission), _) => {
-                tokio::select! {
-                    biased;
-                    error = self.publisher_authority.wait_for_candidate_preparation_deadline(
-                        admission.deadline.clone(),
-                    ) => {
-                        return Err(anyhow::Error::new(error));
-                    }
-                    output = future => output,
-                }
-            }
-            (None, Some(PublisherCandidateAcquisitionPreparation::Required(permit))) => {
-                tokio::select! {
-                    biased;
-                    () = permit.cancelled() => {
-                        return Err(Self::publisher_candidate_canceled_error());
-                    }
-                    output = future => output,
-                }
-            }
-            (None, _) => future.await,
-        };
-        self.ensure_publisher_candidate_convergence_current(admission, preparation.as_ref())?;
-        Ok(output)
+        self.publisher
+            .await_candidate_convergence(admission, preparation, future)
+            .await
     }
 
     async fn fail_publisher_candidate_after_config_error(
@@ -3239,11 +2754,9 @@ impl ProcessManager {
         preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
         error: &anyhow::Error,
     ) {
-        self.fail_publisher_candidate_with_protocol_error(
-            preparation,
-            Self::publisher_config_admission_error(error),
-        )
-        .await;
+        self.publisher
+            .fail_candidate_after_config_error(preparation, error)
+            .await;
     }
 
     async fn fail_publisher_candidate_with_protocol_error(
@@ -3251,78 +2764,15 @@ impl ProcessManager {
         preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
         protocol_error: publisher_protocol::ProtocolError,
     ) {
-        let Some(PublisherCandidateAcquisitionPreparation::Required(permit)) = preparation.take()
-        else {
-            return;
-        };
-        let _ = self
-            .publisher_authority
-            .fail_candidate_acquisition_preparation(*permit, protocol_error)
+        self.publisher
+            .fail_candidate_with_protocol_error(preparation, protocol_error)
             .await;
     }
 
     fn publisher_config_admission_error(
         error: &anyhow::Error,
     ) -> publisher_protocol::ProtocolError {
-        if let Some(protocol_error) = error.downcast_ref::<publisher_protocol::ProtocolError>() {
-            return protocol_error.clone();
-        }
-        if error.downcast_ref::<CompleteHostSetSyncFailure>().is_some() {
-            return publisher_protocol::ProtocolError::new(
-                publisher_protocol::StableErrorCode::HostsSyncFailed,
-                format!("could not synchronize the complete locald hosts set: {error}"),
-                Some(
-                    "repair `sudo locald admin setup` and hosts synchronization, then retry"
-                        .to_owned(),
-                ),
-            );
-        }
-        if let Some(domain_error) = error
-            .downcast_ref::<DomainError>()
-            .filter(|domain_error| Self::is_cross_instance_domain_conflict(domain_error))
-        {
-            return publisher_protocol::ProtocolError::new(
-                publisher_protocol::StableErrorCode::DomainConflict,
-                domain_error.to_string(),
-                Some(
-                    "choose a domain not claimed by another project instance, then retry"
-                        .to_owned(),
-                ),
-            );
-        }
-        publisher_protocol::ProtocolError::new(
-            publisher_protocol::StableErrorCode::Internal,
-            format!("locald could not finish publisher declaration admission: {error}"),
-            Some(
-                "retry after locald state changes; restart locald if the error persists".to_owned(),
-            ),
-        )
-    }
-
-    fn is_cross_instance_domain_conflict(error: &DomainError) -> bool {
-        let DomainError::Conflict {
-            existing,
-            requested,
-            ..
-        } = error
-        else {
-            return false;
-        };
-        let DomainTarget::Service {
-            project_instance_id: existing_instance,
-            ..
-        } = existing.as_ref()
-        else {
-            return false;
-        };
-        let DomainTarget::Service {
-            project_instance_id: requested_instance,
-            ..
-        } = requested.as_ref()
-        else {
-            return false;
-        };
-        existing_instance != requested_instance
+        PublisherRuntime::config_admission_error(error)
     }
 
     pub(crate) async fn acquire_published_endpoint(
@@ -3332,10 +2782,10 @@ impl ProcessManager {
         acknowledged_origin: &publisher_protocol::SemanticOrigin,
         capability: RetainedListenerCapability,
     ) -> Result<publisher_protocol::AcquireResult, publisher_protocol::ProtocolError> {
-        let _publication_guard = self.publisher_transition_lock.lock().await;
-        self.ensure_publisher_mutation_available()?;
-        self.publisher_authority
-            .acquire(handle, principal, acknowledged_origin, capability)
+        self.publisher
+            .acquire(handle, principal, acknowledged_origin, capability, || {
+                self.ensure_publisher_mutation_available()
+            })
             .await
     }
 
@@ -3344,9 +2794,11 @@ impl ProcessManager {
         handle: &publisher_protocol::LeaseHandle,
         principal: &PublisherPrincipal,
     ) -> Result<publisher_protocol::RenewResult, publisher_protocol::ProtocolError> {
-        let _publication_guard = self.publisher_transition_lock.lock().await;
-        self.ensure_publisher_mutation_available()?;
-        self.publisher_authority.renew(handle, principal).await
+        self.publisher
+            .renew(handle, principal, || {
+                self.ensure_publisher_mutation_available()
+            })
+            .await
     }
 
     pub(crate) async fn begin_published_endpoint_rebind(
@@ -3356,10 +2808,14 @@ impl ProcessManager {
         expected_binding_revision: publisher_protocol::BindingRevision,
         replacement: Option<&publisher_protocol::RebindAttemptHandle>,
     ) -> Result<publisher_protocol::BeginRebindResult, publisher_protocol::ProtocolError> {
-        let _publication_guard = self.publisher_transition_lock.lock().await;
-        self.ensure_publisher_mutation_available()?;
-        self.publisher_authority
-            .begin_rebind(handle, principal, expected_binding_revision, replacement)
+        self.publisher
+            .begin_rebind(
+                handle,
+                principal,
+                expected_binding_revision,
+                replacement,
+                || self.ensure_publisher_mutation_available(),
+            )
             .await
     }
 
@@ -3370,9 +2826,10 @@ impl ProcessManager {
         acknowledged_origin: &publisher_protocol::SemanticOrigin,
         capability: RetainedListenerCapability,
     ) -> Result<publisher_protocol::RebindResult, publisher_protocol::ProtocolError> {
-        self.ensure_publisher_mutation_available()?;
-        self.publisher_authority
-            .rebind(handle, principal, acknowledged_origin, capability)
+        self.publisher
+            .rebind(handle, principal, acknowledged_origin, capability, || {
+                self.ensure_publisher_mutation_available()
+            })
             .await
     }
 
@@ -3381,9 +2838,11 @@ impl ProcessManager {
         handle: &publisher_protocol::LeaseHandle,
         principal: &PublisherPrincipal,
     ) -> Result<publisher_protocol::ReleaseResult, publisher_protocol::ProtocolError> {
-        let _publication_guard = self.publisher_transition_lock.lock().await;
-        self.ensure_publisher_mutation_available()?;
-        self.publisher_authority.release(handle, principal).await
+        self.publisher
+            .release(handle, principal, || {
+                self.ensure_publisher_mutation_available()
+            })
+            .await
     }
 
     fn ensure_publisher_mutation_available(&self) -> Result<(), publisher_protocol::ProtocolError> {
@@ -4330,7 +3789,8 @@ impl ProcessManager {
 
         if let Some(listener_name) = ListenerName::from_port_field(field) {
             return self
-                .listener_runtimes
+                .publisher
+                .listener_runtimes()
                 .lock()
                 .await
                 .get(&key)
@@ -4412,7 +3872,7 @@ impl ProcessManager {
     /// blocks startup.
     pub(crate) async fn recover_catalog_publication_state(&self) -> Result<()> {
         self.publication
-            .recover_catalog_publication(&self.publisher_authority)
+            .recover_catalog_publication(self.publisher.authority())
             .await
     }
 
@@ -5331,7 +4791,8 @@ impl ProcessManager {
                     }
                 };
                 if !self
-                    .publisher_begin_operations
+                    .publisher
+                    .begin_operations()
                     .mark_validated(admission.key, admission.operation_id)
                 {
                     return Err(anyhow::Error::new(publisher_protocol::ProtocolError::new(
@@ -5341,7 +4802,8 @@ impl ProcessManager {
                     )));
                 }
                 let preparation = self
-                    .publisher_authority
+                    .publisher
+                    .authority()
                     .reserve_candidate_acquisition(
                         admission.deadline,
                         declaration,
@@ -5462,25 +4924,24 @@ impl ProcessManager {
                 reusable_service_envs,
                 stopped_service_projections,
                 prepared_generated_files: planned_generated_files,
-            } = self
-                .await_publisher_candidate_convergence(
-                    publisher_cold_admission,
-                    &mut publisher_preparation,
-                    self.prepublication_stop_plan(
-                        instance_id,
-                        &config,
-                        candidate_domain_index,
-                        &dot_env_vars,
-                        trusted_launch_path.as_deref(),
-                        PrepublicationStopOptions {
-                            sorted_services: &sorted_services,
-                            desired_service_names: &desired_service_names,
-                            readiness_probe_budget: service_readiness_timeout,
-                            project_path: &path,
-                        },
-                    ),
-                )
-                .await??;
+            } = Box::pin(self.await_publisher_candidate_convergence(
+                publisher_cold_admission,
+                &mut publisher_preparation,
+                self.prepublication_stop_plan(
+                    instance_id,
+                    &config,
+                    candidate_domain_index,
+                    &dot_env_vars,
+                    trusted_launch_path.as_deref(),
+                    PrepublicationStopOptions {
+                        sorted_services: &sorted_services,
+                        desired_service_names: &desired_service_names,
+                        readiness_probe_budget: service_readiness_timeout,
+                        project_path: &path,
+                    },
+                ),
+            ))
+            .await??;
             // Every service that will start was validated before any healthy
             // dependent can be stopped. Active-controller planning may have
             // observed a newer source snapshot, so its preparation wins.
@@ -5748,7 +5209,7 @@ impl ProcessManager {
                     .store(published_domain_index);
             }
             if !removed_service_names.is_empty() {
-                let mut listener_runtimes = self.listener_runtimes.lock().await;
+                let mut listener_runtimes = self.publisher.listener_runtimes().lock().await;
                 for key in &removed_service_names {
                     listener_runtimes.remove(key);
                 }
@@ -6088,7 +5549,8 @@ impl ProcessManager {
                     };
                     // Insert into map immediately so status is visible
                     {
-                        self.listener_runtimes
+                        self.publisher
+                            .listener_runtimes()
                             .lock()
                             .await
                             .insert(key.clone(), listener_runtime);
@@ -6190,7 +5652,8 @@ impl ProcessManager {
                         }
                     }
                     for guard in &mut self
-                        .listener_runtimes
+                        .publisher
+                        .listener_runtimes()
                         .lock()
                         .await
                         .get_mut(&key)
@@ -7441,7 +6904,8 @@ impl ProcessManager {
             }
             retained
         };
-        self.listener_runtimes
+        self.publisher
+            .listener_runtimes()
             .lock()
             .await
             .retain(|key, _| retained.contains(key));
@@ -7514,7 +6978,8 @@ impl ProcessManager {
                 .as_ref()
                 .is_some_and(|canonical| canonical.as_str().eq_ignore_ascii_case(domain));
             let exact = self
-                .publisher_authority
+                .publisher
+                .authority()
                 .projection_and_route(&key, requested_is_primary)
                 .await;
             let (exact_state, route) = Self::validated_published_projection(
@@ -11021,7 +10486,8 @@ impl ProcessManager {
             services.retain(|_, service| service.instance_id != instance_id);
             self.retire_log_buffers_for_instance(instance_id);
             drop(services);
-            self.listener_runtimes
+            self.publisher
+                .listener_runtimes()
                 .lock()
                 .await
                 .retain(|key, _| key.instance() != instance_id);
@@ -11052,7 +10518,8 @@ impl ProcessManager {
             };
             self.retire_config_reload_paths(retired_paths, retired_instances)
                 .await;
-            self.listener_runtimes
+            self.publisher
+                .listener_runtimes()
                 .lock()
                 .await
                 .retain(|key, _| surviving_keys.contains(key));

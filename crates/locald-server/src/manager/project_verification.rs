@@ -261,7 +261,8 @@ impl ProcessManager {
             self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
                 .await?;
         }
-        self.publisher_authority
+        self.publisher
+            .authority()
             .finish_project_verification(instance_id)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;

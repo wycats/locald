@@ -2,6 +2,8 @@
 
 use super::super::*;
 use super::support::*;
+use crate::manager::publication_store::CompleteHostSetSyncFailure;
+use locald_core::DomainError;
 use locald_core::config::{ExecServiceConfig, LocaldConfig, ServiceConfig};
 use locald_core::registry::Registry;
 use locald_core::service::RuntimeState;
@@ -290,7 +292,7 @@ async fn blocked_hosts_convergence_does_not_own_publisher_transition_boundary() 
     entered.notified().await;
 
     assert!(manager.publication.is_catalog_publication_in_flight());
-    assert!(manager.publisher_transition_lock.try_lock().is_ok());
+    assert!(manager.publisher.transition_lock().try_lock().is_ok());
     assert!(manager.ensure_publisher_mutation_available().is_ok());
 
     release.notify_one();
@@ -2417,7 +2419,14 @@ health_check = { type = "http", path = "/ready", interval = 2, timeout = 3 }
     );
 
     assert!(manager.services.lock().await.is_empty());
-    assert!(manager.listener_runtimes.lock().await.is_empty());
+    assert!(
+        manager
+            .publisher
+            .listener_runtimes()
+            .lock()
+            .await
+            .is_empty()
+    );
     let services = manager.list().await;
     assert_eq!(services.len(), 1);
     let status = &services[0];
@@ -2737,7 +2746,8 @@ domains = ["stale"]
     let key = ServiceKey::new(instance_id, ServiceName::new("workbench"));
     assert!(
         manager
-            .publisher_authority
+            .publisher
+            .authority()
             .timeout_candidate_preparation_for_test(&key)
             .await
             .expect("expire the exact stalled candidate")
@@ -2896,7 +2906,7 @@ domains = ["workbench"]
         });
         let deadline = tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, async {
             loop {
-                if let Some(deadline) = manager.publisher_begin_operations.deadline(&key) {
+                if let Some(deadline) = manager.publisher.begin_operations().deadline(&key) {
                     break deadline;
                 }
                 tokio::task::yield_now().await;
@@ -2905,7 +2915,8 @@ domains = ["workbench"]
         .await
         .expect("queued Begin publishes its admission deadline");
         manager
-            .publisher_authority
+            .publisher
+            .authority()
             .timeout_candidate_preparation_deadline_for_test(&deadline);
         let error = tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, queued)
             .await
@@ -2934,7 +2945,12 @@ domains = ["workbench"]
     });
     tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, async {
         loop {
-            if manager.publisher_begin_operations.deadline(&key).is_some() {
+            if manager
+                .publisher
+                .begin_operations()
+                .deadline(&key)
+                .is_some()
+            {
                 break;
             }
             tokio::task::yield_now().await;

@@ -3590,11 +3590,13 @@ domains = ["workbench"]
     .await
     .expect("first Begin reaches post-admission identity revalidation");
     let deadline = manager
-        .publisher_begin_operations
+        .publisher
+        .begin_operations()
         .deadline(&key)
         .expect("post-admission Begin retains its original deadline");
     manager
-        .publisher_authority
+        .publisher
+        .authority()
         .timeout_candidate_preparation_deadline_for_test(&deadline);
     let error = tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, revalidation_waiter)
         .await
@@ -3606,7 +3608,8 @@ domains = ["workbench"]
         publisher_protocol::StableErrorCode::PreparationTimedOut
     );
     let _ = manager
-        .publisher_authority
+        .publisher
+        .authority()
         .timeout_candidate_preparation_for_test(&key)
         .await
         .expect("retire the post-admission candidate if still present");
@@ -3641,7 +3644,7 @@ domains = ["workbench"]
     )
     .await
     .expect("second Begin reaches the final publisher transition boundary");
-    let transition_guard = manager.publisher_transition_lock.lock().await;
+    let transition_guard = manager.publisher.transition_lock().lock().await;
     final_transition_resume.notify_one();
     tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, async {
         loop {
@@ -3655,11 +3658,13 @@ domains = ["workbench"]
     .expect("second Begin queues on the held final transition lock");
     assert!(!final_transition_waiter.is_finished());
     let deadline = manager
-        .publisher_begin_operations
+        .publisher
+        .begin_operations()
         .deadline(&key)
         .expect("final-transition Begin retains its original deadline");
     manager
-        .publisher_authority
+        .publisher
+        .authority()
         .timeout_candidate_preparation_deadline_for_test(&deadline);
     let error = tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, final_transition_waiter)
         .await
@@ -3671,7 +3676,8 @@ domains = ["workbench"]
         publisher_protocol::StableErrorCode::PreparationTimedOut
     );
     let _ = manager
-        .publisher_authority
+        .publisher
+        .authority()
         .timeout_candidate_preparation_for_test(&key)
         .await
         .expect("retire the final-transition candidate if still present");
@@ -3783,7 +3789,8 @@ listeners = ["chat", "hmr"]
 
     let sticky_bindings = first.bindings.clone();
     manager
-        .listener_runtimes
+        .publisher
+        .listener_runtimes()
         .lock()
         .await
         .insert(first_key.clone(), first);
@@ -3804,7 +3811,7 @@ listeners = ["chat", "hmr"]
         .await
         .expect("stop releases listener guards");
     {
-        let listener_runtimes = manager.listener_runtimes.lock().await;
+        let listener_runtimes = manager.publisher.listener_runtimes().lock().await;
         let stopped = listener_runtimes
             .get(&first_key)
             .expect("stopped listener runtime remains sticky");
@@ -3851,7 +3858,8 @@ listeners = ["chat", "hmr"]
     manager.remove_listener_runtime(&first_key).await;
     assert!(
         !manager
-            .listener_runtimes
+            .publisher
+            .listener_runtimes()
             .lock()
             .await
             .contains_key(&first_key)
@@ -3916,7 +3924,8 @@ PATH = "/usr/bin:/bin"
 
     let key = ServiceKey::new(instance_id, "web");
     let listener_port = manager
-        .listener_runtimes
+        .publisher
+        .listener_runtimes()
         .lock()
         .await
         .get(&key)
