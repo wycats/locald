@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::support::*;
+use crate::manager::publication_store::ConcurrencyGuard;
 use crate::service::exec::ExecController;
 use crate::state::StateSaveFault;
 use axum::{
@@ -34,7 +35,13 @@ async fn existing_config_preserves_fail_closed_routing_after_post_commit_verific
         "existing-post-commit.localhost",
         &["web"],
     );
-    let catalog_path = manager.registry.lock().await.storage_path().to_path_buf();
+    let catalog_path = manager
+        .publication
+        .registry()
+        .lock()
+        .await
+        .storage_path()
+        .to_path_buf();
     let reached = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
     manager.set_pause_hook(
@@ -55,7 +62,8 @@ async fn existing_config_preserves_fail_closed_routing_after_post_commit_verific
         .expect("existing config commits its catalog target before verification");
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .domain_index()
@@ -83,12 +91,13 @@ async fn existing_config_preserves_fail_closed_routing_after_post_commit_verific
     assert!(format!("{error:#}").contains("cannot confirm its committed target"));
     assert!(
         manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .domain_index()
@@ -116,7 +125,13 @@ async fn initial_registration_preserves_fail_closed_routing_after_post_commit_ve
         &["web"],
     );
     let manager = unregistered_availability_manager(directory.path());
-    let catalog_path = manager.registry.lock().await.storage_path().to_path_buf();
+    let catalog_path = manager
+        .publication
+        .registry()
+        .lock()
+        .await
+        .storage_path()
+        .to_path_buf();
     let reached = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
     manager.set_pause_hook(
@@ -137,7 +152,8 @@ async fn initial_registration_preserves_fail_closed_routing_after_post_commit_ve
         .expect("initial registration commits its catalog target before verification");
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .domain_index()
@@ -157,13 +173,14 @@ async fn initial_registration_preserves_fail_closed_routing_after_post_commit_ve
     assert!(format!("{error:#}").contains("cannot confirm its committed target"));
     assert!(
         manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
-    assert!(manager.lifecycle_recovery_required.load(Ordering::Acquire));
+    assert!(manager.publication.is_lifecycle_recovery_required());
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .domain_index()
@@ -198,12 +215,14 @@ async fn aborted_recovery_preserves_authority_for_every_non_exact_base_entry() {
         )
         .expect("prepare aborted recovery fixture");
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .create(&transaction)
             .await
             .expect("persist prepared recovery fixture");
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .advance(
                 transaction.target_generation(),
                 CatalogPublicationPhase::Prepared,
@@ -259,7 +278,8 @@ async fn aborted_recovery_preserves_authority_for_every_non_exact_base_entry() {
             "{case}: previous hosts are restored while exact authority remains"
         );
         let journal = manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_base.storage_path())
             .await
             .unwrap_or_else(|error| panic!("{case}: load aborted authority: {error}"))
@@ -267,8 +287,8 @@ async fn aborted_recovery_preserves_authority_for_every_non_exact_base_entry() {
         assert_eq!(journal.phase(), CatalogPublicationPhase::Aborted, "{case}");
         assert!(
             manager
-                .catalog_publication_recovery_required
-                .load(Ordering::Acquire),
+                .publication
+                .is_catalog_publication_recovery_required(),
             "{case}"
         );
         assert_eq!(
@@ -448,7 +468,7 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     let state_path = dir.path().join("state.json");
     let historical_availability_path =
         availability_path(&fixture.availability_data_dir, fixture.historical_instance);
-    let catalog_before = manager.registry.lock().await.clone();
+    let catalog_before = manager.publication.registry().lock().await.clone();
     let catalog_bytes_before = std::fs::read(&catalog_path).expect("read catalog baseline");
     let attachments_before = manager.attachments.lock().await.snapshot();
     let attachment_bytes_before =
@@ -464,14 +484,15 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     let availability_bytes_before = std::fs::read(&historical_availability_path)
         .expect("read historical availability baseline");
     let state_bytes_before = std::fs::read(&state_path).expect("read runtime baseline");
-    let domains_before = manager.domain_index.snapshot();
+    let domains_before = manager.publication.domain_index().snapshot();
     let historical_controller = manager
         .get_service_controller("historical:web")
         .await
         .expect("historical controller exists");
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect lifecycle journal baseline")
@@ -590,7 +611,7 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
             .expect_err("remove must reject an unregistered replacement"),
     );
 
-    assert_eq!(*manager.registry.lock().await, catalog_before);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_before);
     assert_eq!(
         std::fs::read(&catalog_path).expect("read preserved catalog"),
         catalog_bytes_before
@@ -623,7 +644,10 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
         std::fs::read(&state_path).expect("read preserved runtime state"),
         state_bytes_before
     );
-    assert_eq!(manager.domain_index.snapshot(), domains_before);
+    assert_eq!(
+        manager.publication.domain_index().snapshot(),
+        domains_before
+    );
     let current_controller = manager
         .get_service_controller("historical:web")
         .await
@@ -638,7 +662,8 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect preserved lifecycle journal")
@@ -646,7 +671,8 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     );
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -676,7 +702,7 @@ async fn missing_reused_path_still_retires_the_unique_historical_instance() {
         .await
         .expect("remove the unique missing historical instance");
 
-    let registry = fixture.manager.registry.lock().await;
+    let registry = fixture.manager.publication.registry().lock().await;
     assert!(
         !registry
             .instances
@@ -717,7 +743,8 @@ async fn missing_reused_path_still_retires_the_unique_historical_instance() {
     assert!(
         fixture
             .manager
-            .domain_index
+            .publication
+            .domain_index()
             .snapshot()
             .domains_for_instance(fixture.historical_instance)
             .is_empty()
@@ -733,7 +760,8 @@ async fn missing_reused_path_still_retires_the_unique_historical_instance() {
     assert!(
         fixture
             .manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect completed lifecycle journal")
@@ -1472,7 +1500,7 @@ async fn journaled_stop_and_direct_policy_change_share_one_publication_boundary(
         .await
         .expect("seed manual demand");
 
-    let publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     let stop = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();
@@ -1512,17 +1540,14 @@ async fn journaled_stop_and_direct_policy_change_share_one_publication_boundary(
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect lifecycle journal")
             .is_none()
     );
-    assert!(
-        !manager
-            .lifecycle_recovery_required
-            .load(AtomicOrdering::Acquire)
-    );
+    assert!(!manager.publication.is_lifecycle_recovery_required());
 }
 
 #[tokio::test]
@@ -2262,7 +2287,7 @@ async fn stale_runtime_reconciliation_does_not_retarget_ambiguous_reused_path() 
         .await
         .expect("discover legacy replacement");
     let replacement_id = {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let moved = registry
             .instances
             .get_mut(&moved_id)
@@ -4142,7 +4167,15 @@ PATH = "/usr/bin:/bin"
     assert!(
         format!("{unrelated_file_error:#}").contains("file other than `locald.toml` or `Procfile`")
     );
-    assert!(manager.registry.lock().await.instances.is_empty());
+    assert!(
+        manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
 
     let malformed_demand: DemandKey = serde_json::from_value(serde_json::json!({
         "kind": "agent_conversation",
@@ -4154,7 +4187,15 @@ PATH = "/usr/bin:/bin"
         .await
         .expect_err("malformed demand is rejected before registration");
     assert!(format!("{malformed_error:#}").contains("invalid EnsureProject demand"));
-    assert!(manager.registry.lock().await.instances.is_empty());
+    assert!(
+        manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
 
     let legacy_error = manager
         .ensure_project(
@@ -4167,7 +4208,15 @@ PATH = "/usr/bin:/bin"
     assert!(
         format!("{legacy_error:#}").contains("does not accept legacy process-attachment demands")
     );
-    assert!(manager.registry.lock().await.instances.is_empty());
+    assert!(
+        manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(100);
     let mut ensure = tokio::spawn({
@@ -4190,7 +4239,15 @@ PATH = "/usr/bin:/bin"
             .is_err(),
         "EnsureProject waits for the HTTPS proxy listener"
     );
-    assert!(manager.registry.lock().await.instances.is_empty());
+    assert!(
+        manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
     manager.set_https_port(Some(8443)).await;
 
     let result = ensure
@@ -4266,7 +4323,7 @@ PATH = "/usr/bin:/bin"
     );
 
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let record = registry
             .instances
             .get_mut(&instance_id)
@@ -4283,7 +4340,7 @@ PATH = "/usr/bin:/bin"
         .await
         .expect("EnsureProject republishes a reappeared catalog instance");
     assert_eq!(reactivated.state, EnsureProjectState::Ready);
-    let registry = manager.registry.lock().await;
+    let registry = manager.publication.registry().lock().await;
     let reactivated_record = registry
         .instances
         .get(&instance_id)
@@ -4410,7 +4467,10 @@ async fn concurrent_ensure_project_calls_share_one_runtime_transition() {
     assert_eq!(first.state, EnsureProjectState::Ready);
     assert_eq!(second.state, EnsureProjectState::Ready);
     assert_eq!(start_count.load(Ordering::SeqCst), 1);
-    assert_eq!(manager.registry.lock().await.instances.len(), 1);
+    assert_eq!(
+        manager.publication.registry().lock().await.instances.len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -4577,7 +4637,7 @@ path = "ready"
         .prepublication_stop_plan(
             test_instance_id(),
             &config,
-            manager.domain_index.snapshot(),
+            manager.publication.domain_index().snapshot(),
             &HashMap::new(),
             None,
             PrepublicationStopOptions {
@@ -4687,7 +4747,7 @@ type = "postgres"
         .prepublication_stop_plan(
             test_instance_id(),
             &next_config,
-            manager.domain_index.snapshot(),
+            manager.publication.domain_index().snapshot(),
             &HashMap::new(),
             None,
             PrepublicationStopOptions {
@@ -4796,7 +4856,7 @@ async fn same_name_instances_keep_runtime_routing_instance_scoped() {
         .prepublication_stop_plan(
             second_instance,
             &second_config,
-            manager.domain_index.snapshot(),
+            manager.publication.domain_index().snapshot(),
             &HashMap::new(),
             None,
             PrepublicationStopOptions {
@@ -5050,7 +5110,8 @@ async fn project_list_does_not_wait_for_another_services_controller_operation() 
     let other_path = other_path.canonicalize().unwrap();
     let discovery = Registry::discover(other_path.clone()).await.unwrap();
     let other_instance = manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .register_project(discovery, Some("other".to_owned()))

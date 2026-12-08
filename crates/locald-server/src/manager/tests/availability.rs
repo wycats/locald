@@ -621,7 +621,8 @@ async fn startup_revalidates_an_expired_live_owner_without_crossing_pause() {
     let (manager, instance_id, availability_data_dir) =
         availability_manager(dir.path(), &project_path, "startup-owner-revalidation").await;
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("seed completed migration authority");
@@ -708,7 +709,7 @@ async fn due_retry_dispatch_preserves_unrelated_live_owner_for_revalidation() {
     .await;
     std::fs::create_dir_all(&owner_path).expect("create live-owner project");
     let owner_instance = {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let instance_id = registry
             .register_project(
                 Registry::discover(
@@ -723,7 +724,8 @@ async fn due_retry_dispatch_preserves_unrelated_live_owner_for_revalidation() {
         instance_id
     };
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
         .await
         .expect("seed completed migration authority");
@@ -829,7 +831,8 @@ async fn due_retry_dispatch_revalidates_its_own_live_owner_before_convergence() 
     )
     .await;
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
         .await
         .expect("seed completed migration authority");
@@ -944,7 +947,8 @@ async fn failed_owner_revalidation_does_not_defer_an_unrelated_due_retry() {
     .expect("create isolated owner-revalidation manager");
     manager.set_host_syncer(MockHostSetWriter::noop());
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
         .await
         .expect("seed completed migration authority");
@@ -1025,7 +1029,7 @@ async fn queued_retry_deadline_stays_withheld_through_global_sweep() {
     .await;
     std::fs::create_dir_all(&second_path).expect("create second retry project");
     let second_instance = {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let instance_id = registry
             .register_project(
                 Registry::discover(
@@ -1257,10 +1261,19 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         .recover_and_migrate_lifecycle_state()
         .await
         .expect("retain unresolved v1 lifecycle evidence");
-    assert!(manager.registry.lock().await.instances.is_empty());
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
+    assert!(
+        manager
+            .publication
+            .registry()
             .lock()
             .await
             .unresolved_legacy
@@ -1307,7 +1320,7 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         "deferred-v1.localhost",
         &["web"],
     );
-    let catalog_base = manager.registry.lock().await.clone();
+    let catalog_base = manager.publication.registry().lock().await.clone();
     let mut catalog_target = catalog_base.clone();
     let discovery = Registry::discover(project_path.clone())
         .await
@@ -1391,7 +1404,8 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
     );
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -1498,7 +1512,8 @@ async fn remove_project_retires_authoritative_availability() {
     );
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -2694,7 +2709,8 @@ async fn due_retry_does_not_skip_unrelated_stop_convergence() {
             .await
             .expect("discover stop project");
     let stop_instance = manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .register_project(stop_discovery, Some("stop-project".to_owned()))
@@ -4018,7 +4034,8 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
         .expect("persist missing retry demand");
     std::fs::remove_dir_all(&project_path).expect("remove missing retry project");
     manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .instances
@@ -4777,7 +4794,7 @@ async fn availability_convergence_pause_is_not_blocked_by_unrelated_startup() {
             .await
             .expect("discover slow-start project");
     let second_id = {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let second_id = registry
             .register_project(second_discovery, Some("slow-start".to_owned()))
             .expect("register slow-start project");
@@ -4939,7 +4956,7 @@ async fn availability_convergence_move_stops_stale_path_by_instance() {
     std::fs::rename(&old_path, &new_path).expect("move project directory");
     let canonical_new = std::fs::canonicalize(&new_path).expect("canonical moved path");
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let record = registry
             .instances
             .get_mut(&instance_id)
@@ -4986,7 +5003,7 @@ async fn availability_convergence_remove_moved_instance_stops_stale_path_runtime
     std::fs::rename(&old_path, &new_path).expect("move removable project directory");
     let canonical_new = std::fs::canonicalize(&new_path).expect("canonical removable moved path");
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let record = registry
             .instances
             .get_mut(&instance_id)
@@ -5013,7 +5030,8 @@ async fn availability_convergence_remove_moved_instance_stops_stale_path_runtime
     );
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -5057,7 +5075,8 @@ async fn availability_convergence_stale_start_cannot_reregister_removed_instance
     assert!(format!("{error:#}").contains("no active path"));
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -5085,7 +5104,7 @@ async fn availability_convergence_missing_instance_cannot_stop_reused_path() {
         .expect("pause missing instance");
 
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let original = registry
             .instances
             .get(&missing_id)
@@ -5953,7 +5972,7 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
         .parse()
         .expect("valid removed project domain");
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let mut candidate = registry.clone();
         candidate
             .replace_domain_claims(
@@ -5969,7 +5988,10 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
             .commit_candidate(candidate)
             .await
             .expect("persist removed project domain");
-        manager.domain_index.store(registry.domain_index().clone());
+        manager
+            .publication
+            .domain_index()
+            .store(registry.domain_index().clone());
     }
     let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
         .await
@@ -6028,7 +6050,15 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
         .expect("reconcile fresh manager state");
     fresh.restore_policy_owned_projects(restore_plan).await;
 
-    assert!(fresh.registry.lock().await.instances.is_empty());
+    assert!(
+        fresh
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
     assert!(fresh.services.lock().await.is_empty());
     assert!(
         fresh
@@ -6207,7 +6237,7 @@ command = "unused-by-inspect"
         availability_manager(dir.path(), &project_path, "agent-inspect").await;
     manager.set_https_port(Some(8443)).await;
     let domain_index = {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         registry
             .replace_domain_claims(
                 instance_id,
@@ -6223,7 +6253,7 @@ command = "unused-by-inspect"
         registry.save().await.expect("persist agent inspect domain");
         registry.domain_index().clone()
     };
-    manager.domain_index.store(domain_index);
+    manager.publication.domain_index().store(domain_index);
     let context = test_agent_context(&project_path, "inspect conversation");
 
     let status = manager
@@ -6244,7 +6274,8 @@ command = "unused-by-inspect"
     assert_eq!(status.urls, vec!["https://agent-inspect.localhost:8443"]);
     assert_eq!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .agent_binding(&context.conversation),

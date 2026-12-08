@@ -101,7 +101,8 @@ impl ProcessManager {
 
     pub(super) async fn mark_catalog_projects_unverified(&self) {
         let ids = self
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -155,7 +156,8 @@ impl ProcessManager {
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
         let record = self
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -230,16 +232,22 @@ impl ProcessManager {
             .await?;
 
         let _attachments = self.attachment_transition_lock.lock().await;
-        let _publication = self.lifecycle_publication_lock.lock().await;
+        let publication = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
         anyhow::ensure!(
-            self.registry.lock().await.instances.get(&instance_id) == Some(&record),
+            self.publication
+                .registry()
+                .lock()
+                .await
+                .instances
+                .get(&instance_id)
+                == Some(&record),
             "project catalog changed during verification; retry with its current identity"
         );
         self.ensure_previous_runtime_recovered(instance_id).await?;
         if let Some(discovery) = restored_locator {
-            let catalog_base = self.registry.lock().await.clone();
+            let catalog_base = self.publication.registry().lock().await.clone();
             let mut catalog_target = catalog_base.clone();
             catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
             let attachments = self.attachments.lock().await.snapshot();
@@ -250,7 +258,7 @@ impl ProcessManager {
                 Vec::new(),
                 AttachmentTransactionImages::new(attachments.clone(), attachments),
             )?;
-            self.create_and_apply_lifecycle_transaction_locked(&transaction)
+            self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
                 .await?;
         }
         self.publisher_authority
@@ -282,7 +290,7 @@ impl ProcessManager {
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
         let record = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             registry.instances.get(&instance_id).cloned()
         };
         let Some(record) = record else {
@@ -323,15 +331,21 @@ impl ProcessManager {
         }
         let discovery = self.discover_config_project(path.clone()).await?;
         let _attachments = self.attachment_transition_lock.lock().await;
-        let _publication = self.lifecycle_publication_lock.lock().await;
+        let publication = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
         anyhow::ensure!(
-            self.registry.lock().await.instances.get(&instance_id) == Some(&record),
+            self.publication
+                .registry()
+                .lock()
+                .await
+                .instances
+                .get(&instance_id)
+                == Some(&record),
             "project catalog changed during missing-checkout restoration; retry with its current identity"
         );
         self.ensure_previous_runtime_recovered(instance_id).await?;
-        let catalog_base = self.registry.lock().await.clone();
+        let catalog_base = self.publication.registry().lock().await.clone();
         let mut catalog_target = catalog_base.clone();
         catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
         let attachments = self.attachments.lock().await.snapshot();
@@ -342,7 +356,7 @@ impl ProcessManager {
             Vec::new(),
             AttachmentTransactionImages::new(attachments.clone(), attachments),
         )?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
             .await?;
         Ok(Some(path))
     }

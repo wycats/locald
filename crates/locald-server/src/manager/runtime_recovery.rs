@@ -158,10 +158,10 @@ impl ProcessManager {
     ) -> Result<()> {
         self.ensure_accepting_lifecycle_requests()?;
         let _attachments = self.attachment_transition_lock.lock().await;
-        let _publication = self.lifecycle_publication_lock.lock().await;
+        let publication = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
-        let catalog = self.registry.lock().await.clone();
+        let catalog = self.publication.registry().lock().await.clone();
         anyhow::ensure!(
             catalog.instances.contains_key(&instance),
             "project was removed during attachment revalidation"
@@ -206,7 +206,7 @@ impl ProcessManager {
             vec![prepared],
             AttachmentTransactionImages::new(snapshot.clone(), snapshot),
         )?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
             .await
     }
 
@@ -223,7 +223,7 @@ impl ProcessManager {
             return Ok(RuntimeRestorePlan);
         }
         let previous = self.state_manager.load().await?;
-        let catalog = self.registry.lock().await.clone();
+        let catalog = self.publication.registry().lock().await.clone();
         let generated = catalog
             .instances
             .keys()
@@ -257,7 +257,7 @@ impl ProcessManager {
         // Include newly registered instances that reuse an unresolved locator.
         // Classification never canonicalizes a potentially unavailable checkout.
         let paths = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             let mut paths = BTreeSet::new();
             if let Some(record) = registry.instances.get(&instance) {
                 paths.insert(record.last_known_path.clone());
@@ -1015,7 +1015,7 @@ mod tests {
             .await
             .unwrap();
         manager.prepare_previous_runtime_recovery().await.unwrap();
-        let instance = register(&mut *manager.registry.lock().await, &path);
+        let instance = register(&mut *manager.publication.registry().lock().await, &path);
         assert!(manager.previous_runtime_pending(instance).await);
         assert!(
             manager

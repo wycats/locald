@@ -1301,7 +1301,10 @@ pub(super) fn encode_v5_catalog(catalog: &Registry) -> Vec<u8> {
 }
 
 pub(super) async fn downgrade_catalog_publication_journal_to_v3(manager: &ProcessManager) {
-    let journal_path = manager.catalog_publication_journal.journal_path();
+    let journal_path = manager
+        .publication
+        .catalog_publication_journal()
+        .journal_path();
     let content = tokio::fs::read(journal_path)
         .await
         .expect("read catalog publication journal fixture");
@@ -1551,7 +1554,8 @@ pub(super) async fn journal_transaction_at_phase(
     target_phase: LifecycleTransactionPhase,
 ) -> LifecycleTransaction {
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .create(transaction)
         .await
         .expect("create lifecycle transaction fixture");
@@ -1559,19 +1563,27 @@ pub(super) async fn journal_transaction_at_phase(
     while phase != target_phase {
         let next = phase.next().expect("target phase follows prepared");
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .advance(transaction.id(), phase, next)
             .await
             .expect("advance lifecycle transaction fixture");
         phase = next;
     }
     let mut loaded = manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .load()
         .await
         .expect("load lifecycle transaction fixture")
         .expect("lifecycle transaction fixture exists");
-    let catalog_path = manager.registry.lock().await.storage_path().to_path_buf();
+    let catalog_path = manager
+        .publication
+        .registry()
+        .lock()
+        .await
+        .storage_path()
+        .to_path_buf();
     loaded.normalize_catalog_storage_path(&catalog_path);
     loaded
 }
@@ -1788,7 +1800,7 @@ pub(super) async fn unregistered_replacement_fixture(
     )
     .await
     .expect("discover replacement worktree");
-    let mut probe_catalog = manager.registry.lock().await.clone();
+    let mut probe_catalog = manager.publication.registry().lock().await.clone();
     let replacement_instance = probe_catalog
         .register_project(replacement_discovery, Some("replacement".to_owned()))
         .expect("derive replacement instance identity");
@@ -1986,7 +1998,7 @@ pub(super) fn install_test_claim_for_instance(
     domain: &str,
     service_name: &str,
 ) {
-    let current = manager.domain_index.snapshot();
+    let current = manager.publication.domain_index().snapshot();
     let replacement = current
         .replacing_instance(
             instance_id,
@@ -1997,11 +2009,11 @@ pub(super) fn install_test_claim_for_instance(
             )],
         )
         .expect("install test claim");
-    manager.domain_index.store(replacement);
+    manager.publication.domain_index().store(replacement);
 }
 
 pub(super) fn install_legacy_test_claim(manager: &ProcessManager, domain: &str) {
-    let current = manager.domain_index.snapshot();
+    let current = manager.publication.domain_index().snapshot();
     let replacement = current
         .replacing_instance(
             test_instance_id(),
@@ -2011,7 +2023,7 @@ pub(super) fn install_legacy_test_claim(manager: &ProcessManager, domain: &str) 
             )],
         )
         .expect("install legacy test claim");
-    manager.domain_index.store(replacement);
+    manager.publication.domain_index().store(replacement);
 }
 
 pub(super) fn test_config_with_domain(name: &str, domain: &str) -> LocaldConfig {
@@ -2128,7 +2140,7 @@ pub(super) async fn projected_reuse_plan(
         .prepublication_stop_plan(
             test_instance_id(),
             config,
-            manager.domain_index.snapshot(),
+            manager.publication.domain_index().snapshot(),
             &HashMap::new(),
             None,
             PrepublicationStopOptions {
