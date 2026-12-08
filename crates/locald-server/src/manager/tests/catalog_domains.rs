@@ -152,7 +152,7 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
         .next()
         .expect("publication fixture instance");
     let project_path = catalog_base.instances[&instance_id].last_known_path.clone();
-    let mut availability = AvailabilityStore::load(&manager.availability_data_dir, instance_id)
+    let mut availability = AvailabilityStore::load(manager.availability.data_dir(), instance_id)
         .await
         .expect("load presence reconciliation availability");
     availability
@@ -1213,9 +1213,10 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
             None,
         )
         .expect("create paired recovery manager");
-        let mut availability = AvailabilityStore::load(&manager.availability_data_dir, instance_id)
-            .await
-            .expect("load paired recovery availability");
+        let mut availability =
+            AvailabilityStore::load(manager.availability.data_dir(), instance_id)
+                .await
+                .expect("load paired recovery availability");
         availability
             .apply_batch(
                 &AvailabilityBatch::new(SystemTime::now())
@@ -3166,7 +3167,8 @@ async fn new_attachment_resumes_a_service_stop_while_owner_renewal_preserves_it(
     );
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(
@@ -3198,7 +3200,8 @@ async fn new_attachment_resumes_a_service_stop_while_owner_renewal_preserves_it(
     );
     assert!(
         !manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(
@@ -5114,7 +5117,8 @@ domain = "reload.localhost"
     let host_sync_calls = Arc::new(StdMutex::new(Vec::new()));
     manager.set_host_syncer(MockHostSetWriter::recording(host_sync_calls.clone()));
     manager
-        .service_stop_suppressions
+        .availability
+        .service_stop_suppressions()
         .lock()
         .await
         .insert(test_service_key(instance_id, "reload:a"));
@@ -5159,7 +5163,8 @@ domain = "reload.localhost"
     drop(services);
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(instance_id, "reload:a")),

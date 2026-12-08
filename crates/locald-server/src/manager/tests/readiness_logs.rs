@@ -83,7 +83,8 @@ async fn repeated_attempt_generation_attributes_late_readiness_to_a_reused_runti
     };
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)

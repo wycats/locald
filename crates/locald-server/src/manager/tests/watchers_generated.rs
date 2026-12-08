@@ -26,7 +26,8 @@ async fn pending_initial_availability_defers_reload_and_start_authorization() {
         &["web"],
     );
     manager
-        .pending_initial_availability
+        .availability
+        .pending_initial()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(instance_id);
@@ -1932,7 +1933,7 @@ project_path = "runtime.locald.json"
     assert_ne!(other_key.instance(), instance_id);
     let other_config = manager.services.lock().await[&key].service_config.clone();
     let other_generated = crate::generated_files::materialize(
-        &manager.availability_data_dir,
+        manager.availability.data_dir(),
         &other_root,
         &other_key,
         &other_config,
@@ -2169,7 +2170,8 @@ RUNTIME_CONFIG = "${services.api.worker.generated.runtime.path}"
     );
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&key),
@@ -3013,7 +3015,7 @@ project_path = "config/runtime.locald.json"
     let manager = unregistered_availability_manager(dir.path());
     let key = ServiceKey::new(test_instance_id(), "worker");
     let _generated = crate::generated_files::materialize(
-        &manager.availability_data_dir,
+        manager.availability.data_dir(),
         &project_path,
         &key,
         &config,
@@ -3053,7 +3055,7 @@ project_path = "config/runtime.locald.json"
     );
     assert!(!target.exists());
     crate::generated_files::prepare_for_materialization(
-        &manager.availability_data_dir,
+        manager.availability.data_dir(),
         &project_path,
         &key,
         &config,

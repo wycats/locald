@@ -1079,7 +1079,8 @@ async fn startup_hydrates_all_failed_retries_before_restoring_any_runtime() {
 
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&failed_instance)
@@ -1143,7 +1144,11 @@ async fn removed_service_retires_its_stop_override_after_publication() {
         .await
         .expect("publish stopped service removal");
     {
-        let suppressions = manager.service_stop_suppressions.lock().await;
+        let suppressions = manager
+            .availability
+            .service_stop_suppressions()
+            .lock()
+            .await;
         assert!(!suppressions.contains(&test_service_key(instance_id, "removed-service-stop:web")));
         assert!(suppressions.contains(&test_service_key(
             instance_id,
@@ -1245,7 +1250,11 @@ async fn service_start_route_resumes_only_the_selected_stopped_service() {
             .is_none(),
         "starting web must preserve worker's independent stop override"
     );
-    let suppressions = manager.service_stop_suppressions.lock().await;
+    let suppressions = manager
+        .availability
+        .service_stop_suppressions()
+        .lock()
+        .await;
     assert!(!suppressions.contains(&test_service_key(
         instance_id,
         "selective-service-start:web"
@@ -1362,7 +1371,11 @@ PATH = "/usr/bin:/bin"
             .is_none(),
         "an unrelated stopped service remains suppressed"
     );
-    let suppressions = manager.service_stop_suppressions.lock().await;
+    let suppressions = manager
+        .availability
+        .service_stop_suppressions()
+        .lock()
+        .await;
     assert!(!suppressions.contains(&test_service_key(
         instance_id,
         "dependency-service-start:db"
@@ -1440,7 +1453,8 @@ async fn remove_clears_service_stop_before_stable_identity_reregistration() {
         .expect("remove project");
     assert!(
         !manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .iter()
@@ -1699,7 +1713,8 @@ async fn targeted_service_start_retains_an_unrelated_service_failure() {
         .expect("seed unrelated service failure");
     manager.record_availability_retry_failure(instance_id);
     let retry_before_targeted_start = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned")[&instance_id];
 
@@ -1719,7 +1734,8 @@ async fn targeted_service_start_retains_an_unrelated_service_failure() {
     );
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")[&instance_id],
         retry_before_targeted_start,
