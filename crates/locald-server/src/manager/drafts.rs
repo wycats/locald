@@ -1,4 +1,5 @@
-use super::{ConfigLoader, EnsureProjectIntent, ProcessManager, Registry, ServiceRuntime};
+use super::project_commands::EnsureProjectIntent;
+use super::{ConfigLoader, ProcessManager, Registry, ServiceRuntime};
 use anyhow::{Context, Result, ensure};
 use locald_core::{attachments::DraftInfo, config::LocaldConfig, ipc::EnsureProjectResult};
 use std::{
