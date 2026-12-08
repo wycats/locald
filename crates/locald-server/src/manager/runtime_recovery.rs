@@ -157,7 +157,7 @@ impl ProcessManager {
         instance: ProjectInstanceId,
     ) -> Result<()> {
         self.ensure_accepting_lifecycle_requests()?;
-        let _attachments = self.attachment_transition_lock.lock().await;
+        let _attachments = self.attachments.lock_transition().await;
         let publication = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
@@ -167,7 +167,7 @@ impl ProcessManager {
             "project was removed during attachment revalidation"
         );
         let effective_at = self.availability.now();
-        let snapshot = self.attachments.lock().await.snapshot();
+        let snapshot = self.attachments.snapshot().await;
         let mut live_demands = BTreeSet::new();
         for evidence in
             snapshot.owned_compatibility_evidence_at(instance, effective_at, Self::legacy_pid_alive)
@@ -1056,7 +1056,7 @@ mod tests {
             }
             attachments.set_instance_owner(&pending_path, ids[0]);
         }
-        let before = manager.attachments.lock().await.snapshot();
+        let before = manager.attachments.snapshot().await;
         manager.reconcile_legacy_attachment_owners().await.unwrap();
         assert!(
             manager
@@ -1064,7 +1064,7 @@ mod tests {
                 .await
                 .is_empty()
         );
-        assert_eq!(manager.attachments.lock().await.snapshot(), before);
+        assert_eq!(manager.attachments.snapshot().await, before);
     }
 
     #[tokio::test]

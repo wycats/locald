@@ -1483,7 +1483,7 @@ impl ProcessManager {
             // following lifecycle operation adds the caller's demand. A
             // deferred legacy project receives its already-planned policy,
             // live demands, and pause in this same transaction.
-            let attachment_base = self.attachments.lock().await.snapshot();
+            let attachment_base = self.attachments.snapshot().await;
             let target = CataloguedLifecycleTarget {
                 instance_id,
                 path: path.to_path_buf(),
