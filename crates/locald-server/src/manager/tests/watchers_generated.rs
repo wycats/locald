@@ -2863,7 +2863,7 @@ project_path = "config/runtime.locald.json"
                 };
                 controller.clone()
             };
-            let mut named_guards = Some(manager.listener_runtimes.lock().await);
+            let mut named_guards = Some(manager.publisher.listener_runtimes().lock().await);
             let named_port = named_guards.as_ref().expect("held listener map")[&key]
                 .bindings
                 .listener_port("chat")
