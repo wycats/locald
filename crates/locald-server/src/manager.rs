@@ -3,6 +3,7 @@
 mod drafts;
 mod log_hub;
 mod project_verification;
+mod publication_store;
 mod runtime_recovery;
 #[cfg(test)]
 mod test_hooks;
@@ -11,6 +12,11 @@ pub(crate) use log_hub::InstanceLogEntry;
 #[cfg(test)]
 use log_hub::LogBuffer;
 use log_hub::LogHub;
+pub use publication_store::HostSetWriter;
+use publication_store::{
+    CatalogPublicationOutcome, CompleteHostSetSyncFailure, PublicationContext, PublicationGuard,
+    PublicationStore, catalog_publication_outcome,
+};
 #[cfg(test)]
 use test_hooks::{ConfigPublicationHook, HookPoint, TestCounter, TestHooks};
 use watch_cleanup::{GENERATED_FILE_CLEANUP_WARNING, WatchAndCleanup};
@@ -26,10 +32,11 @@ enum EnsureProjectIntent {
     KeepAvailable,
 }
 use crate::agent_context::resolve_agent_workspace;
+#[cfg(test)]
 use crate::catalog_publication::{
-    CatalogPublicationJournal, CatalogPublicationPhase, CatalogPublicationTransaction,
-    catalog_schema_version, ensure_v5_backup, ensure_v5_recovery_backup, host_set_for_catalog,
+    CatalogPublicationPhase, CatalogPublicationTransaction, host_set_for_catalog,
 };
+use crate::catalog_publication::{catalog_schema_version, ensure_v5_recovery_backup};
 use crate::config_loader::ConfigLoader;
 use crate::generated_files::{
     GeneratedFileSet, PreparedGeneratedFileSet, retained_generated_file_set,
@@ -40,9 +47,8 @@ use crate::lifecycle_migration::{
     plan_project_lifecycle_migration,
 };
 use crate::lifecycle_transaction::{
-    AttachmentTransactionImages, CatalogTransactionImages, LegacyV1File, LifecycleJournal,
-    LifecycleTransaction, LifecycleTransactionKind, LifecycleTransactionPhase,
-    validate_attachment_authority,
+    AttachmentTransactionImages, CatalogTransactionImages, LegacyV1File, LifecycleTransaction,
+    LifecycleTransactionKind, LifecycleTransactionPhase, validate_attachment_authority,
 };
 use crate::plugins;
 use crate::port_allocator::{PortAllocator, PortGuard};
@@ -89,6 +95,7 @@ use locald_core::{
     SharedDomainIndex, SystemClock, availability_path, sanitize_project_name_for_dns,
     sanitize_service_name_for_dns,
 };
+#[cfg(test)]
 use locald_hosts::HostSet;
 use locald_publisher_protocol as publisher_protocol;
 #[cfg(test)]
@@ -327,116 +334,10 @@ struct DaemonShuttingDown;
 #[error("availability transitions cannot be nested")]
 struct ReentrantAvailabilityTransition;
 
-#[async_trait::async_trait]
-pub trait HostSetWriter: Send + Sync + 'static {
-    async fn replace_complete(&self, hosts: HostSet) -> Result<()>;
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("complete hosts synchronization failed")]
-struct CompleteHostSetSyncFailure;
-
-struct DefaultHostSetWriter;
-
-#[async_trait::async_trait]
-impl HostSetWriter for DefaultHostSetWriter {
-    async fn replace_complete(&self, hosts: HostSet) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            return crate::helper_client::sync_hosts(hosts.as_strings()).await;
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let shim_path = match locald_utils::shim::find_privileged()? {
-                Some(path) => path,
-                None => {
-                    anyhow::bail!(
-                        "locald-shim is not installed or not setuid root. Run `sudo locald admin setup` to configure it."
-                    );
-                }
-            };
-
-            info!("Auto-syncing hosts using {}", shim_path.display());
-
-            let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let mut command = locald_utils::shim::tokio_command(&shim_path);
-                command
-                    .arg("admin")
-                    .arg("sync-hosts")
-                    .args(hosts.iter())
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                let child = locald_utils::process_spawn::ProcessSpawnBarrier::global()
-                    .spawn_tokio_command(&mut command)?;
-                child.wait_with_output().await
-            })
-            .await??;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stderr = stderr.trim();
-                if stderr.is_empty() {
-                    anyhow::bail!("Failed to sync hosts");
-                }
-                anyhow::bail!("Failed to sync hosts: {}", stderr);
-            }
-
-            return Ok(());
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = hosts;
-            anyhow::bail!(
-                "standard-mode hosts publication is unsupported on this platform; use explicit sandbox mode"
-            );
-        }
-    }
-}
-
-struct SandboxHostSetWriter;
-
-#[async_trait::async_trait]
-impl HostSetWriter for SandboxHostSetWriter {
-    async fn replace_complete(&self, _hosts: HostSet) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl fmt::Debug for dyn HostSetWriter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HostSetWriter")
-    }
-}
-
 struct TaskGuard(tokio::task::JoinHandle<()>);
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-#[derive(Clone, Debug)]
-struct ConcurrencyGuard {
-    lock: Arc<Mutex<()>>,
-}
-
-impl ConcurrencyGuard {
-    fn new() -> Self {
-        Self {
-            lock: Arc::new(Mutex::new(())),
-        }
-    }
-
-    async fn run<F, Fut>(&self, f: F) -> Result<()>
-    where
-        F: Fn() -> Fut + Send + Sync,
-        Fut: std::future::Future<Output = Result<()>> + Send,
-    {
-        let _guard = self.lock.lock().await;
-        f().await
     }
 }
 
@@ -640,16 +541,6 @@ impl LifecycleTargetResolution {
 struct PendingInitialAvailabilityGuard {
     instance_id: ProjectInstanceId,
     pending: Arc<StdMutex<HashSet<ProjectInstanceId>>>,
-}
-
-struct AtomicPublicationInFlightGuard {
-    flag: Arc<AtomicBool>,
-}
-
-impl Drop for AtomicPublicationInFlightGuard {
-    fn drop(&mut self) {
-        self.flag.store(false, AtomicOrdering::Release);
-    }
 }
 
 struct ConfigApplyOutcome {
@@ -927,21 +818,6 @@ struct PublisherAcquisitionOperation {
 /// deliberately disable routing while the in-memory registry still contains
 /// that target. Callers must therefore consume this explicit outcome instead
 /// of reconstructing publication authority from registry equality.
-struct CatalogPublicationOutcome {
-    completion: Result<()>,
-    published_domain_index: Option<DomainIndex>,
-}
-
-impl CatalogPublicationOutcome {
-    fn into_result(self) -> Result<()> {
-        self.completion
-    }
-
-    fn into_parts(self) -> (Result<()>, Option<DomainIndex>) {
-        (self.completion, self.published_domain_index)
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ConfigApplyOptions<'a> {
     start_services: bool,
@@ -1124,22 +1000,15 @@ pub struct ProcessManager {
     proxy_ports: Arc<Mutex<(Option<u16>, Option<u16>)>>, // (http, https)
     proxy_ports_changed: Arc<Notify>,
     watch_cleanup: WatchAndCleanup,
-    registry: Arc<Mutex<Registry>>,
-    domain_index: SharedDomainIndex,
+    publication: PublicationStore,
     publisher_authority: PublisherAuthority,
     publisher_begin_operations: PublisherBeginOperations,
     publisher_transition_lock: Arc<Mutex<()>>,
     attachments: Arc<Mutex<AttachmentStore>>,
     attachment_transition_lock: Arc<Mutex<()>>,
-    lifecycle_publication_lock: Arc<Mutex<()>>,
-    lifecycle_recovery_required: Arc<AtomicBool>,
-    catalog_publication_recovery_required: Arc<AtomicBool>,
-    catalog_publication_in_flight: Arc<AtomicBool>,
     pending_initial_availability: Arc<StdMutex<HashSet<ProjectInstanceId>>>,
     health_monitor: HealthMonitor,
     factories: Vec<Arc<dyn ServiceFactory>>,
-    hosts_sync_guard: ConcurrencyGuard,
-    host_set_writer: Arc<dyn HostSetWriter>,
     port_allocator: PortAllocator,
     config_transition_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     availability_coordinators: Arc<Mutex<HashMap<ProjectInstanceId, Arc<AvailabilityCoordinator>>>>,
@@ -1157,8 +1026,6 @@ pub struct ProcessManager {
     draft_operations: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     availability_data_dir: PathBuf,
     availability_clock: SharedAvailabilityClock,
-    lifecycle_journal: LifecycleJournal,
-    catalog_publication_journal: CatalogPublicationJournal,
     runtime_projection_lock: Arc<RwLock<()>>,
     project_verification: Arc<project_verification::ProjectVerification>,
     checkout_inspection_slots: Arc<tokio::sync::Semaphore>,
@@ -1173,38 +1040,6 @@ pub struct ProcessManager {
     shutting_down: Arc<AtomicBool>,
     #[cfg(test)]
     test_hooks: Arc<TestHooks>,
-}
-
-async fn load_durable_catalog_image(path: &Path) -> Result<Option<Registry>> {
-    let metadata = match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => metadata,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(source).with_context(|| {
-                format!("failed to inspect durable catalog `{}`", path.display())
-            });
-        }
-    };
-    anyhow::ensure!(
-        metadata.file_type().is_file(),
-        "durable catalog `{}` is not a regular file",
-        path.display()
-    );
-    let parent = path.parent().with_context(|| {
-        format!(
-            "durable catalog `{}` has no parent directory",
-            path.display()
-        )
-    })?;
-    let mut paths = locald_core::CatalogPaths::for_data_dir(parent);
-    paths.catalog = path.to_path_buf();
-    // Recovery compares logical catalog images. Decode supported predecessor
-    // schemas through the same non-publishing migration path used at startup,
-    // so an interrupted upgrade does not introduce a third durable image.
-    let catalog = Registry::load_from_paths_for_lifecycle_recovery(paths, false)
-        .await
-        .with_context(|| format!("failed to load durable catalog `{}`", path.display()))?;
-    Ok(Some(catalog))
 }
 
 impl ProcessManager {
@@ -1557,7 +1392,8 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
     ) -> AvailabilityRuntimeIdentity {
         let configuration_revision = self
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .configuration_revision(instance_id);
@@ -1935,20 +1771,17 @@ impl ProcessManager {
         }
     }
 
+    fn publication_context(&self) -> PublicationContext<'_> {
+        PublicationContext {
+            publisher_authority: &self.publisher_authority,
+            publisher_transition_lock: &self.publisher_transition_lock,
+            #[cfg(test)]
+            test_hooks: &self.test_hooks,
+        }
+    }
+
     fn ensure_lifecycle_publication_available(&self) -> Result<()> {
-        anyhow::ensure!(
-            !self
-                .lifecycle_recovery_required
-                .load(AtomicOrdering::Acquire),
-            "lifecycle state requires daemon restart so the active transaction can be recovered before more lifecycle changes"
-        );
-        anyhow::ensure!(
-            !self
-                .catalog_publication_recovery_required
-                .load(AtomicOrdering::Acquire),
-            "catalog and domain state require daemon restart so the active publication can be recovered before more lifecycle changes"
-        );
-        Ok(())
+        self.publication.ensure_lifecycle_publication_available()
     }
 
     /// Admit one availability transition and drain it before teardown.
@@ -2078,25 +1911,14 @@ impl ProcessManager {
         let proxy_ports = Arc::new(Mutex::new((None, None)));
         let proxy_ports_changed = Arc::new(Notify::new());
 
-        let (domain_index, publisher_authority, catalog_publication_journal) = {
-            let registry_snapshot = registry
-                .try_lock()
-                .context("project identity catalog is busy during manager initialization")?;
-            (
-                SharedDomainIndex::new(registry_snapshot.domain_index().clone()),
-                PublisherAuthority::new(&registry_snapshot)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))
-                    .context("failed to initialize published endpoint authority")?,
-                CatalogPublicationJournal::for_catalog_path(registry_snapshot.storage_path())
-                    .context("failed to initialize catalog publication journal")?,
-            )
-        };
+        let (publication, publisher_authority) =
+            PublicationStore::new(registry, &availability_data_dir)?;
 
         let health_monitor = HealthMonitor::new(
             services.clone(),
             event_tx.clone(),
             proxy_ports.clone(),
-            domain_index.clone(),
+            publication.domain_index().clone(),
         );
 
         let runtime = Arc::new(Runtime::new(notify_socket_path));
@@ -2109,7 +1931,6 @@ impl ProcessManager {
             )),
         ];
 
-        let lifecycle_journal = LifecycleJournal::at(&availability_data_dir);
         Ok(Self {
             services,
             listener_runtimes: Arc::new(Mutex::new(HashMap::new())),
@@ -2120,22 +1941,15 @@ impl ProcessManager {
             proxy_ports,
             proxy_ports_changed,
             watch_cleanup: WatchAndCleanup::new(),
-            registry,
-            domain_index,
+            publication,
             publisher_authority,
             publisher_begin_operations: PublisherBeginOperations::new(),
             publisher_transition_lock: Arc::new(Mutex::new(())),
             attachments,
             attachment_transition_lock: Arc::new(Mutex::new(())),
-            lifecycle_publication_lock: Arc::new(Mutex::new(())),
-            lifecycle_recovery_required: Arc::new(AtomicBool::new(false)),
-            catalog_publication_recovery_required: Arc::new(AtomicBool::new(false)),
-            catalog_publication_in_flight: Arc::new(AtomicBool::new(false)),
             pending_initial_availability: Arc::new(StdMutex::new(HashSet::new())),
             health_monitor,
             factories,
-            hosts_sync_guard: ConcurrencyGuard::new(),
-            host_set_writer: Arc::new(DefaultHostSetWriter),
             port_allocator: PortAllocator::new(),
             config_transition_locks: Arc::new(Mutex::new(HashMap::new())),
             availability_coordinators: Arc::new(Mutex::new(HashMap::new())),
@@ -2149,8 +1963,6 @@ impl ProcessManager {
             draft_operations: Arc::new(Mutex::new(HashMap::new())),
             availability_data_dir,
             availability_clock,
-            lifecycle_journal,
-            catalog_publication_journal,
             runtime_projection_lock: Arc::new(RwLock::new(())),
             project_verification: Arc::new(project_verification::ProjectVerification::default()),
             checkout_inspection_slots: project_verification::inspection_slots(),
@@ -2170,7 +1982,7 @@ impl ProcessManager {
 
     #[cfg(test)]
     pub fn set_host_set_writer(&mut self, writer: Arc<dyn HostSetWriter>) {
-        self.host_set_writer = writer;
+        self.publication.set_host_set_writer(writer);
     }
 
     #[cfg(test)]
@@ -2204,7 +2016,7 @@ impl ProcessManager {
     }
 
     pub(crate) fn use_sandbox_host_set_writer(&mut self) {
-        self.host_set_writer = Arc::new(SandboxHostSetWriter);
+        self.publication.use_sandbox_host_set_writer();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2525,7 +2337,7 @@ impl ProcessManager {
         &self,
         advertised_https_port: Option<u16>,
     ) -> Result<()> {
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         match advertised_https_port {
             Some(port) => registry
                 .validate_published_origins_for_https_port(port)
@@ -2549,30 +2361,19 @@ impl ProcessManager {
     /// Return a cloneable domain-ownership snapshot handle for routing and TLS.
     #[must_use]
     pub fn domain_index(&self) -> SharedDomainIndex {
-        self.domain_index.clone()
+        self.publication.domain_index().clone()
     }
 
     /// Return the authoritative exact hostnames that require hosts-file mappings.
     #[must_use]
     pub fn hosts_domains(&self) -> Vec<String> {
-        self.hosts_domain_names()
-            .into_iter()
-            .map(|domain| domain.to_string())
-            .collect()
+        self.publication.hosts_domains()
     }
 
     /// Return validated exact names for a privileged hosts-file writer.
     #[must_use]
     pub fn hosts_domain_names(&self) -> Vec<DomainName> {
-        let index = self.domain_index.snapshot();
-        #[cfg(target_os = "macos")]
-        {
-            index.macos_hosts_domain_names()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            index.hosts_domain_names()
-        }
+        self.publication.hosts_domain_names()
     }
 
     fn build_domain_claims(
@@ -3170,7 +2971,8 @@ impl ProcessManager {
     }
 
     fn domain_for_service(&self, instance_id: ProjectInstanceId, name: &str) -> Option<String> {
-        self.domain_index
+        self.publication
+            .domain_index()
             .snapshot()
             .domain_for_service(instance_id, name)
             .map(ToString::to_string)
@@ -3283,7 +3085,8 @@ impl ProcessManager {
             .map_err(|error| anyhow::anyhow!(error.to_string()))
             .context("failed to publish project pause policy to endpoint authority")?;
         let has_published_declarations = self
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .published_declarations_for_instance(instance_id)
@@ -3329,7 +3132,8 @@ impl ProcessManager {
         entry.service_name = Some(key.name().as_str().to_owned());
         entry.service = Self::service_display_name(&key, service);
         entry.service_domain = self
-            .domain_index
+            .publication
+            .domain_index()
             .snapshot()
             .domain_for_service(key.instance(), &entry.service)
             .map(ToString::to_string);
@@ -3439,10 +3243,10 @@ impl ProcessManager {
     /// the daemon-lifetime publisher authority before transport discovery is
     /// advertised.
     pub(crate) async fn hydrate_publisher_availability_state(&self) -> Result<()> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let _publication_guard = self.publication.lock().await;
         let _publisher_transition = self.publisher_transition_lock.lock().await;
         self.ensure_lifecycle_publication_available()?;
-        let catalog = self.registry.lock().await.clone();
+        let catalog = self.publication.registry().lock().await.clone();
         for instance_id in catalog.instances.keys().copied() {
             if self.project_verification_pending(instance_id) {
                 self.publisher_authority
@@ -3477,7 +3281,7 @@ impl ProcessManager {
             .snapshot()
             .await?
             .is_paused();
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let _publication_guard = self.publication.lock().await;
         let _publisher_transition = self.publisher_transition_lock.lock().await;
         self.ensure_lifecycle_publication_available()?;
         self.publisher_authority
@@ -3506,10 +3310,17 @@ impl ProcessManager {
 
         // The expected stable identity is supplied by the caller. Reject its
         // pending startup gate before touching the checkout or admitting work.
-        let expected_is_pending = self.registry.lock().await.instances.keys().any(|instance| {
-            instance.as_uuid() == arguments.expected_project_instance_id.as_uuid()
-                && self.project_verification_pending(*instance)
-        });
+        let expected_is_pending = self
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .keys()
+            .any(|instance| {
+                instance.as_uuid() == arguments.expected_project_instance_id.as_uuid()
+                    && self.project_verification_pending(*instance)
+            });
         if expected_is_pending {
             return Err(publisher_protocol::ProtocolError::new(
                 publisher_protocol::StableErrorCode::Internal,
@@ -4119,24 +3930,7 @@ impl ProcessManager {
     }
 
     fn ensure_publisher_lifecycle_available(&self) -> Result<()> {
-        let healthy_publication_in_flight = self
-            .catalog_publication_in_flight
-            .load(AtomicOrdering::Acquire);
-        let lifecycle_recovery_required = self
-            .lifecycle_recovery_required
-            .load(AtomicOrdering::Acquire);
-        anyhow::ensure!(
-            !lifecycle_recovery_required || healthy_publication_in_flight,
-            "lifecycle state requires daemon restart before publisher operations"
-        );
-        let catalog_recovery_required = self
-            .catalog_publication_recovery_required
-            .load(AtomicOrdering::Acquire);
-        anyhow::ensure!(
-            !catalog_recovery_required || healthy_publication_in_flight,
-            "catalog publication requires daemon restart before publisher operations"
-        );
-        Ok(())
+        self.publication.ensure_publisher_lifecycle_available()
     }
 
     async fn admit_published_endpoint_config_if_needed(
@@ -4398,7 +4192,7 @@ impl ProcessManager {
     /// Prioritize active catalog entries before already-missing entries so
     /// FIFO slot queuing checks working checkouts ahead of historical missing ones.
     async fn ordered_catalog_instance_ids(&self) -> Vec<ProjectInstanceId> {
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         let mut active = Vec::new();
         let mut missing = Vec::new();
         for (&instance_id, record) in &registry.instances {
@@ -4995,7 +4789,8 @@ impl ProcessManager {
         domain_index: Option<Arc<DomainIndex>>,
     ) -> Result<String> {
         if field == "origin" {
-            let domain_index = domain_index.unwrap_or_else(|| self.domain_index.snapshot());
+            let domain_index =
+                domain_index.unwrap_or_else(|| self.publication.domain_index().snapshot());
             let domain = domain_index
                 .domain_for_service(expected_instance, name)
                 .map(ToString::to_string)
@@ -5110,650 +4905,46 @@ impl ProcessManager {
     }
 
     pub async fn sync_hosts(&self) -> Result<()> {
-        let manager = self.clone();
-        let writer = self.host_set_writer.clone();
-
-        locald_utils::startup::measure_async(
-            "hosts.sync",
-            self.hosts_sync_guard.run(move || {
-                let manager = manager.clone();
-                let writer = writer.clone();
-                async move {
-                    let hosts = locald_utils::startup::measure("hosts.projection", || {
-                        HostSet::try_from_strings(manager.hosts_domains())
-                            .context("authoritative domain index produced an invalid hosts set")
-                    })?;
-                    locald_utils::startup::measure_async(
-                        "hosts.writer",
-                        writer.replace_complete(hosts),
-                    )
-                    .await
-                }
-            }),
-        )
-        .await
-    }
-
-    async fn preserve_prepared_catalog_publication_failure_locked(
-        &self,
-        transaction: &CatalogPublicationTransaction,
-        failure: anyhow::Error,
-    ) -> anyhow::Error {
-        self.catalog_publication_recovery_required
-            .store(true, AtomicOrdering::Release);
-        self.domain_index.store(DomainIndex::default());
-        match self.catalog_publication_journal.create(transaction).await {
-            Ok(()) => failure,
-            Err(journal_error) => anyhow::anyhow!(
-                "{failure:#}; failed to preserve prepared catalog publication recovery authority: {journal_error}"
-            ),
-        }
-    }
-
-    async fn require_exact_durable_catalog_locked(
-        &self,
-        expected: &Registry,
-        role: &str,
-    ) -> Result<()> {
-        let path = expected.storage_path();
-        let durable = load_durable_catalog_image(path)
-            .await
-            .with_context(|| format!("failed to verify the {role} durable catalog image"))?;
-        let durable = durable.with_context(|| {
-            format!("the {role} durable catalog `{}` is missing", path.display())
-        })?;
-        anyhow::ensure!(
-            durable == *expected,
-            "the {role} durable catalog `{}` does not match its exact journal image",
-            path.display()
-        );
-        Ok(())
-    }
-
-    async fn restore_missing_or_require_exact_durable_catalog_locked(
-        &self,
-        expected: &Registry,
-        role: &str,
-    ) -> Result<()> {
-        let path = expected.storage_path();
-        match load_durable_catalog_image(path)
-            .await
-            .with_context(|| format!("failed to inspect the {role} durable catalog image"))?
-        {
-            Some(durable) => {
-                anyhow::ensure!(
-                    durable == *expected,
-                    "the {role} durable catalog `{}` does not match its exact journal image",
-                    path.display()
-                );
-            }
-            None => {
-                let publication = {
-                    let mut registry = self.registry.lock().await;
-                    anyhow::ensure!(
-                        *registry == *expected,
-                        "the in-memory catalog changed before restoring the missing {role} image"
-                    );
-                    registry.commit_candidate(expected.clone()).await
-                };
-                match publication {
-                    Ok(()) | Err(CatalogError::PublishedNotDurable { .. }) => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("failed to restore the missing {role} image")
-                        });
-                    }
-                }
-                self.require_exact_durable_catalog_locked(expected, role)
-                    .await?;
-            }
-        }
-        Ok(())
+        self.publication.sync_hosts().await
     }
 
     async fn publish_catalog_transition_locked(
         &self,
+        publication: &PublicationGuard<'_>,
         catalog_base: Registry,
         catalog_target: Registry,
     ) -> CatalogPublicationOutcome {
-        self.publish_catalog_transition_kind_locked(
-            catalog_base,
-            catalog_target,
-            false,
-            locald_core::catalog::CATALOG_VERSION,
-        )
-        .await
+        publication
+            .publish_catalog_transition(catalog_base, catalog_target, self.publication_context())
+            .await
     }
 
     async fn publish_catalog_transition_kind_locked(
         &self,
+        publication: &PublicationGuard<'_>,
         catalog_base: Registry,
         catalog_target: Registry,
         schema_migration: bool,
         catalog_source_version: u32,
     ) -> CatalogPublicationOutcome {
-        let mut published_domain_index = None;
-        let completion: Result<()> = async {
-        self
-            .catalog_publication_in_flight
-            .compare_exchange(
-                false,
-                true,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-            )
-            .map_err(|_| anyhow::anyhow!("another catalog publication is already in flight"))?;
-        let _in_flight_guard = AtomicPublicationInFlightGuard {
-            flag: Arc::clone(&self.catalog_publication_in_flight),
-        };
-        let previous_hosts = host_set_for_catalog(&catalog_base)
-            .context("failed to derive the previous complete hosts projection")?;
-        let candidate_hosts = host_set_for_catalog(&catalog_target)
-            .context("failed to derive the candidate complete hosts projection")?;
-        let transaction = if schema_migration {
-            anyhow::ensure!(
-                catalog_base == catalog_target,
-                "catalog schema migration must preserve one equal logical image"
-            );
-            CatalogPublicationTransaction::new_v5_migration(
-                catalog_target.clone(),
-                &candidate_hosts,
-            )?
-        } else if catalog_source_version == locald_core::catalog::CATALOG_VERSION {
-            CatalogPublicationTransaction::new(
-                catalog_base.clone(),
-                catalog_target.clone(),
-                &previous_hosts,
-                &candidate_hosts,
-            )?
-        } else {
-            CatalogPublicationTransaction::new_from_catalog_source(
-                catalog_base.clone(),
-                catalog_target.clone(),
-                &previous_hosts,
-                &candidate_hosts,
+        publication
+            .publish_catalog_transition_kind(
+                catalog_base,
+                catalog_target,
+                schema_migration,
                 catalog_source_version,
-            )?
-        };
-        let generation = transaction.target_generation();
-        let catalog_path = transaction.catalog_path().to_path_buf();
-
-        // The lifecycle publication mutex serializes catalog candidates. The
-        // hosts guard additionally keeps explicit repair calls from observing
-        // or publishing a mixed generation while this transaction is active.
-        let _hosts_guard = self.hosts_sync_guard.lock.lock().await;
-        let current = self.registry.lock().await.clone();
-        anyhow::ensure!(
-            current == catalog_base || current == catalog_target,
-            "catalog publication generation {generation} no longer matches its exact base or target"
-        );
-
-        // An outer lifecycle journal can crash after this complete publication
-        // clears but before it advances its own phase. Its replay is already at
-        // the target, so only the complete HostSet and live projection need to
-        // be reaffirmed.
-        let durable_catalog = load_durable_catalog_image(&catalog_path).await;
-        if current == catalog_target
-            && !transaction.is_schema_migration()
-            && transaction.catalog_source_version()
-                == locald_core::catalog::CATALOG_VERSION
-        {
-            match durable_catalog {
-                Ok(Some(durable)) if durable == catalog_target => {
-                    self.host_set_writer
-                        .replace_complete(candidate_hosts)
-                        .await
-                        .context("failed to reaffirm the target complete hosts projection")?;
-                    let _publisher_transition = self.publisher_transition_lock.lock().await;
-                    self.catalog_publication_in_flight
-                        .store(false, AtomicOrdering::Release);
-                    self.publisher_authority
-                        .reconcile_catalog(&catalog_target)
-                        .await
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))
-                        .context("failed to reaffirm published endpoint authority")?;
-                    self.domain_index
-                        .store(catalog_target.domain_index().clone());
-                    published_domain_index = Some(catalog_target.domain_index().clone());
-                    return Ok(());
-                }
-                Ok(None) if catalog_base == catalog_target => {
-                    // Cold-v1 recovery still needs the normal journaled path to
-                    // materialize its first durable catalog image.
-                }
-                Ok(None) => {
-                    let failure = anyhow::anyhow!(
-                        "catalog publication generation {generation} has its target only in memory; restart locald to recover the missing durable catalog"
-                    );
-                    return Err(self
-                        .preserve_prepared_catalog_publication_failure_locked(&transaction, failure)
-                        .await);
-                }
-                Ok(Some(_)) => {
-                    let failure = anyhow::anyhow!(
-                        "catalog publication generation {generation} has its target only in memory because the durable catalog does not match its exact target"
-                    );
-                    return Err(self
-                        .preserve_prepared_catalog_publication_failure_locked(&transaction, failure)
-                        .await);
-                }
-                Err(error) => {
-                    let failure = error.context(format!(
-                        "catalog publication generation {generation} cannot verify its durable target"
-                    ));
-                    return Err(self
-                        .preserve_prepared_catalog_publication_failure_locked(&transaction, failure)
-                        .await);
-                }
-            }
-        } else {
-            match durable_catalog {
-                Ok(None) => {
-                    // A prepared outer lifecycle migration can own the first
-                    // publication of a catalog that has no predecessor file.
-                }
-                Ok(Some(durable)) if durable == catalog_base => {}
-                Ok(Some(_)) => {
-                    let failure = anyhow::anyhow!(
-                        "catalog publication generation {generation} cannot begin because the durable catalog does not match its exact base"
-                    );
-                    return Err(self
-                        .preserve_prepared_catalog_publication_failure_locked(&transaction, failure)
-                        .await);
-                }
-                Err(error) => {
-                    let failure = error.context(format!(
-                        "catalog publication generation {generation} cannot verify its durable base"
-                    ));
-                    return Err(self
-                        .preserve_prepared_catalog_publication_failure_locked(&transaction, failure)
-                        .await);
-                }
-            }
-        }
-
-        self.catalog_publication_recovery_required
-            .store(true, AtomicOrdering::Release);
-        self.catalog_publication_journal
-            .create(&transaction)
-            .await
-            .context("failed to prepare catalog publication recovery authority")?;
-
-        if let Err(candidate_error) = self.host_set_writer.replace_complete(candidate_hosts).await {
-            let failure = candidate_error
-                .context(CompleteHostSetSyncFailure)
-                .context("failed to apply the candidate complete hosts projection");
-            return Err(self
-                .fail_catalog_publication_before_state_commit_locked(&transaction, failure)
-                .await);
-        }
-
-        if let Err(error) = self
-            .catalog_publication_journal
-            .advance(
-                generation,
-                CatalogPublicationPhase::Prepared,
-                CatalogPublicationPhase::HostsApplied,
-                &catalog_path,
+                self.publication_context(),
             )
             .await
-        {
-            let failure = anyhow::Error::new(error)
-                .context("failed to record the applied complete hosts projection");
-            return Err(self
-                .fail_catalog_publication_before_state_commit_locked(&transaction, failure)
-                .await);
-        }
-
-        if *self.registry.lock().await != catalog_base {
-            let failure = anyhow::anyhow!(
-                "catalog publication generation {generation} base changed before state commit"
-            );
-            return Err(self
-                .fail_catalog_publication_before_state_commit_locked(&transaction, failure)
-                .await);
-        }
-
-        // Active lease operations continue against the prior authority while
-        // hosts convergence is blocked. Serialize only the catalog commit,
-        // exact durable verification, and authority reconciliation boundary.
-        let publisher_transition = self.publisher_transition_lock.lock().await;
-        self.catalog_publication_in_flight
-            .store(false, AtomicOrdering::Release);
-        let publication = {
-            let mut registry = self.registry.lock().await;
-            let publication = registry.commit_candidate(catalog_target.clone()).await;
-            if publication.is_ok()
-                || matches!(&publication, Err(CatalogError::PublishedNotDurable { .. }))
-            {
-                self.domain_index.store(registry.domain_index().clone());
-            }
-            publication
-        };
-        match publication {
-            Ok(()) | Err(CatalogError::PublishedNotDurable { .. }) => {}
-            Err(error) => {
-                let failure = anyhow::Error::new(error)
-                    .context("failed to publish the candidate catalog and domain projection");
-                return Err(self
-                    .fail_catalog_publication_before_state_commit_locked(&transaction, failure)
-                    .await);
-            }
-        }
-
-        #[cfg(test)]
-        self.wait_at_hook(HookPoint::CatalogVerification).await;
-
-        if let Err(error) = self
-            .require_exact_durable_catalog_locked(&catalog_target, "committed target")
-            .await
-        {
-            self.domain_index.store(DomainIndex::default());
-            return Err(error.context(format!(
-                "catalog publication generation {generation} cannot confirm its committed target; project routing is disabled until restart"
-            )));
-        }
-
-        self.publisher_authority
-            .reconcile_catalog(&catalog_target)
-            .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
-            .context("failed to publish the committed endpoint authority")?;
-
-        // From this point onward the durable target has been verified. Keep
-        // that explicit authority even if advancing or clearing the recovery
-        // journal reports a later error.
-        published_domain_index = Some(catalog_target.domain_index().clone());
-
-        self.catalog_publication_journal
-            .advance(
-                generation,
-                CatalogPublicationPhase::HostsApplied,
-                CatalogPublicationPhase::StateCommitted,
-                &catalog_path,
-            )
-            .await
-            .context("failed to record the committed catalog and domain projection")?;
-        self.catalog_publication_journal
-            .clear(generation, &catalog_path)
-            .await
-            .context("failed to clear the committed catalog publication")?;
-        self.catalog_publication_recovery_required
-            .store(false, AtomicOrdering::Release);
-        drop(publisher_transition);
-        Ok(())
-        }
-        .await;
-        CatalogPublicationOutcome {
-            completion,
-            published_domain_index,
-        }
-    }
-
-    async fn fail_catalog_publication_before_state_commit_locked(
-        &self,
-        transaction: &CatalogPublicationTransaction,
-        failure: anyhow::Error,
-    ) -> anyhow::Error {
-        match self
-            .restore_previous_hosts_and_abort_catalog_publication_locked(transaction)
-            .await
-        {
-            Ok(()) => failure,
-            Err(abort_error) => {
-                // The durable journal remains startup authority, but the
-                // running daemon must not keep serving either generation when
-                // it cannot complete that authority's chosen rollback.
-                self.domain_index.store(DomainIndex::default());
-                let failure_summary = failure.to_string();
-                failure.context(format!(
-                    "{failure_summary}; failed to durably abort and restore the pre-catalog publication; project routing is disabled until restart: {abort_error:#}"
-                ))
-            }
-        }
-    }
-
-    async fn restore_previous_hosts_and_abort_catalog_publication_locked(
-        &self,
-        transaction: &CatalogPublicationTransaction,
-    ) -> Result<()> {
-        let generation = transaction.target_generation();
-        let catalog_path = transaction.catalog_path();
-        anyhow::ensure!(
-            *self.registry.lock().await == *transaction.catalog_base(),
-            "catalog publication generation {generation} cannot restore previous hosts because the catalog is no longer its exact base"
-        );
-        let current = match self.catalog_publication_journal.load(catalog_path).await {
-            Ok(Some(current)) => current,
-            Ok(None) => anyhow::bail!("catalog publication disappeared while aborting"),
-            Err(load_error) => {
-                // Invalid evidence cannot direct a future roll-forward; keep
-                // it byte-for-byte for diagnosis while restoring the visible
-                // host projection to the still-authoritative catalog base.
-                self.host_set_writer
-                    .replace_complete(transaction.previous_hosts()?)
-                    .await
-                    .context("failed to restore previous hosts after invalid abort authority")?;
-                return Err(load_error)
-                    .context("failed to load the catalog publication while aborting");
-            }
-        };
-        anyhow::ensure!(
-            current.target_generation() == generation,
-            "catalog publication generation {generation} was replaced by {} while aborting",
-            current.target_generation()
-        );
-        let expected = match current.phase() {
-            CatalogPublicationPhase::Prepared => CatalogPublicationPhase::Prepared,
-            CatalogPublicationPhase::HostsApplied => CatalogPublicationPhase::HostsApplied,
-            // Rewriting the same terminal image re-establishes durability
-            // before any host rollback side effect.
-            CatalogPublicationPhase::Aborted => CatalogPublicationPhase::Prepared,
-            CatalogPublicationPhase::StateCommitted => {
-                anyhow::bail!(
-                    "catalog publication generation {generation} reached state_committed before its pre-catalog failure could be aborted"
-                );
-            }
-        };
-        if let Err(first_error) = self
-            .catalog_publication_journal
-            .advance(
-                generation,
-                expected,
-                CatalogPublicationPhase::Aborted,
-                catalog_path,
-            )
-            .await
-        {
-            self.catalog_publication_journal
-                .advance(
-                    generation,
-                    expected,
-                    CatalogPublicationPhase::Aborted,
-                    catalog_path,
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed twice to record the aborted catalog publication; first failure: {first_error}"
-                    )
-                })?;
-        }
-        self.host_set_writer
-            .replace_complete(transaction.previous_hosts()?)
-            .await
-            .context("failed to restore the previous complete hosts projection")?;
-        self.restore_missing_or_require_exact_durable_catalog_locked(
-            transaction.catalog_base(),
-            "aborted base",
-        )
-        .await?;
-        self.catalog_publication_journal
-            .clear(generation, catalog_path)
-            .await
-            .context("failed to clear the aborted catalog publication")?;
-        self.catalog_publication_recovery_required
-            .store(false, AtomicOrdering::Release);
-        Ok(())
     }
 
     /// Recover catalog/domain/hosts publication before any daemon listener is
     /// admitted. Malformed or identity-mismatched authority remains intact and
     /// blocks startup.
     pub(crate) async fn recover_catalog_publication_state(&self) -> Result<()> {
-        self.catalog_publication_recovery_required
-            .store(true, AtomicOrdering::Release);
-        let mut result = self.recover_catalog_publication_state_locked().await;
-        if result.is_ok() {
-            let catalog = self.registry.lock().await.clone();
-            result = self
-                .publisher_authority
-                .reconcile_catalog(&catalog)
-                .await
-                .map_err(|error| anyhow::anyhow!(error.to_string()))
-                .context("failed to recover published endpoint authority");
-        }
-        self.catalog_publication_recovery_required
-            .store(result.is_err(), AtomicOrdering::Release);
-        if result.is_err() {
-            self.domain_index.store(DomainIndex::default());
-        }
-        result
-    }
-
-    async fn recover_catalog_publication_state_locked(&self) -> Result<()> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
-        let _hosts_guard = self.hosts_sync_guard.lock.lock().await;
-        let catalog_path = self.registry.lock().await.storage_path().to_path_buf();
-        let Some(transaction) = self
-            .catalog_publication_journal
-            .load(&catalog_path)
+        self.publication
+            .recover_catalog_publication(&self.publisher_authority)
             .await
-            .context("failed to load catalog publication recovery authority")?
-        else {
-            return Ok(());
-        };
-        if transaction.source_requires_v5_backup() {
-            ensure_v5_recovery_backup(
-                &catalog_path,
-                &[transaction.catalog_base(), transaction.catalog_target()],
-            )
-            .await
-            .context("failed to preserve version-5 catalog evidence before publication recovery")?;
-        }
-        let generation = transaction.target_generation();
-        let current = self.registry.lock().await.clone();
-
-        match transaction.phase() {
-            CatalogPublicationPhase::Prepared | CatalogPublicationPhase::Aborted => {
-                anyhow::ensure!(
-                    current == *transaction.catalog_base(),
-                    "catalog publication generation {generation} must recover its previous hosts from the exact base catalog"
-                );
-                if transaction.phase() == CatalogPublicationPhase::Prepared {
-                    self.catalog_publication_journal
-                        .advance(
-                            generation,
-                            CatalogPublicationPhase::Prepared,
-                            CatalogPublicationPhase::Aborted,
-                            &catalog_path,
-                        )
-                        .await
-                        .context("failed to record recovered catalog publication rollback")?;
-                }
-                self.host_set_writer
-                    .replace_complete(transaction.previous_hosts()?)
-                    .await
-                    .context("failed to restore the previous complete hosts projection")?;
-                self.restore_missing_or_require_exact_durable_catalog_locked(
-                    transaction.catalog_base(),
-                    "recovered base",
-                )
-                .await?;
-                self.domain_index
-                    .store(transaction.catalog_base().domain_index().clone());
-                self.catalog_publication_journal
-                    .clear(generation, &catalog_path)
-                    .await
-                    .context("failed to clear recovered catalog publication rollback")?;
-            }
-            CatalogPublicationPhase::HostsApplied => {
-                anyhow::ensure!(
-                    current == *transaction.catalog_base()
-                        || current == *transaction.catalog_target(),
-                    "catalog publication generation {generation} no longer matches its exact base or target"
-                );
-                if current == *transaction.catalog_base() {
-                    let publication = {
-                        let mut registry = self.registry.lock().await;
-                        let publication = registry
-                            .commit_candidate(transaction.catalog_target().clone())
-                            .await;
-                        if publication.is_ok()
-                            || matches!(&publication, Err(CatalogError::PublishedNotDurable { .. }))
-                        {
-                            self.domain_index.store(registry.domain_index().clone());
-                        }
-                        publication
-                    };
-                    match publication {
-                        Ok(()) | Err(CatalogError::PublishedNotDurable { .. }) => {}
-                        Err(error) => {
-                            return Err(error).context(
-                                "failed to roll the prepared catalog and domain projection forward",
-                            );
-                        }
-                    }
-                } else {
-                    self.domain_index
-                        .store(transaction.catalog_target().domain_index().clone());
-                }
-                self.restore_missing_or_require_exact_durable_catalog_locked(
-                    transaction.catalog_target(),
-                    "recovered target",
-                )
-                .await?;
-                self.catalog_publication_journal
-                    .advance(
-                        generation,
-                        CatalogPublicationPhase::HostsApplied,
-                        CatalogPublicationPhase::StateCommitted,
-                        &catalog_path,
-                    )
-                    .await
-                    .context("failed to record recovered catalog state commit")?;
-                self.host_set_writer
-                    .replace_complete(transaction.candidate_hosts()?)
-                    .await
-                    .context("failed to reaffirm the candidate complete hosts projection")?;
-                self.catalog_publication_journal
-                    .clear(generation, &catalog_path)
-                    .await
-                    .context("failed to clear recovered catalog publication")?;
-            }
-            CatalogPublicationPhase::StateCommitted => {
-                anyhow::ensure!(
-                    current == *transaction.catalog_target(),
-                    "catalog publication generation {generation} is committed, but its exact target catalog is not authoritative"
-                );
-                self.require_exact_durable_catalog_locked(
-                    transaction.catalog_target(),
-                    "committed recovery target",
-                )
-                .await?;
-                self.domain_index
-                    .store(transaction.catalog_target().domain_index().clone());
-                self.host_set_writer
-                    .replace_complete(transaction.candidate_hosts()?)
-                    .await
-                    .context("failed to reaffirm the committed complete hosts projection")?;
-                self.catalog_publication_journal
-                    .clear(generation, &catalog_path)
-                    .await
-                    .context("failed to clear recovered committed catalog publication")?;
-            }
-        }
-        Ok(())
     }
 
     /// Journal and materialize the v5-to-v6 catalog transition before daemon
@@ -5764,44 +4955,9 @@ impl ProcessManager {
     /// replace the raw durable predecessor. Its exact backup is established
     /// before the prepared publication journal.
     pub(crate) async fn migrate_catalog_schema_if_needed(&self) -> Result<()> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let catalog = self.registry.lock().await.clone();
-        let catalog_path = catalog.storage_path().to_path_buf();
-        match catalog_schema_version(&catalog_path)
+        self.publication
+            .migrate_catalog_schema_if_needed(self.publication_context())
             .await
-            .context("failed to inspect the durable project catalog schema")?
-        {
-            Some(version) if version == u64::from(locald_core::catalog::CATALOG_VERSION) => Ok(()),
-            Some(version) if version == u64::from(locald_core::catalog::CATALOG_VERSION - 1) => {
-                ensure_v5_backup(&catalog_path)
-                    .await
-                    .context("failed to preserve the exact version-5 project catalog")?;
-                self.publish_catalog_transition_kind_locked(
-                    catalog.clone(),
-                    catalog,
-                    true,
-                    locald_core::catalog::CATALOG_VERSION - 1,
-                )
-                .await
-                .into_result()
-                .context("failed to publish the version-6 project catalog")?;
-                let published_version = catalog_schema_version(&catalog_path)
-                    .await
-                    .context("failed to verify the published project catalog schema")?;
-                anyhow::ensure!(
-                    published_version == Some(u64::from(locald_core::catalog::CATALOG_VERSION)),
-                    "catalog schema migration completed without publishing version {}",
-                    locald_core::catalog::CATALOG_VERSION
-                );
-                Ok(())
-            }
-            Some(version) => anyhow::bail!(
-                "durable project catalog uses unsupported schema version {version}; expected {} or its version-5 migration predecessor",
-                locald_core::catalog::CATALOG_VERSION
-            ),
-            None => anyhow::bail!("durable project catalog disappeared before schema migration"),
-        }
     }
 
     /// Starts a project from the given path.
@@ -6500,7 +5656,10 @@ impl ProcessManager {
         ) = {
             let is_linked_worktree = discovery.is_linked_worktree();
             let catalog_base = self
-                .await_publisher_cold_admission(publisher_cold_admission, self.registry.lock())
+                .await_publisher_cold_admission(
+                    publisher_cold_admission,
+                    self.publication.registry().lock(),
+                )
                 .await?
                 .clone();
             // Registration also checks historical locator conflicts. Keep its
@@ -6928,7 +6087,7 @@ impl ProcessManager {
                 "project identity changed while preparing configuration"
             );
             let (catalog_base, candidate) = loop {
-                let current_catalog = self.registry.lock().await.clone();
+                let current_catalog = self.publication.registry().lock().await.clone();
                 let original = catalog_base.clone();
                 let prepared = candidate.clone();
                 let current = current_catalog.clone();
@@ -6956,11 +6115,11 @@ impl ProcessManager {
                 ).await???;
                 let guard = self.await_publisher_candidate_convergence(
                     publisher_cold_admission, &mut publisher_preparation,
-                    self.lifecycle_publication_lock.lock(),
+                    self.publication.lock(),
                 ).await?;
                 self.ensure_accepting_lifecycle_requests()?;
                 self.ensure_lifecycle_publication_available()?;
-                if *self.registry.lock().await != current_catalog {
+                if *self.publication.registry().lock().await != current_catalog {
                     drop(guard);
                     continue;
                 }
@@ -7009,6 +6168,9 @@ impl ProcessManager {
                 // during this await fences authority completion below and any
                 // successor remains ordered behind this path transition.
                 self.create_and_apply_lifecycle_transaction_with_catalog_outcome_locked(
+                    lifecycle_publication_guard
+                        .as_ref()
+                        .expect("lifecycle publication guard held"),
                     &transaction,
                 )
                 .await
@@ -7021,9 +6183,15 @@ impl ProcessManager {
                 // Catalog/hosts publication is similarly indivisible once
                 // entered; cancellation is checked again by the caller before
                 // candidate authority can become an acquisition attempt.
-                self.publish_catalog_transition_locked(catalog_base, candidate)
-                    .await
-                    .into_parts()
+                self.publish_catalog_transition_locked(
+                    lifecycle_publication_guard
+                        .as_ref()
+                        .expect("lifecycle publication guard held"),
+                    catalog_base,
+                    candidate,
+                )
+                .await
+                .into_parts()
             };
             Ok::<_, anyhow::Error>((
                 commit_result,
@@ -7118,7 +6286,9 @@ impl ProcessManager {
                 for key in &removed_service_names {
                     services.remove(key);
                 }
-                self.domain_index.store(published_domain_index);
+                self.publication
+                    .domain_index()
+                    .store(published_domain_index);
             }
             if !removed_service_names.is_empty() {
                 let mut listener_runtimes = self.listener_runtimes.lock().await;
@@ -8183,7 +7353,7 @@ impl ProcessManager {
         let (project_path, transition_lock) = self.transition_lock_for_path(project_path).await;
         let _transition_guard = transition_lock.lock().await;
         let _runtime_projection_guard = self.runtime_projection_lock.read().await;
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
 
@@ -8226,7 +7396,7 @@ impl ProcessManager {
             "unresolved owner cleanup may mutate only its exact project compatibility projection"
         );
 
-        let catalog = self.registry.lock().await.clone();
+        let catalog = self.publication.registry().lock().await.clone();
         let attachment_base = self.attachments.lock().await.snapshot();
         let mut attachment_target = attachment_base.clone();
         attachment_target.replace_project(
@@ -8246,7 +7416,7 @@ impl ProcessManager {
             Vec::new(),
             AttachmentTransactionImages::new(attachment_base, attachment_target),
         )?;
-        self.create_and_apply_lifecycle_transaction_locked(&rebased)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &rebased)
             .await
     }
 
@@ -8658,7 +7828,7 @@ impl ProcessManager {
 
         let published =
             {
-                let registry = self.registry.lock().await;
+                let registry = self.publication.registry().lock().await;
                 for instance_id in registry.instances.keys().copied().filter(|instance_id| {
                     instance_filter.is_none_or(|filter| filter == *instance_id)
                 }) {
@@ -8849,7 +8019,7 @@ impl ProcessManager {
         domain: &str,
     ) -> Option<locald_core::resolver::DomainResolution> {
         let (claimed_instance_id, service_name) = {
-            let index = self.domain_index.snapshot();
+            let index = self.publication.domain_index().snapshot();
             match index.resolve(domain) {
                 Some(DomainTarget::Service {
                     project_instance_id,
@@ -8868,7 +8038,7 @@ impl ProcessManager {
             return Some(locald_core::resolver::DomainResolution::OwnershipOnly);
         }
         let published = {
-            let catalog = self.registry.lock().await;
+            let catalog = self.publication.registry().lock().await;
             let record = catalog.instances.get(&claimed_instance_id);
             let declaration = catalog
                 .published_declarations_for_instance(claimed_instance_id)
@@ -8994,7 +8164,7 @@ impl ProcessManager {
         domain: &str,
     ) -> Option<ProjectAvailabilityStatus> {
         let (instance_id, presence) = {
-            let index = self.domain_index.snapshot();
+            let index = self.publication.domain_index().snapshot();
             let instance_id = match index.resolve(domain) {
                 Some(DomainTarget::Service {
                     project_instance_id,
@@ -9003,7 +8173,8 @@ impl ProcessManager {
                 Some(DomainTarget::Platform { .. }) | None => return None,
             };
             let presence = self
-                .registry
+                .publication
+                .registry()
                 .lock()
                 .await
                 .instances
@@ -9057,7 +8228,7 @@ impl ProcessManager {
     }
 
     pub async fn registry_list(&self) -> Result<Vec<locald_core::registry::ProjectEntry>> {
-        let projects = self.registry.lock().await.project_entries();
+        let projects = self.publication.registry().lock().await.project_entries();
         let mut resolved = Vec::with_capacity(projects.len());
         for project in projects {
             let (canonical, resolution) = self.project_read_projection(&project.path).await;
@@ -9096,7 +8267,7 @@ impl ProcessManager {
         &self,
         path: &Path,
     ) -> Option<LifecycleTargetResolution> {
-        let catalog = self.registry.lock().await.clone();
+        let catalog = self.publication.registry().lock().await.clone();
         let candidates = catalog
             .instances
             .iter()
@@ -9155,7 +8326,7 @@ impl ProcessManager {
     }
 
     async fn catalog_projection_for_path(&self, path: PathBuf) -> LifecycleTargetResolution {
-        let catalog_base = self.registry.lock().await.clone();
+        let catalog_base = self.publication.registry().lock().await.clone();
         let mut candidates = catalog_base
             .instances
             .iter()
@@ -9193,7 +8364,7 @@ impl ProcessManager {
             Err(error) if path.exists() => return Err(error.into()),
             Err(_) => None,
         };
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         let catalog_base = registry.clone();
         let mut catalog_target = catalog_base.clone();
         let instance_id = if let Some(discovery) = discovery {
@@ -9673,7 +8844,7 @@ impl ProcessManager {
                 .into_catalogued()
                 .context("VS Code editor project is not registered in the identity catalog")?;
             let expected_instance = initial_target.instance_id;
-            let publication_guard = self.lifecycle_publication_lock.lock().await;
+            let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             let target = self
                 .resolve_lifecycle_target(&project_path)
@@ -9718,7 +8889,7 @@ impl ProcessManager {
                     attachment_target,
                 )
                 .await?;
-            self.create_and_apply_lifecycle_transaction_locked(&transaction)
+            self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
                 .await?;
             drop(publication_guard);
             drop(transition_guard);
@@ -9804,7 +8975,7 @@ impl ProcessManager {
             .into_catalogued()
             .context("validated project registration did not produce a catalog instance")?
             .instance_id;
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
         let target = self
             .resolve_lifecycle_target(&canonical)
@@ -9917,7 +9088,7 @@ impl ProcessManager {
                 attachment_target,
             )
             .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         drop(pending_initial);
         drop(publication_guard);
@@ -9970,7 +9141,7 @@ impl ProcessManager {
                 .await
                 .context("failed to synchronize editor project domain claims")?;
             let result = self.ensure_project_result(instance_id).await?;
-            let _publication_guard = self.lifecycle_publication_lock.lock().await;
+            let _publication_guard = self.publication.lock().await;
             self.availability_authorizes_start_locked(instance_id)
                 .await?;
             return Ok(Some(result));
@@ -10016,7 +9187,7 @@ impl ProcessManager {
         let initial_target =
             initial_resolution.into_mutation_target(&canonical, "project detach")?;
         let expected_instance = initial_target.as_ref().map(|target| target.instance_id);
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
         let resolution = self.resolve_lifecycle_target(&canonical).await?;
         anyhow::ensure!(
@@ -10105,7 +9276,7 @@ impl ProcessManager {
             )
             .await?
         } else {
-            let catalog = self.registry.lock().await.clone();
+            let catalog = self.publication.registry().lock().await.clone();
             LifecycleTransaction::new(
                 LifecycleTransactionKind::LifecycleMutation,
                 effective_at,
@@ -10126,7 +9297,7 @@ impl ProcessManager {
             return Ok(());
         }
 
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         drop(publication_guard);
         drop(transition_guard);
@@ -10152,7 +9323,7 @@ impl ProcessManager {
         }
         let expected_resolution = initial_resolution.identity();
         let expected_instance = initial_resolution.catalogued_instance_id();
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
         let resolution = self.resolve_lifecycle_target(&canonical).await?;
         if matches!(
@@ -10287,7 +9458,7 @@ impl ProcessManager {
             )
             .await?
         } else {
-            let catalog = self.registry.lock().await.clone();
+            let catalog = self.publication.registry().lock().await.clone();
             LifecycleTransaction::new(
                 LifecycleTransactionKind::LifecycleMutation,
                 effective_at,
@@ -10308,7 +9479,7 @@ impl ProcessManager {
             return Ok(());
         }
 
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         drop(publication_guard);
         drop(transition_guard);
@@ -10362,7 +9533,7 @@ impl ProcessManager {
             .instance_id;
         let coordinator = self.availability_coordinator(expected_instance).await;
         let availability_guard = coordinator.runtime.lock().await;
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
         let target = self
             .resolve_lifecycle_target(&canonical)
@@ -10404,7 +9575,7 @@ impl ProcessManager {
                 attachment_target,
             )
             .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         self.clear_service_stop_suppressions(instance_id).await;
         drop(pending_initial);
@@ -10423,7 +9594,7 @@ impl ProcessManager {
         self.ensure_accepting_lifecycle_requests()?;
         let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
         let expected_resolution = initial_resolution.identity();
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
         let resolution = self.resolve_lifecycle_target(&canonical).await?;
         anyhow::ensure!(
@@ -10465,7 +9636,7 @@ impl ProcessManager {
                 attachment_target,
             )
             .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         drop(publication_guard);
         drop(transition_guard);
@@ -10497,7 +9668,7 @@ impl ProcessManager {
         let workspace = resolve_agent_workspace(context).await?;
         let discovery = Registry::discover(workspace.clone()).await?;
         let registered_instance = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             Self::validate_agent_binding_target(&registry, &context.conversation, &discovery)?;
             Self::registered_instance_for_discovery(&registry, &discovery)
         };
@@ -10533,7 +9704,7 @@ impl ProcessManager {
         let workspace = resolve_agent_workspace(context).await?;
         let discovery = Registry::discover(workspace.clone()).await?;
         {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             Self::validate_agent_binding_target(&registry, &context.conversation, &discovery)?;
         }
         let demand = DemandKey::agent_conversation_key(&context.conversation)
@@ -10548,7 +9719,7 @@ impl ProcessManager {
         )
         .await?;
         let instance_id = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             registry
                 .agent_binding(&context.conversation)
                 .context("agent ensure completed without a durable conversation binding")?
@@ -10634,9 +9805,9 @@ impl ProcessManager {
         conversation: &AgentConversationKey,
         instance_id: ProjectInstanceId,
     ) -> Result<()> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         match registry.agent_binding(conversation) {
             Some(bound) if bound == instance_id => return Ok(()),
             Some(_) => {
@@ -10650,7 +9821,7 @@ impl ProcessManager {
         let mut candidate = catalog_base.clone();
         candidate.bind_agent_conversation(conversation.clone(), instance_id)?;
         drop(registry);
-        self.publish_catalog_transition_locked(catalog_base, candidate)
+        self.publish_catalog_transition_locked(&publication_guard, catalog_base, candidate)
             .await
             .into_result()
             .context("failed to persist the ambient agent conversation binding")
@@ -10662,9 +9833,9 @@ impl ProcessManager {
         discovery: &ProjectDiscovery,
         instance_id: ProjectInstanceId,
     ) -> Result<bool> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         let catalog_base = registry.clone();
         let mut candidate = catalog_base.clone();
         if !candidate.instances.contains_key(&instance_id) {
@@ -10684,7 +9855,7 @@ impl ProcessManager {
             return Ok(true);
         }
         drop(registry);
-        self.publish_catalog_transition_locked(catalog_base, candidate)
+        self.publish_catalog_transition_locked(&publication_guard, catalog_base, candidate)
             .await
             .into_result()
             .context("failed to persist ambient project metadata and conversation binding")?;
@@ -10795,7 +9966,7 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
     ) -> Result<AgentProjectStatus> {
         let (project_path, mut project_name, presence, worktree) = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             let record = registry
                 .instances
                 .get(&instance_id)
@@ -11004,7 +10175,7 @@ impl ProcessManager {
             .parse::<DomainName>()
             .with_context(|| format!("invalid locald project domain `{domain}`"))?;
         let initial_target = {
-            let index = self.domain_index.snapshot();
+            let index = self.publication.domain_index().snapshot();
             match index.resolve(domain.as_str()) {
                 Some(target @ DomainTarget::Service { .. }) => target.clone(),
                 Some(DomainTarget::Platform { .. }) | None => {
@@ -11034,7 +10205,7 @@ impl ProcessManager {
             .await?;
 
         let still_owned = {
-            let index = self.domain_index.snapshot();
+            let index = self.publication.domain_index().snapshot();
             domain_target_remains_compatible(&index, &domain, &initial_target)
         };
         anyhow::ensure!(
@@ -11145,7 +10316,7 @@ impl ProcessManager {
             let coordinator = self.availability_coordinator(instance_id).await;
             let _runtime_guard = coordinator.runtime.lock().await;
             self.ensure_accepting_lifecycle_requests()?;
-            let publication_guard = self.lifecycle_publication_lock.lock().await;
+            let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             let target = self
                 .resolve_lifecycle_target(&canonical)
@@ -11198,8 +10369,11 @@ impl ProcessManager {
                         attachment_snapshot,
                     )
                     .await?;
-                self.create_and_apply_lifecycle_transaction_locked(&transaction)
-                    .await?;
+                self.create_and_apply_lifecycle_transaction_locked(
+                    &publication_guard,
+                    &transaction,
+                )
+                .await?;
                 None
             };
             anyhow::ensure!(
@@ -11234,7 +10408,7 @@ impl ProcessManager {
                 .await
                 .context("failed to synchronize ensured project domain claims")?;
             let result = self.ensure_project_result(instance_id).await?;
-            let _publication_guard = self.lifecycle_publication_lock.lock().await;
+            let _publication_guard = self.publication.lock().await;
             self.availability_authorizes_start_locked(instance_id)
                 .await?;
             drop(pending_initial);
@@ -11334,7 +10508,7 @@ impl ProcessManager {
             .1
             .context("ensured project has no advertised HTTPS proxy listener")?;
         let (project_path, project_name) = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             let record = registry
                 .instances
                 .get(&instance_id)
@@ -11499,7 +10673,7 @@ impl ProcessManager {
             return Ok(None);
         };
         let (project_path, project_name) = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             registry.instances.get(&superseded.instance_id).map_or_else(
                 || (requested_path.to_path_buf(), None),
                 |record| {
@@ -11536,7 +10710,7 @@ impl ProcessManager {
             .await?;
         self.run_admitted_availability_transition(|| async {
             self.ensure_accepting_lifecycle_requests()?;
-            let publication_guard = self.lifecycle_publication_lock.lock().await;
+            let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             anyhow::ensure!(
                 self.active_path_for_instance(instance_id).await.is_some(),
@@ -11578,7 +10752,7 @@ impl ProcessManager {
             .await?;
         self.run_admitted_availability_transition(|| async {
             self.ensure_accepting_lifecycle_requests()?;
-            let publication_guard = self.lifecycle_publication_lock.lock().await;
+            let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             anyhow::ensure!(
                 self.active_path_for_instance(instance_id).await.is_some(),
@@ -11612,14 +10786,15 @@ impl ProcessManager {
             .await?;
         self.run_admitted_availability_transition(|| async {
             self.ensure_accepting_lifecycle_requests()?;
-            let publication_guard = self.lifecycle_publication_lock.lock().await;
+            let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             // Pause decreases authority. It must also work for a previously
             // Missing checkout whose exact saved locator is still being checked.
             // Unlike Resume, it needs a retained identity, not proof to run it.
             let pending = self.project_verification_pending(instance_id);
             let retained = self
-                .registry
+                .publication
+                .registry()
                 .lock()
                 .await
                 .instances
@@ -11660,32 +10835,37 @@ impl ProcessManager {
     /// the legacy compatibility stores exactly once.
     pub(crate) async fn recover_and_migrate_lifecycle_state(&self) -> Result<()> {
         self.mark_catalog_projects_unverified().await;
-        self.lifecycle_recovery_required
-            .store(true, AtomicOrdering::Release);
+        self.publication.set_lifecycle_recovery_required(true);
         let result = Box::pin(self.recover_and_migrate_lifecycle_state_locked()).await;
         if result.is_ok() {
             // A replayed transaction may add instances to the authoritative
             // catalog. They need the same gate as instances in its base image.
             self.mark_catalog_projects_unverified().await;
         }
-        self.lifecycle_recovery_required
-            .store(result.is_err(), AtomicOrdering::Release);
+        self.publication
+            .set_lifecycle_recovery_required(result.is_err());
         result
     }
 
     async fn recover_and_migrate_lifecycle_state_locked(&self) -> Result<()> {
         let lock_timing = locald_utils::startup::Timing::begin("lifecycle.recovery_locks");
         let _transition_guard = self.attachment_transition_lock.lock().await;
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         lock_timing.complete();
         let preflight = locald_utils::startup::measure_async(
             "lifecycle.journal_preflight",
-            self.lifecycle_journal.preflight(),
+            self.publication.lifecycle_journal().preflight(),
         )
         .await?;
         let (transaction, marker) = preflight.into_parts();
         if let Some(mut transaction) = transaction {
-            let catalog_path = self.registry.lock().await.storage_path().to_path_buf();
+            let catalog_path = self
+                .publication
+                .registry()
+                .lock()
+                .await
+                .storage_path()
+                .to_path_buf();
             transaction.normalize_catalog_storage_path(&catalog_path);
             if let Some(images) = transaction
                 .catalog()
@@ -11697,16 +10877,21 @@ impl ProcessManager {
                         "failed to preserve version-5 catalog evidence before lifecycle recovery",
                     )?;
             }
-            locald_utils::startup::measure_async(
+            Box::pin(locald_utils::startup::measure_async(
                 "lifecycle.transaction_replay",
-                self.apply_lifecycle_transaction_locked(&transaction),
-            )
+                self.apply_lifecycle_transaction_locked(&publication_guard, &transaction),
+            ))
             .await?;
         }
-        let migration_complete =
-            marker.is_some() || self.lifecycle_journal.migration_marker().await?.is_some();
+        let migration_complete = marker.is_some()
+            || self
+                .publication
+                .lifecycle_journal()
+                .migration_marker()
+                .await?
+                .is_some();
         if migration_complete {
-            let catalog = self.registry.lock().await.clone();
+            let catalog = self.publication.registry().lock().await.clone();
             let attachments = self.attachments.lock().await.snapshot();
             validate_attachment_authority(&attachments, &catalog, "authoritative")?;
             // Completed migration establishes durable shared authority. Each
@@ -11721,7 +10906,7 @@ impl ProcessManager {
 
         let effective_at = self.availability_now();
         let (catalog_base, catalog_path) = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             (registry.clone(), registry.storage_path().to_path_buf())
         };
         let durable_catalog_version = catalog_schema_version(&catalog_path)
@@ -11755,20 +10940,24 @@ impl ProcessManager {
             )
         };
 
-        self.lifecycle_journal
+        self.publication
+            .lifecycle_journal()
             .backup_v1_file(LegacyV1File::Catalog, &catalog_path)
             .await?;
         let legacy_registry_path = catalog_path
             .parent()
             .map(|parent| parent.join("registry.json"))
             .unwrap_or_else(Registry::legacy_registry_path);
-        self.lifecycle_journal
+        self.publication
+            .lifecycle_journal()
             .backup_v1_file(LegacyV1File::Registry, &legacy_registry_path)
             .await?;
-        self.lifecycle_journal
+        self.publication
+            .lifecycle_journal()
             .backup_v1_file(LegacyV1File::Attachments, &attachment_path)
             .await?;
-        self.lifecycle_journal
+        self.publication
+            .lifecycle_journal()
             .backup_v1_file(LegacyV1File::RuntimeState, self.state_manager.path())
             .await?;
 
@@ -11913,7 +11102,7 @@ impl ProcessManager {
             prepared_availability,
             AttachmentTransactionImages::new(attachment_base, attachment_target),
         )?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         self.sync_hosts()
             .await
@@ -11922,48 +11111,55 @@ impl ProcessManager {
 
     async fn create_and_apply_lifecycle_transaction_locked(
         &self,
+        publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
     ) -> Result<()> {
-        self.create_and_apply_lifecycle_transaction_with_catalog_outcome_locked(transaction)
-            .await
-            .into_result()
+        self.create_and_apply_lifecycle_transaction_with_catalog_outcome_locked(
+            publication,
+            transaction,
+        )
+        .await
+        .into_result()
     }
 
     async fn create_and_apply_lifecycle_transaction_with_catalog_outcome_locked(
         &self,
+        publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
     ) -> CatalogPublicationOutcome {
-        if let Err(error) = self.lifecycle_journal.create(transaction).await {
-            self.lifecycle_recovery_required
-                .store(true, AtomicOrdering::Release);
-            return CatalogPublicationOutcome {
-                completion: Err(error.into()),
-                published_domain_index: None,
-            };
+        if let Err(error) = self
+            .publication
+            .lifecycle_journal()
+            .create(transaction)
+            .await
+        {
+            self.publication.set_lifecycle_recovery_required(true);
+            return catalog_publication_outcome(Err(error.into()), None);
         }
-        self.lifecycle_recovery_required
-            .store(true, AtomicOrdering::Release);
+        self.publication.set_lifecycle_recovery_required(true);
         let outcome = self
-            .apply_lifecycle_transaction_with_catalog_outcome_locked(transaction)
+            .apply_lifecycle_transaction_with_catalog_outcome_locked(publication, transaction)
             .await;
-        if outcome.completion.is_ok() {
-            self.lifecycle_recovery_required
-                .store(false, AtomicOrdering::Release);
+        let (completion, published_domain_index) = outcome.into_parts();
+        if completion.is_ok() {
+            self.publication.set_lifecycle_recovery_required(false);
         }
-        outcome
+        catalog_publication_outcome(completion, published_domain_index)
     }
 
     async fn apply_lifecycle_transaction_locked(
         &self,
+        publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
     ) -> Result<()> {
-        self.apply_lifecycle_transaction_with_catalog_outcome_locked(transaction)
+        self.apply_lifecycle_transaction_with_catalog_outcome_locked(publication, transaction)
             .await
             .into_result()
     }
 
     async fn apply_lifecycle_transaction_with_catalog_outcome_locked(
         &self,
+        publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
     ) -> CatalogPublicationOutcome {
         let mut published_domain_index = None;
@@ -11977,6 +11173,7 @@ impl ProcessManager {
             if let Some(images) = transaction.catalog() {
                 let outcome = self
                     .publish_catalog_transition_kind_locked(
+                        publication,
                         images.base().clone(),
                         images.target().clone(),
                         false,
@@ -11989,7 +11186,7 @@ impl ProcessManager {
                     format!("failed to publish lifecycle transaction {id} catalog and domain state")
                 })?;
             }
-            self.lifecycle_journal
+            self.publication.lifecycle_journal()
                 .advance(
                     id,
                     LifecycleTransactionPhase::Prepared,
@@ -12028,7 +11225,7 @@ impl ProcessManager {
                 }
                 publication?;
             }
-            self.lifecycle_journal
+            self.publication.lifecycle_journal()
                 .advance(
                     id,
                     LifecycleTransactionPhase::CatalogPublished,
@@ -12049,7 +11246,7 @@ impl ProcessManager {
             attachments
                 .replace_snapshot(images.target().clone())
                 .await?;
-            self.lifecycle_journal
+            self.publication.lifecycle_journal()
                 .advance(
                     id,
                     LifecycleTransactionPhase::AvailabilityPublished,
@@ -12061,11 +11258,11 @@ impl ProcessManager {
 
         if phase == LifecycleTransactionPhase::CompatibilityPublished {
             if transaction.kind() == LifecycleTransactionKind::LegacyV1Migration {
-                self.lifecycle_journal
+                self.publication.lifecycle_journal()
                     .mark_migration_complete(id, transaction.effective_at())
                     .await?;
             }
-            self.lifecycle_journal
+            self.publication.lifecycle_journal()
                 .advance(
                     id,
                     LifecycleTransactionPhase::CompatibilityPublished,
@@ -12076,15 +11273,12 @@ impl ProcessManager {
         }
 
         if phase == LifecycleTransactionPhase::Complete {
-            self.lifecycle_journal.clear(id).await?;
+            self.publication.lifecycle_journal().clear(id).await?;
         }
         Ok(())
         }
         .await;
-        CatalogPublicationOutcome {
-            completion,
-            published_domain_index,
-        }
+        catalog_publication_outcome(completion, published_domain_index)
     }
 
     async fn verify_completed_lifecycle_transaction_phases(
@@ -12096,7 +11290,7 @@ impl ProcessManager {
         if phase.requires_catalog_target()
             && let Some(images) = transaction.catalog()
         {
-            let current = self.registry.lock().await.clone();
+            let current = self.publication.registry().lock().await.clone();
             anyhow::ensure!(
                 current == *images.target(),
                 "lifecycle transaction {} is at phase {phase:?}, but its catalog target is not authoritative",
@@ -12303,7 +11497,7 @@ impl ProcessManager {
         }
         let transition_guards = self.lock_config_transition_paths(&transition_paths).await;
         let runtime_projection_guard = self.runtime_projection_lock.read().await;
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
 
         let resolution = self.resolve_lifecycle_target(&canonical).await?;
@@ -12351,7 +11545,7 @@ impl ProcessManager {
             .await?
         } else {
             let (catalog_base, mut catalog_target) = {
-                let registry = self.registry.lock().await;
+                let registry = self.publication.registry().lock().await;
                 (registry.clone(), registry.clone())
             };
             catalog_target.unregister_project(&canonical)?;
@@ -12371,7 +11565,7 @@ impl ProcessManager {
                 AttachmentTransactionImages::new(attachment_base, attachment_target),
             )?
         };
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         if let Some(instance_id) = expected_instance {
             self.clear_service_stop_suppressions(instance_id).await;
@@ -12816,7 +12010,7 @@ impl ProcessManager {
                     .map_or(CatalogPresence::Missing, |record| record.presence),
             ),
             LifecycleTargetResolution::UnresolvedLegacy => {
-                let registry = self.registry.lock().await;
+                let registry = self.publication.registry().lock().await;
                 (
                     registry
                         .unresolved_legacy
@@ -12920,7 +12114,7 @@ impl ProcessManager {
         filter: Option<ProjectFilter>,
     ) -> Result<Vec<ProjectListEntry>> {
         let (registry, registry_projects) = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             (registry.clone(), registry.project_entries_by_path())
         };
 
@@ -13115,7 +12309,7 @@ impl ProcessManager {
             let initial_target =
                 initial_resolution.into_mutation_target(&canonical, "Always On update")?;
             let Some(_initial_target) = initial_target else {
-                let publication_guard = self.lifecycle_publication_lock.lock().await;
+                let publication_guard = self.publication.lock().await;
                 self.ensure_lifecycle_publication_available()?;
                 let resolution = self.resolve_lifecycle_target(&canonical).await?;
                 anyhow::ensure!(
@@ -13129,7 +12323,7 @@ impl ProcessManager {
                     "project identity materialized while Always On was waiting for lifecycle ownership; retry the command"
                 );
                 let (catalog_base, mut catalog_target) = {
-                    let registry = self.registry.lock().await;
+                    let registry = self.publication.registry().lock().await;
                     (registry.clone(), registry.clone())
                 };
                 let changed = if enabled {
@@ -13159,13 +12353,16 @@ impl ProcessManager {
                     Vec::new(),
                     AttachmentTransactionImages::new(attachment_base, attachment_target),
                 )?;
-                self.create_and_apply_lifecycle_transaction_locked(&transaction)
-                    .await?;
+                self.create_and_apply_lifecycle_transaction_locked(
+                    &publication_guard,
+                    &transaction,
+                )
+                .await?;
                 drop(publication_guard);
                 drop(transition_guard);
                 return Ok(());
             };
-            let publication_guard = self.lifecycle_publication_lock.lock().await;
+            let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             let resolution = self.resolve_lifecycle_target(&canonical).await?;
             anyhow::ensure!(
@@ -13242,7 +12439,7 @@ impl ProcessManager {
                     attachment_target,
                 )
                 .await?;
-            self.create_and_apply_lifecycle_transaction_locked(&transaction)
+            self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
                 .await?;
             drop(publication_guard);
             drop(transition_guard);
@@ -13271,7 +12468,7 @@ impl ProcessManager {
         self.ensure_accepting_lifecycle_requests()?;
         let lifecycle_guard = self.attachment_transition_lock.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
-        let initial_catalog = self.registry.lock().await.clone();
+        let initial_catalog = self.publication.registry().lock().await.clone();
         let initial_instance_ids = initial_catalog
             .instances
             .keys()
@@ -13295,10 +12492,10 @@ impl ProcessManager {
         );
         let transition_guards = self.lock_config_transition_paths(&transition_paths).await;
         let runtime_projection_guard = self.runtime_projection_lock.write().await;
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
 
-        let catalog_base = self.registry.lock().await.clone();
+        let catalog_base = self.publication.registry().lock().await.clone();
         anyhow::ensure!(
             catalog_base
                 .instances
@@ -13415,7 +12612,7 @@ impl ProcessManager {
             prepared_availability,
             AttachmentTransactionImages::new(attachment_base, attachment_target),
         )?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         let retired_paths = removed_paths.clone();
         self.retire_config_reload_paths(removed_paths, removed_set.clone())
@@ -13598,7 +12795,7 @@ impl ProcessManager {
             };
         }
         let instance_ids = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             registry.instances.keys().copied().collect::<Vec<_>>()
         };
         let due_instance_ids = self.due_availability_retry_instance_ids(&instance_ids);
@@ -13831,7 +13028,7 @@ impl ProcessManager {
         }
         let canonical = Self::canonicalize_path(path);
         if let Ok(discovery) = Registry::discover(canonical.clone()).await {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             let mut candidate = registry.clone();
             let instance_id = candidate.register_project(discovery, None).ok()?;
             return registry
@@ -13840,7 +13037,7 @@ impl ProcessManager {
                 .then_some((instance_id, canonical));
         }
 
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         registry.instances.iter().find_map(|(instance_id, record)| {
             (record.presence == CatalogPresence::Active
                 && record.current_path.as_deref() == Some(canonical.as_path()))
@@ -13882,7 +13079,11 @@ impl ProcessManager {
             return Ok(AvailabilityManagementState::PendingInitial);
         }
         anyhow::ensure!(
-            self.lifecycle_journal.migration_marker().await?.is_none(),
+            self.publication
+                .lifecycle_journal()
+                .migration_marker()
+                .await?
+                .is_none(),
             "project instance {instance_id} is missing availability state after lifecycle-v2 migration; restart locald to recover authoritative lifecycle state"
         );
         Ok(AvailabilityManagementState::LegacyUnmanaged)
@@ -13956,7 +13157,7 @@ impl ProcessManager {
         &self,
         instance_id: ProjectInstanceId,
     ) -> Result<Option<anyhow::Error>> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let _publication_guard = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
         match self.availability_management_state(instance_id).await? {
@@ -13983,7 +13184,7 @@ impl ProcessManager {
     }
 
     async fn finish_explicit_runtime_recovery(&self, instance_id: ProjectInstanceId) -> Result<()> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let _publication_guard = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
         match self.availability_management_state(instance_id).await? {
@@ -14012,7 +13213,7 @@ impl ProcessManager {
     }
 
     async fn availability_authorizes_start(&self, instance_id: ProjectInstanceId) -> Result<()> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let _publication_guard = self.publication.lock().await;
         self.availability_authorizes_start_locked(instance_id).await
     }
 
@@ -14054,7 +13255,7 @@ impl ProcessManager {
         &self,
         instance_id: ProjectInstanceId,
     ) -> Result<()> {
-        let _publication_guard = self.lifecycle_publication_lock.lock().await;
+        let _publication_guard = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
         match self.availability_management_state(instance_id).await? {
@@ -14092,7 +13293,7 @@ impl ProcessManager {
     }
 
     async fn active_path_for_instance(&self, instance_id: ProjectInstanceId) -> Option<PathBuf> {
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         registry.instances.get(&instance_id).and_then(|record| {
             (record.presence == CatalogPresence::Active)
                 .then(|| record.current_path.clone())
@@ -14116,7 +13317,8 @@ impl ProcessManager {
 
     async fn path_matches_instance(&self, path: &Path, instance_id: ProjectInstanceId) -> bool {
         let record = self
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -14180,7 +13382,7 @@ impl ProcessManager {
                 .collect::<Vec<_>>()
         };
         if runtimes.is_empty() {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             return registry
                 .published_declarations_for_instance(instance_id)
                 .is_some_and(|declarations| !declarations.is_empty());
@@ -14238,7 +13440,14 @@ impl ProcessManager {
                 .into_iter()
                 .collect::<Vec<_>>()
         };
-        if let Some(record) = self.registry.lock().await.instances.get(&instance_id) {
+        if let Some(record) = self
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .get(&instance_id)
+        {
             paths.push(Self::canonicalize_path(&record.last_known_path));
             paths.extend(
                 record
@@ -14277,7 +13486,7 @@ impl ProcessManager {
         self.ensure_accepting_lifecycle_requests()?;
         let coordinator = self.availability_coordinator(instance_id).await;
         let availability_guard = coordinator.runtime.lock().await;
-        let publication_guard = self.lifecycle_publication_lock.lock().await;
+        let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
         let requested_path = Self::canonicalize_path(&requested_path);
         let target = match self.resolve_lifecycle_target(&requested_path).await? {
@@ -14420,7 +13629,7 @@ impl ProcessManager {
                 attachment_target,
             )
             .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&transaction)
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
         self.clear_service_stop_suppressions(instance_id).await;
         drop(publication_guard);
@@ -14659,7 +13868,7 @@ impl ProcessManager {
         let mut durability_error = None;
         loop {
             self.ensure_accepting_lifecycle_requests()?;
-            let publication_guard = self.lifecycle_publication_lock.lock().await;
+            let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             let mut availability = match self.load_availability(instance_id).await {
                 Ok(availability) => availability,
@@ -14749,7 +13958,7 @@ impl ProcessManager {
 
             let Some(project_path) = project_path else {
                 let action = self.stop_project_instance(instance_id).await;
-                let _publication_guard = self.lifecycle_publication_lock.lock().await;
+                let _publication_guard = self.publication.lock().await;
                 self.ensure_lifecycle_publication_available()?;
                 if matches!(decision, ConvergenceDecision::EnsureUp) && action.is_ok() {
                     let message = restore_error.map_or_else(
@@ -14869,7 +14078,7 @@ impl ProcessManager {
                 None
             };
 
-            let _publication_guard = self.lifecycle_publication_lock.lock().await;
+            let _publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
             let (latest_decision, latest_durability_error) =
                 match Self::sweep_availability(&mut availability).await {
@@ -15177,7 +14386,7 @@ impl ProcessManager {
         instance_id: Option<ProjectInstanceId>,
         name: &str,
     ) -> Result<Option<ServiceKey>> {
-        let registry = self.registry.lock().await;
+        let registry = self.publication.registry().lock().await;
         let mut matches = Vec::new();
         for (candidate_instance, declarations) in registry.published_declarations() {
             if instance_id.is_some_and(|expected| expected != candidate_instance) {
@@ -15221,7 +14430,7 @@ impl ProcessManager {
             return Ok(None);
         };
         let projection = {
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             registry
                 .instances
                 .get(&key.instance())

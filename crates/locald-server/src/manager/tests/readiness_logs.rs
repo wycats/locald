@@ -641,8 +641,8 @@ PATH = "/usr/bin:/bin"
             ServiceRuntime::None => panic!("healthy dependent must remain active"),
         }
     };
-    let active_domain_index = manager.domain_index.snapshot();
-    let active_catalog = manager.registry.lock().await.clone();
+    let active_domain_index = manager.publication.domain_index().snapshot();
+    let active_catalog = manager.publication.registry().lock().await.clone();
 
     let canonical_project =
         std::fs::canonicalize(&project_path).expect("canonical generated dependency project");
@@ -732,9 +732,9 @@ PATH = "/usr/bin:/bin"
     drop(services);
     assert!(Arc::ptr_eq(
         &active_domain_index,
-        &manager.domain_index.snapshot()
+        &manager.publication.domain_index().snapshot()
     ));
-    assert_eq!(*manager.registry.lock().await, active_catalog);
+    assert_eq!(*manager.publication.registry().lock().await, active_catalog);
     manager
         .watch_cleanup
         .with_watcher_for_test(&canonical_project, |watcher| {
@@ -1082,7 +1082,8 @@ async fn agent_inspect_does_not_treat_a_non_git_replacement_as_the_stale_git_ins
     assert_eq!(status.registration, AgentProjectRegistration::Unregistered);
     assert_eq!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .agent_binding(&unbound.conversation),
@@ -1091,7 +1092,7 @@ async fn agent_inspect_does_not_treat_a_non_git_replacement_as_the_stale_git_ins
 
     let bound = test_agent_context(&project_path, "historical Git conversation");
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let mut candidate = registry.clone();
         candidate
             .bind_agent_conversation(bound.conversation.clone(), historical_instance)
@@ -1127,7 +1128,7 @@ async fn agent_inspect_binding_commit_does_not_recreate_a_forgotten_project() {
     let context = test_agent_context(&project_path, "inspect-forget conversation");
 
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let mut candidate = registry.clone();
         assert!(
             candidate
@@ -1147,7 +1148,7 @@ async fn agent_inspect_binding_commit_does_not_recreate_a_forgotten_project() {
             .expect("recheck captured inspect target"),
         "inspection reports the forgotten project as unregistered"
     );
-    let registry = manager.registry.lock().await;
+    let registry = manager.publication.registry().lock().await;
     assert!(!registry.instances.contains_key(&instance_id));
     assert_eq!(registry.agent_binding(&context.conversation), None);
 }
@@ -1186,7 +1187,15 @@ health_check = "true"
         .await
         .expect("inspect unregistered project");
     assert_eq!(before.registration, AgentProjectRegistration::Unregistered);
-    assert!(manager.registry.lock().await.instances.is_empty());
+    assert!(
+        manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
 
     let status = manager
         .agent_ensure_project(&first, Some("/agent/bin:/usr/bin".to_owned()))
@@ -1204,7 +1213,8 @@ health_check = "true"
     );
 
     let instance_id = manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .agent_binding(&first.conversation)
@@ -1242,7 +1252,8 @@ health_check = "true"
     );
     assert_eq!(
         reopened
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .agent_binding(&first.conversation),
@@ -1642,7 +1653,7 @@ command = "api"
         .prepublication_stop_plan(
             test_instance_id(),
             &next_config,
-            manager.domain_index.snapshot(),
+            manager.publication.domain_index().snapshot(),
             &dot_env_vars,
             None,
             PrepublicationStopOptions {

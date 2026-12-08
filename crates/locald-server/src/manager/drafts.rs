@@ -94,7 +94,7 @@ impl ProcessManager {
             );
             let discovery = Registry::discover(path.clone()).await?;
             let instance = {
-                let registry = self.registry.lock().await;
+                let registry = self.publication.registry().lock().await;
                 Self::registered_instance_for_discovery(&registry, &discovery)
             };
             match instance {
@@ -103,7 +103,7 @@ impl ProcessManager {
             }
         } else {
             let discovery = Registry::discover(path.clone()).await?;
-            let registry = self.registry.lock().await;
+            let registry = self.publication.registry().lock().await;
             ensure!(
                 Self::registered_instance_for_discovery(&registry, &discovery).is_none()
                     && !registry.unresolved_legacy.contains_key(&path)
@@ -369,7 +369,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             // A previously missing checkout has returned at its exact recorded
             // locator. Startup must verify and recover it independently too.
             {
-                let mut catalog = pm.registry.lock().await;
+                let mut catalog = pm.publication.registry().lock().await;
                 for instance in [independent, waiting] {
                     let record = catalog.instances.get_mut(&instance).unwrap();
                     record.current_path = None;
@@ -380,7 +380,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
 
             let restored = manager(dir.path(), true).await;
             assert_eq!(
-                restored.registry.lock().await.instances[&independent].presence,
+                restored.publication.registry().lock().await.instances[&independent].presence,
                 locald_core::CatalogPresence::Missing
             );
             restored
@@ -436,7 +436,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             );
             assert_eq!(status.service_details[0].instance_id, Some(independent));
             assert_eq!(
-                restored.registry.lock().await.instances[&independent].presence,
+                restored.publication.registry().lock().await.instances[&independent].presence,
                 locald_core::CatalogPresence::Active
             );
             assert_ne!(
@@ -479,7 +479,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
                     .unwrap()
                     .is_paused()
             );
-            let catalog_before = restored.registry.lock().await.clone();
+            let catalog_before = restored.publication.registry().lock().await.clone();
             std::fs::rename(&paths[0], dir.path().join("retired-checkout")).unwrap();
             std::fs::create_dir(&paths[0]).unwrap();
             crate::manager::tests::git(&paths[0], &["init", "--quiet"]);
@@ -493,7 +493,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             assert!(restored.project_verification_pending(waiting));
             assert!(!restored.project_runtime_exists(waiting).await);
             assert_eq!(
-                restored.registry.lock().await.instances[&waiting],
+                restored.publication.registry().lock().await.instances[&waiting],
                 catalog_before.instances[&waiting]
             );
             assert_eq!(

@@ -276,24 +276,20 @@ async fn blocked_hosts_convergence_does_not_own_publisher_transition_boundary() 
     // lifecycle journal transaction; that healthy outer marker must not
     // turn a blocked hosts writer into lease-operation starvation.
     manager
-        .lifecycle_recovery_required
-        .store(true, AtomicOrdering::Release);
+        .publication
+        .set_lifecycle_recovery_required_for_test(true);
 
     let publishing_manager = manager.clone();
     let publication = tokio::spawn(async move {
-        let _publication_guard = publishing_manager.lifecycle_publication_lock.lock().await;
+        let publication_guard = publishing_manager.publication.lock().await;
         publishing_manager
-            .publish_catalog_transition_locked(catalog_base, catalog_target)
+            .publish_catalog_transition_locked(&publication_guard, catalog_base, catalog_target)
             .await
             .into_result()
     });
     entered.notified().await;
 
-    assert!(
-        manager
-            .catalog_publication_in_flight
-            .load(AtomicOrdering::Acquire)
-    );
+    assert!(manager.publication.is_catalog_publication_in_flight());
     assert!(manager.publisher_transition_lock.try_lock().is_ok());
     assert!(manager.ensure_publisher_mutation_available().is_ok());
 
@@ -303,13 +299,9 @@ async fn blocked_hosts_convergence_does_not_own_publisher_transition_boundary() 
         .expect("catalog publication task")
         .expect("catalog publication completes");
     manager
-        .lifecycle_recovery_required
-        .store(false, AtomicOrdering::Release);
-    assert!(
-        !manager
-            .catalog_publication_in_flight
-            .load(AtomicOrdering::Acquire)
-    );
+        .publication
+        .set_lifecycle_recovery_required_for_test(false);
+    assert!(!manager.publication.is_catalog_publication_in_flight());
 }
 
 #[tokio::test]
@@ -349,7 +341,8 @@ async fn catalog_v5_migration_backs_up_and_publishes_v6_transactionally() {
     );
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_base.storage_path())
             .await
             .expect("load cleared migration journal")
@@ -497,14 +490,14 @@ async fn failed_candidate_hosts_restore_previous_set_without_publishing_catalog(
         Arc::new(StdMutex::new(VecDeque::from([true, false]))),
     ));
 
-    let _publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .publish_catalog_transition_locked(catalog_base.clone(), catalog_target)
+        .publish_catalog_transition_locked(&publication_guard, catalog_base.clone(), catalog_target)
         .await
         .into_result()
         .expect_err("candidate hosts must fail");
     assert!(error.to_string().contains("candidate complete hosts"));
-    assert_eq!(*manager.registry.lock().await, catalog_base);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_base);
     assert_eq!(
         calls
             .lock()
@@ -514,7 +507,8 @@ async fn failed_candidate_hosts_restore_previous_set_without_publishing_catalog(
     );
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_base.storage_path())
             .await
             .expect("load cleared aborted journal")
@@ -522,8 +516,8 @@ async fn failed_candidate_hosts_restore_previous_set_without_publishing_catalog(
     );
     assert!(
         !manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
 }
 
@@ -539,7 +533,7 @@ async fn publisher_resolution_returns_unregistered_git_identity_without_catalog_
     )
     .expect("write Git project config");
     let manager = unregistered_availability_manager(directory.path());
-    let catalog_before = manager.registry.lock().await.clone();
+    let catalog_before = manager.publication.registry().lock().await.clone();
 
     let resolved = manager
         .resolve_published_endpoint_project_instance(&project_path)
@@ -554,7 +548,7 @@ async fn publisher_resolution_returns_unregistered_git_identity_without_catalog_
         .resolve_published_endpoint_project_instance(&project_path)
         .await
         .expect("repeat stable unregistered Git identity resolution");
-    let catalog_after = manager.registry.lock().await.clone();
+    let catalog_after = manager.publication.registry().lock().await.clone();
 
     assert_eq!(resolved, expected);
     assert_eq!(repeated, expected);
@@ -580,7 +574,15 @@ async fn publisher_resolution_requires_catalog_identity_for_non_git_projects() {
         .expect_err("unregistered non-Git identity must not be synthesized");
 
     assert!(format!("{error:#}").contains("run `locald up` once"));
-    assert!(manager.registry.lock().await.instances.is_empty());
+    assert!(
+        manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -893,7 +895,8 @@ async fn owner_reconciliation_publishes_without_entering_runtime_prepare() {
         &["web"],
     );
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("seed completed migration authority");
@@ -1093,7 +1096,8 @@ async fn cold_v1_migration_backs_up_and_publishes_one_restart_stable_authority()
     assert!(paths.catalog.exists());
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .migration_marker()
             .await
             .expect("load cold v1 migration marker")
@@ -1101,7 +1105,8 @@ async fn cold_v1_migration_backs_up_and_publishes_one_restart_stable_authority()
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect cleared cold v1 journal")
@@ -1208,7 +1213,7 @@ async fn catalog_published_replay_requires_the_catalog_target() {
     let project_path = dir.path().join("catalog-phase-replay");
     let (manager, instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "catalog-phase").await;
-    let catalog_base = manager.registry.lock().await.clone();
+    let catalog_base = manager.publication.registry().lock().await.clone();
     let mut catalog_target = catalog_base.clone();
     catalog_target
         .instances
@@ -1234,16 +1239,18 @@ async fn catalog_published_replay_requires_the_catalog_target() {
     )
     .await;
 
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .apply_lifecycle_transaction_locked(&replay)
+        .apply_lifecycle_transaction_locked(&publication_guard, &replay)
         .await
         .expect_err("rolled-back catalog must block replay");
 
     assert!(format!("{error:#}").contains("catalog target is not authoritative"));
-    assert_eq!(*manager.registry.lock().await, catalog_base);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_base);
     assert_eq!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("reload blocked catalog journal")
@@ -1259,7 +1266,7 @@ async fn availability_published_replay_requires_every_availability_target() {
     let project_path = dir.path().join("availability-phase-replay");
     let (manager, instance_id, availability_data_dir) =
         availability_manager(dir.path(), &project_path, "availability-phase").await;
-    let catalog = manager.registry.lock().await.clone();
+    let catalog = manager.publication.registry().lock().await.clone();
     let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
         .await
         .expect("load replay availability");
@@ -1289,8 +1296,9 @@ async fn availability_published_replay_requires_every_availability_target() {
     )
     .await;
 
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .apply_lifecycle_transaction_locked(&replay)
+        .apply_lifecycle_transaction_locked(&publication_guard, &replay)
         .await
         .expect_err("rolled-back availability must block replay");
 
@@ -1298,7 +1306,8 @@ async fn availability_published_replay_requires_every_availability_target() {
     assert!(!availability_path(&availability_data_dir, instance_id).exists());
     assert_eq!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("reload blocked availability journal")
@@ -1599,7 +1608,7 @@ async fn direct_always_on_disable_publishes_during_prepare() {
         &["web"],
     );
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         assert!(registry.pin_project(&project_path));
         registry.save().await.expect("persist seeded catalog pin");
     }
@@ -1685,7 +1694,8 @@ async fn direct_always_on_disable_publishes_during_prepare() {
     );
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -1708,7 +1718,7 @@ async fn registry_unpin_publishes_always_on_disable_during_prepare() {
         &["web"],
     );
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         assert!(registry.pin_project(&project_path));
         registry.save().await.expect("persist seeded registry pin");
     }
@@ -1794,7 +1804,8 @@ async fn registry_unpin_publishes_always_on_disable_during_prepare() {
     );
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -3501,7 +3512,7 @@ domains = ["workbench"]
         .required_availability_instance_for_path(&project_path)
         .await
         .expect("resolve publisher pause instance");
-    let catalog = manager.registry.lock().await.clone();
+    let catalog = manager.publication.registry().lock().await.clone();
     drop(manager);
 
     let mut restarted = ProcessManager::new(
@@ -4062,7 +4073,7 @@ domains = ["workbench"]
         .await
         .expect("start project restart fixture");
     let (revision_before, declaration_before) = {
-        let catalog = manager.registry.lock().await;
+        let catalog = manager.publication.registry().lock().await;
         (
             catalog
                 .configuration_revision(instance_id)
@@ -4113,7 +4124,7 @@ domains = ["workbench"]
             .await
             .expect("read restarted project desired state")
     );
-    let catalog = manager.registry.lock().await;
+    let catalog = manager.publication.registry().lock().await;
     assert_eq!(
         catalog.configuration_revision(instance_id),
         Some(revision_before)

@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::support::*;
+use crate::catalog_publication::ensure_v5_backup;
 use locald_core::config::{ExecServiceConfig, LocaldConfig, ProjectConfig, ServiceConfig};
 use locald_core::registry::Registry;
 use locald_core::service::RuntimeState;
@@ -50,14 +51,14 @@ async fn catalog_publication_commits_hosts_catalog_and_live_index_as_one_transit
     let calls = Arc::new(StdMutex::new(Vec::new()));
     manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
 
-    let _publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     manager
-        .publish_catalog_transition_locked(catalog_base, catalog_target.clone())
+        .publish_catalog_transition_locked(&publication_guard, catalog_base, catalog_target.clone())
         .await
         .into_result()
         .expect("publish catalog transaction");
 
-    assert_eq!(*manager.registry.lock().await, catalog_target);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_target);
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
         catalog_target.domain_index()
@@ -71,7 +72,8 @@ async fn catalog_publication_commits_hosts_catalog_and_live_index_as_one_transit
     );
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_target.storage_path())
             .await
             .expect("load cleared catalog publication journal")
@@ -79,8 +81,8 @@ async fn catalog_publication_commits_hosts_catalog_and_live_index_as_one_transit
     );
     assert!(
         !manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
 }
 
@@ -95,7 +97,8 @@ async fn initial_lifecycle_migration_preserves_raw_v5_before_catalog_publication
     manager.set_host_syncer(MockHostSetWriter::noop());
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .migration_marker()
             .await
             .expect("inspect absent lifecycle marker")
@@ -121,7 +124,8 @@ async fn initial_lifecycle_migration_preserves_raw_v5_before_catalog_publication
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .migration_marker()
             .await
             .expect("load completed lifecycle marker")
@@ -129,7 +133,8 @@ async fn initial_lifecycle_migration_preserves_raw_v5_before_catalog_publication
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect cleared lifecycle journal")
@@ -158,7 +163,8 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
         .await
         .expect("initialize presence reconciliation availability");
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("publish completed lifecycle marker");
@@ -192,7 +198,7 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
             .expect("inspect presence-reconciled catalog"),
         Some(u64::from(locald_core::catalog::CATALOG_VERSION))
     );
-    let in_memory = manager.registry.lock().await.instances[&instance_id].clone();
+    let in_memory = manager.publication.registry().lock().await.instances[&instance_id].clone();
     assert_eq!(in_memory, catalog_base.instances[&instance_id]);
     assert!(in_memory.current_path.is_some());
     let durable = Registry::load_from_paths_for_lifecycle_recovery(
@@ -207,7 +213,8 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect cleared presence lifecycle journal")
@@ -215,7 +222,8 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
     );
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_base.storage_path())
             .await
             .expect("inspect cleared presence catalog journal")
@@ -250,7 +258,8 @@ async fn initial_lifecycle_migration_still_accepts_a_v2_catalog_source() {
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .migration_marker()
             .await
             .expect("load completed v2 lifecycle marker")
@@ -273,7 +282,8 @@ async fn prepared_catalog_v5_migration_recovers_then_retries_from_exact_backup()
         CatalogPublicationTransaction::new_v5_migration(catalog_base.clone(), &previous_hosts)
             .expect("prepare migration transaction");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .create(&transaction)
         .await
         .expect("persist prepared migration");
@@ -308,7 +318,8 @@ async fn catalog_target_without_durable_storage_preserves_prepared_recovery_auth
     let (_directory, mut manager, catalog_base, catalog_target, _previous_hosts, _candidate_hosts) =
         catalog_publication_fixture().await;
     manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .commit_candidate(catalog_target.clone())
@@ -320,9 +331,9 @@ async fn catalog_target_without_durable_storage_preserves_prepared_recovery_auth
     let calls = Arc::new(StdMutex::new(Vec::new()));
     manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
 
-    let _publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .publish_catalog_transition_locked(catalog_base, catalog_target.clone())
+        .publish_catalog_transition_locked(&publication_guard, catalog_base, catalog_target.clone())
         .await
         .into_result()
         .expect_err("an in-memory-only target must require startup recovery");
@@ -335,7 +346,8 @@ async fn catalog_target_without_durable_storage_preserves_prepared_recovery_auth
             .is_empty()
     );
     let journal = manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .load(catalog_target.storage_path())
         .await
         .expect("load preserved target-only journal")
@@ -343,8 +355,8 @@ async fn catalog_target_without_durable_storage_preserves_prepared_recovery_auth
     assert_eq!(journal.phase(), CatalogPublicationPhase::Prepared);
     assert!(
         manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
@@ -365,7 +377,8 @@ async fn catalog_target_replay_rejects_every_non_exact_durable_entry() {
             _candidate_hosts,
         ) = catalog_publication_fixture().await;
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .commit_candidate(catalog_target.clone())
@@ -400,9 +413,13 @@ async fn catalog_target_replay_rejects_every_non_exact_durable_entry() {
         let calls = Arc::new(StdMutex::new(Vec::new()));
         manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
 
-        let _publication_guard = manager.lifecycle_publication_lock.lock().await;
+        let publication_guard = manager.publication.lock().await;
         let error = match manager
-            .publish_catalog_transition_locked(catalog_base, catalog_target.clone())
+            .publish_catalog_transition_locked(
+                &publication_guard,
+                catalog_base,
+                catalog_target.clone(),
+            )
             .await
             .into_result()
         {
@@ -422,7 +439,8 @@ async fn catalog_target_replay_rejects_every_non_exact_durable_entry() {
             "{case}: host publication must not begin"
         );
         let journal = manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_target.storage_path())
             .await
             .unwrap_or_else(|error| panic!("{case}: load recovery authority: {error}"))
@@ -430,8 +448,8 @@ async fn catalog_target_replay_rejects_every_non_exact_durable_entry() {
         assert_eq!(journal.phase(), CatalogPublicationPhase::Prepared, "{case}");
         assert!(
             manager
-                .catalog_publication_recovery_required
-                .load(Ordering::Acquire),
+                .publication
+                .is_catalog_publication_recovery_required(),
             "{case}"
         );
         assert_eq!(
@@ -448,7 +466,8 @@ async fn failed_hosts_phase_persistence_restores_previous_hosts_before_returning
         catalog_publication_fixture().await;
     let calls = Arc::new(StdMutex::new(Vec::new()));
     let journal_path = manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .journal_path()
         .to_path_buf();
     manager.set_host_syncer(MockHostSetWriter::with_hook(calls.clone(), {
@@ -466,16 +485,16 @@ async fn failed_hosts_phase_persistence_restores_previous_hosts_before_returning
         }
     }));
 
-    let _publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .publish_catalog_transition_locked(catalog_base.clone(), catalog_target)
+        .publish_catalog_transition_locked(&publication_guard, catalog_base.clone(), catalog_target)
         .await
         .into_result()
         .expect_err("malformed phase authority must fail publication");
 
     assert!(error.to_string().contains("applied complete hosts"));
     assert!(format!("{error:#}").contains("failed to load"));
-    assert_eq!(*manager.registry.lock().await, catalog_base);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_base);
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
         catalog_base.domain_index()
@@ -495,8 +514,8 @@ async fn failed_hosts_phase_persistence_restores_previous_hosts_before_returning
     );
     assert!(
         manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
 }
 
@@ -508,7 +527,7 @@ async fn failed_catalog_commit_preserves_aborted_authority_when_base_storage_is_
     let observed_rollback_phases = Arc::new(StdMutex::new(Vec::new()));
     manager.set_host_syncer(MockHostSetWriter::with_hook(calls.clone(), {
         let observed_rollback_phases = observed_rollback_phases.clone();
-        let journal = manager.catalog_publication_journal.clone();
+        let journal = manager.publication.catalog_publication_journal().clone();
         let catalog_path = catalog_base.storage_path().to_path_buf();
         move |call_number, _| {
             let observed_rollback_phases = observed_rollback_phases.clone();
@@ -540,16 +559,16 @@ async fn failed_catalog_commit_preserves_aborted_authority_when_base_storage_is_
         }
     }));
 
-    let _publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .publish_catalog_transition_locked(catalog_base.clone(), catalog_target)
+        .publish_catalog_transition_locked(&publication_guard, catalog_base.clone(), catalog_target)
         .await
         .into_result()
         .expect_err("catalog replacement over a directory must fail");
 
     assert!(error.to_string().contains("candidate catalog"));
     assert!(format!("{error:#}").contains("not a regular file"));
-    assert_eq!(*manager.registry.lock().await, catalog_base);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_base);
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
         &DomainIndex::default(),
@@ -571,7 +590,8 @@ async fn failed_catalog_commit_preserves_aborted_authority_when_base_storage_is_
         "rollback becomes visible only after durable abort authority"
     );
     let journal = manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .load(catalog_base.storage_path())
         .await
         .expect("load preserved failed catalog publication")
@@ -579,8 +599,8 @@ async fn failed_catalog_commit_preserves_aborted_authority_when_base_storage_is_
     assert_eq!(journal.phase(), CatalogPublicationPhase::Aborted);
     assert!(
         manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
 }
 
@@ -594,14 +614,14 @@ async fn failed_hosts_rollback_preserves_aborted_recovery_authority() {
         Arc::new(StdMutex::new(VecDeque::from([true, true]))),
     ));
 
-    let _publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .publish_catalog_transition_locked(catalog_base.clone(), catalog_target)
+        .publish_catalog_transition_locked(&publication_guard, catalog_base.clone(), catalog_target)
         .await
         .into_result()
         .expect_err("candidate and rollback must fail");
     assert!(error.to_string().contains("failed to restore"));
-    assert_eq!(*manager.registry.lock().await, catalog_base);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_base);
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
         &DomainIndex::default(),
@@ -615,7 +635,8 @@ async fn failed_hosts_rollback_preserves_aborted_recovery_authority() {
         &[candidate_hosts.as_strings(), previous_hosts.as_strings()]
     );
     let journal = manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .load(catalog_base.storage_path())
         .await
         .expect("load preserved aborted journal")
@@ -623,8 +644,8 @@ async fn failed_hosts_rollback_preserves_aborted_recovery_authority() {
     assert_eq!(journal.phase(), CatalogPublicationPhase::Aborted);
     assert!(
         manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
 }
 
@@ -641,7 +662,8 @@ async fn catalog_publication_recovery_rolls_hosts_applied_forward() {
     .expect("build recovery transaction");
     let generation = transaction.target_generation();
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .create(&transaction)
         .await
         .expect("prepare recovery journal");
@@ -649,7 +671,8 @@ async fn catalog_publication_recovery_rolls_hosts_applied_forward() {
         .await
         .expect("remove base catalog to model first-publication recovery");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .advance(
             generation,
             CatalogPublicationPhase::Prepared,
@@ -666,7 +689,7 @@ async fn catalog_publication_recovery_rolls_hosts_applied_forward() {
         .await
         .expect("recover hosts-applied transaction");
 
-    assert_eq!(*manager.registry.lock().await, catalog_target);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_target);
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
         catalog_target.domain_index()
@@ -680,7 +703,8 @@ async fn catalog_publication_recovery_rolls_hosts_applied_forward() {
     );
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_target.storage_path())
             .await
             .expect("load cleared recovered journal")
@@ -701,12 +725,14 @@ async fn catalog_publication_recovery_finishes_hosts_applied_with_durable_target
     .expect("build post-rename recovery transaction");
     let generation = transaction.target_generation();
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .create(&transaction)
         .await
         .expect("prepare post-rename recovery journal");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .advance(
             generation,
             CatalogPublicationPhase::Prepared,
@@ -716,7 +742,8 @@ async fn catalog_publication_recovery_finishes_hosts_applied_with_durable_target
         .await
         .expect("record post-rename hosts phase");
     manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .commit_candidate(catalog_target.clone())
@@ -730,7 +757,7 @@ async fn catalog_publication_recovery_finishes_hosts_applied_with_durable_target
         .await
         .expect("finish post-rename hosts-applied recovery");
 
-    assert_eq!(*manager.registry.lock().await, catalog_target);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_target);
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
         catalog_target.domain_index()
@@ -744,7 +771,8 @@ async fn catalog_publication_recovery_finishes_hosts_applied_with_durable_target
     );
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_target.storage_path())
             .await
             .expect("load cleared post-rename journal")
@@ -764,7 +792,8 @@ async fn catalog_publication_recovery_rolls_prepared_back() {
     )
     .expect("build recovery transaction");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .create(&transaction)
         .await
         .expect("prepare recovery journal");
@@ -779,7 +808,7 @@ async fn catalog_publication_recovery_rolls_prepared_back() {
         .await
         .expect("recover prepared transaction");
 
-    assert_eq!(*manager.registry.lock().await, catalog_base);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_base);
     let restored: serde_json::Value = serde_json::from_slice(
         &tokio::fs::read(catalog_base.storage_path())
             .await
@@ -799,7 +828,8 @@ async fn catalog_publication_recovery_rolls_prepared_back() {
     );
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(catalog_base.storage_path())
             .await
             .expect("load cleared rollback journal")
@@ -820,12 +850,14 @@ async fn catalog_publication_recovery_reaffirms_state_committed_hosts() {
     .expect("build state-committed recovery transaction");
     let generation = transaction.target_generation();
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .create(&transaction)
         .await
         .expect("prepare state-committed recovery journal");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .advance(
             generation,
             CatalogPublicationPhase::Prepared,
@@ -835,14 +867,16 @@ async fn catalog_publication_recovery_reaffirms_state_committed_hosts() {
         .await
         .expect("record state-committed hosts");
     manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .commit_candidate(catalog_target.clone())
         .await
         .expect("publish state-committed target fixture");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .advance(
             generation,
             CatalogPublicationPhase::HostsApplied,
@@ -859,7 +893,7 @@ async fn catalog_publication_recovery_reaffirms_state_committed_hosts() {
         .await
         .expect("recover state-committed transaction");
 
-    assert_eq!(*manager.registry.lock().await, catalog_target);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_target);
     assert_eq!(
         manager.domain_index().snapshot().as_ref(),
         catalog_target.domain_index()
@@ -886,12 +920,14 @@ async fn catalog_publication_recovery_reaffirms_aborted_previous_hosts() {
     .expect("build aborted recovery transaction");
     let generation = transaction.target_generation();
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .create(&transaction)
         .await
         .expect("prepare aborted recovery journal");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .advance(
             generation,
             CatalogPublicationPhase::Prepared,
@@ -908,7 +944,7 @@ async fn catalog_publication_recovery_reaffirms_aborted_previous_hosts() {
         .await
         .expect("recover aborted transaction");
 
-    assert_eq!(*manager.registry.lock().await, catalog_base);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_base);
     assert_eq!(
         calls
             .lock()
@@ -943,7 +979,8 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
         .expect("build v3 recovery transaction");
         let generation = transaction.target_generation();
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .create(&transaction)
             .await
             .expect("prepare v3 recovery journal");
@@ -952,7 +989,8 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
             CatalogPublicationPhase::Prepared => {}
             CatalogPublicationPhase::Aborted => {
                 manager
-                    .catalog_publication_journal
+                    .publication
+                    .catalog_publication_journal()
                     .advance(
                         generation,
                         CatalogPublicationPhase::Prepared,
@@ -964,7 +1002,8 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
             }
             CatalogPublicationPhase::HostsApplied | CatalogPublicationPhase::StateCommitted => {
                 manager
-                    .catalog_publication_journal
+                    .publication
+                    .catalog_publication_journal()
                     .advance(
                         generation,
                         CatalogPublicationPhase::Prepared,
@@ -974,7 +1013,8 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
                     .await
                     .expect("record hosts-applied v3 recovery phase");
                 manager
-                    .registry
+                    .publication
+                    .registry()
                     .lock()
                     .await
                     .commit_candidate(catalog_target.clone())
@@ -982,7 +1022,8 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
                     .expect("publish v3 recovery target fixture");
                 if phase == CatalogPublicationPhase::StateCommitted {
                     manager
-                        .catalog_publication_journal
+                        .publication
+                        .catalog_publication_journal()
                         .advance(
                             generation,
                             CatalogPublicationPhase::HostsApplied,
@@ -1017,7 +1058,11 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
             .await
             .unwrap_or_else(|error| panic!("recover {phase:?} v3 publication: {error:#}"));
 
-        assert_eq!(*manager.registry.lock().await, *expected, "{phase:?}");
+        assert_eq!(
+            *manager.publication.registry().lock().await,
+            *expected,
+            "{phase:?}"
+        );
         assert_eq!(
             manager.domain_index().snapshot().as_ref(),
             expected.domain_index(),
@@ -1045,7 +1090,8 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
         );
         assert!(
             manager
-                .catalog_publication_journal
+                .publication
+                .catalog_publication_journal()
                 .load(expected.storage_path())
                 .await
                 .expect("load cleared v3 recovery journal")
@@ -1054,8 +1100,8 @@ async fn catalog_publication_recovery_compares_supported_v3_catalogs_semanticall
         );
         assert!(
             !manager
-                .catalog_publication_recovery_required
-                .load(Ordering::Acquire),
+                .publication
+                .is_catalog_publication_recovery_required(),
             "{phase:?}"
         );
     }
@@ -1073,7 +1119,8 @@ async fn catalog_publication_recovery_rejects_an_unrelated_catalog_image() {
     )
     .expect("build mismatched recovery transaction");
     manager
-        .catalog_publication_journal
+        .publication
+        .catalog_publication_journal()
         .create(&transaction)
         .await
         .expect("prepare mismatched recovery journal");
@@ -1085,7 +1132,8 @@ async fn catalog_publication_recovery_rejects_an_unrelated_catalog_image() {
         .expect("fixture instance")
         .display_name = Some("unrelated-catalog-image".to_owned());
     manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .commit_candidate(unrelated.clone())
@@ -1097,10 +1145,11 @@ async fn catalog_publication_recovery_rejects_an_unrelated_catalog_image() {
         .await
         .expect_err("unrelated catalog must block recovery");
     assert!(error.to_string().contains("exact base catalog"));
-    assert_eq!(*manager.registry.lock().await, unrelated);
+    assert_eq!(*manager.publication.registry().lock().await, unrelated);
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(transaction.catalog_path())
             .await
             .expect("load preserved mismatched journal")
@@ -1108,8 +1157,8 @@ async fn catalog_publication_recovery_rejects_an_unrelated_catalog_image() {
     );
     assert!(
         manager
-            .catalog_publication_recovery_required
-            .load(Ordering::Acquire)
+            .publication
+            .is_catalog_publication_recovery_required()
     );
 }
 
@@ -1177,7 +1226,8 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         let calls = Arc::new(StdMutex::new(Vec::new()));
         manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
             .await
             .expect("establish completed migration marker");
@@ -1195,7 +1245,8 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         )
         .expect("build paired outer lifecycle transaction");
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .create(&lifecycle)
             .await
             .expect("prepare paired outer lifecycle journal");
@@ -1213,13 +1264,15 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         .expect("build paired inner publication transaction");
         let generation = publication.target_generation();
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .create(&publication)
             .await
             .expect("prepare paired inner publication journal");
         if hosts_applied {
             manager
-                .catalog_publication_journal
+                .publication
+                .catalog_publication_journal()
                 .advance(
                     generation,
                     CatalogPublicationPhase::Prepared,
@@ -1231,7 +1284,8 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         }
         if publish_target {
             manager
-                .registry
+                .publication
+                .registry()
                 .lock()
                 .await
                 .commit_candidate(catalog_target.clone())
@@ -1240,7 +1294,8 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         }
         if state_committed {
             manager
-                .catalog_publication_journal
+                .publication
+                .catalog_publication_journal()
                 .advance(
                     generation,
                     CatalogPublicationPhase::HostsApplied,
@@ -1260,7 +1315,11 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
             .await
             .unwrap_or_else(|error| panic!("{label}: recover outer lifecycle: {error:#}"));
 
-        assert_eq!(*manager.registry.lock().await, catalog_target, "{label}");
+        assert_eq!(
+            *manager.publication.registry().lock().await,
+            catalog_target,
+            "{label}"
+        );
         assert_eq!(
             manager.domain_index().snapshot().as_ref(),
             catalog_target.domain_index(),
@@ -1279,7 +1338,8 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         );
         assert!(
             manager
-                .catalog_publication_journal
+                .publication
+                .catalog_publication_journal()
                 .load(&catalog_path)
                 .await
                 .expect("load paired inner journal")
@@ -1288,7 +1348,8 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         );
         assert!(
             manager
-                .lifecycle_journal
+                .publication
+                .lifecycle_journal()
                 .load()
                 .await
                 .expect("load paired outer journal")
@@ -1297,12 +1358,12 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
         );
         assert!(
             !manager
-                .catalog_publication_recovery_required
-                .load(Ordering::Acquire),
+                .publication
+                .is_catalog_publication_recovery_required(),
             "{label}"
         );
         assert!(
-            !manager.lifecycle_recovery_required.load(Ordering::Acquire),
+            !manager.publication.is_lifecycle_recovery_required(),
             "{label}"
         );
         let calls = calls.lock().expect("paired host sync mutex poisoned");
@@ -1667,7 +1728,8 @@ async fn broken_legacy_owner_does_not_starve_later_owner_revalidation() {
     .expect("create owner reconciliation manager");
     manager.set_host_syncer(MockHostSetWriter::noop());
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("seed completed migration authority");
@@ -1802,24 +1864,28 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
     )
     .expect("prepare cold v1 replay transaction");
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .backup_v1_file(LegacyV1File::Registry, &paths.legacy_registry)
         .await
         .expect("backup prepared cold v1 registry");
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .backup_v1_file(LegacyV1File::Attachments, &paths.legacy_attachments)
         .await
         .expect("backup prepared cold v1 attachments");
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .create(&transaction)
         .await
         .expect("persist Prepared cold v1 journal");
     assert!(!paths.catalog.exists());
 
     let preflight = manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .preflight()
         .await
         .expect("preflight Prepared cold v1 journal");
@@ -1871,10 +1937,14 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
     assert!(!paths.catalog.exists());
     assert!(availability_path(&availability_data_dir, instance_id).exists());
     assert!(!availability_path(&availability_data_dir, rediscovered_instance).exists());
-    assert_eq!(*fresh.registry.lock().await, rebound_prepared_catalog);
+    assert_eq!(
+        *fresh.publication.registry().lock().await,
+        rebound_prepared_catalog
+    );
     assert!(
         fresh
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .migration_marker()
             .await
             .expect("load replayed cold v1 marker")
@@ -1882,7 +1952,8 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
     );
     assert!(
         fresh
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect cleared cold v1 journal")
@@ -1919,7 +1990,7 @@ async fn migration_preserves_existing_availability_as_lifecycle_authority() {
         .expect("read authoritative availability");
 
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         registry
             .instances
             .get_mut(&instance_id)
@@ -1971,7 +2042,8 @@ async fn migration_preserves_existing_availability_as_lifecycle_authority() {
     );
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -2011,11 +2083,12 @@ async fn completed_migration_rejects_uncatalogued_attachment_authority_before_re
         attachments.set_instance_owner(&project_path, uncatalogued);
     }
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("publish completed migration marker");
-    let catalog_before = manager.registry.lock().await.clone();
+    let catalog_before = manager.publication.registry().lock().await.clone();
     let attachments_before = manager.attachments.lock().await.snapshot();
 
     let error = manager
@@ -2024,7 +2097,7 @@ async fn completed_migration_rejects_uncatalogued_attachment_authority_before_re
         .expect_err("uncatalogued attachment authority must block startup recovery");
 
     assert!(format!("{error:#}").contains("uncatalogued project instance"));
-    assert_eq!(*manager.registry.lock().await, catalog_before);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_before);
     assert_eq!(
         manager.attachments.lock().await.snapshot(),
         attachments_before
@@ -2038,7 +2111,8 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
     let (manager, instance_id, availability_data_dir) =
         availability_manager(dir.path(), &project_path, "malformed-availability").await;
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("publish completed migration marker");
@@ -2051,7 +2125,7 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
     .expect("create availability parent directory");
     let malformed = b"{ malformed availability";
     std::fs::write(&availability_file, malformed).expect("write malformed availability");
-    let catalog_before = manager.registry.lock().await.clone();
+    let catalog_before = manager.publication.registry().lock().await.clone();
     let attachments_before = manager.attachments.lock().await.snapshot();
 
     manager
@@ -2069,7 +2143,7 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
             .await
             .is_err()
     );
-    assert_eq!(*manager.registry.lock().await, catalog_before);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_before);
     assert_eq!(
         manager.attachments.lock().await.snapshot(),
         attachments_before
@@ -2086,7 +2160,7 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
     let project_path = dir.path().join("compatibility-phase-replay");
     let (manager, _instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "compatibility-phase").await;
-    let catalog = manager.registry.lock().await.clone();
+    let catalog = manager.publication.registry().lock().await.clone();
     let attachment_base = manager.attachments.lock().await.snapshot();
     let mut attachment_target = attachment_base.clone();
     attachment_target.replace_project(
@@ -2113,8 +2187,9 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
         journal_transaction_at_phase(&manager, &transaction, LifecycleTransactionPhase::Complete)
             .await;
 
+    let publication_guard = manager.publication.lock().await;
     let error = manager
-        .apply_lifecycle_transaction_locked(&replay)
+        .apply_lifecycle_transaction_locked(&publication_guard, &replay)
         .await
         .expect_err("rolled-back compatibility state must block journal clear");
 
@@ -2122,7 +2197,8 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
     assert_eq!(manager.attachments.lock().await.snapshot(), attachment_base);
     assert_eq!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("reload blocked complete journal")
@@ -2379,7 +2455,7 @@ async fn initial_config_publication_rejects_a_recreated_worktree() {
         .expect("initial config task joins")
         .expect_err("recreated worktree must supersede initial config publication");
     assert!(format!("{error:#}").contains("identity changed while loading configuration"));
-    let catalog = manager.registry.lock().await;
+    let catalog = manager.publication.registry().lock().await;
     assert!(catalog.instances.is_empty());
     drop(catalog);
     assert!(manager.services.lock().await.is_empty());
@@ -2411,7 +2487,8 @@ async fn initial_config_publication_journals_catalog_with_idle_availability() {
     .expect("create initial registration manager");
     manager.set_host_syncer(MockHostSetWriter::noop());
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("seed completed migration authority");
@@ -2430,7 +2507,8 @@ async fn initial_config_publication_journals_catalog_with_idle_availability() {
     assert!(availability_path(&availability_data_dir, instance_id).exists());
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect completed initial journal")
@@ -2485,11 +2563,12 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
     let (manager, instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "missing-v2-availability").await;
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("publish completed migration marker");
-    let catalog_before = manager.registry.lock().await.clone();
+    let catalog_before = manager.publication.registry().lock().await.clone();
     let attachments_before = manager.attachments.lock().await.snapshot();
 
     manager
@@ -2509,7 +2588,7 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
     );
     assert!(format!("{recovery_error:#}").contains("availability policy is missing"));
     assert!(format!("{recovery_error:#}").contains(&instance_id.to_string()));
-    assert_eq!(*manager.registry.lock().await, catalog_before);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_before);
     assert_eq!(
         manager.attachments.lock().await.snapshot(),
         attachments_before
@@ -2524,11 +2603,12 @@ async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_author
     let (manager, instance_id, availability_data_dir) =
         availability_manager(dir.path(), &project_path, "missing-compatibility-authority").await;
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("publish completed migration marker");
-    let catalog_before = manager.registry.lock().await.clone();
+    let catalog_before = manager.publication.registry().lock().await.clone();
     let attachments_before = manager.attachments.lock().await.snapshot();
 
     let error = manager
@@ -2538,7 +2618,7 @@ async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_author
     let message = format!("{error:#}");
     assert!(message.contains("missing availability state after lifecycle-v2 migration"));
     assert!(message.contains(&instance_id.to_string()));
-    assert_eq!(*manager.registry.lock().await, catalog_before);
+    assert_eq!(*manager.publication.registry().lock().await, catalog_before);
     assert_eq!(
         manager.attachments.lock().await.snapshot(),
         attachments_before
@@ -2546,7 +2626,8 @@ async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_author
     assert!(!availability_path(&availability_data_dir, instance_id).exists());
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect lifecycle journal after rejected mutation")
@@ -2763,7 +2844,8 @@ async fn legacy_pin_attachment_maps_owner_only_pause_to_always_on_policy() {
         ),
     );
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("seed completed migration authority");
@@ -2814,7 +2896,8 @@ async fn legacy_pin_attachment_maps_owner_only_pause_to_always_on_policy() {
     );
     assert!(
         !manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -2845,7 +2928,8 @@ async fn managed_runtime_identity_recovers_late_readiness_without_catalog_revisi
         .await
         .expect("enable late readiness Always On");
     let attempted_configuration_revision = manager
-        .registry
+        .publication
+        .registry()
         .lock()
         .await
         .replace_configuration_projection(instance_id, [], [])
@@ -3528,7 +3612,7 @@ command = "unused-by-test-factory"
     manager.restore_policy_owned_projects(restore_plan).await;
 
     assert!(manager.services.lock().await.is_empty());
-    let registry = manager.registry.lock().await;
+    let registry = manager.publication.registry().lock().await;
     assert!(registry.instances.contains_key(&stale_instance));
     assert!(!registry.instances.contains_key(&replacement_instance));
 }
@@ -3610,7 +3694,7 @@ async fn semantic_origin_resolves_from_owned_domains_without_a_live_service() {
             ],
         )
         .expect("install semantic domains");
-    manager.domain_index.store(index);
+    manager.publication.domain_index().store(index);
 
     manager.set_https_port(Some(443)).await;
     assert_eq!(
@@ -4455,9 +4539,9 @@ async fn unresolved_owner_cleanup_rebases_unrelated_catalog_and_attachment_publi
     .await
     .expect("unresolved cleanup reaches the runtime publication boundary");
 
-    let publication_guard = manager.lifecycle_publication_lock.lock().await;
+    let publication_guard = manager.publication.lock().await;
     let unrelated_instance = {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let mut candidate = registry.clone();
         let instance_id = candidate
             .register_project(
@@ -4469,7 +4553,10 @@ async fn unresolved_owner_cleanup_rebases_unrelated_catalog_and_attachment_publi
             .commit_candidate(candidate)
             .await
             .expect("publish unrelated catalog mutation");
-        manager.domain_index.store(registry.domain_index().clone());
+        manager
+            .publication
+            .domain_index()
+            .store(registry.domain_index().clone());
         instance_id
     };
     {
@@ -4518,7 +4605,8 @@ async fn unresolved_owner_cleanup_rebases_unrelated_catalog_and_attachment_publi
     );
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -4526,17 +4614,14 @@ async fn unresolved_owner_cleanup_rebases_unrelated_catalog_and_attachment_publi
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect lifecycle journal")
             .is_none()
     );
-    assert!(
-        !manager
-            .lifecycle_recovery_required
-            .load(AtomicOrdering::Acquire)
-    );
+    assert!(!manager.publication.is_lifecycle_recovery_required());
 }
 
 #[tokio::test]
@@ -5250,7 +5335,8 @@ async fn attachment_persistence_failure_leaves_a_replayable_removal() {
     .expect("create process manager");
     manager.set_host_syncer(MockHostSetWriter::noop());
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("publish completed migration marker");
@@ -5269,7 +5355,8 @@ async fn attachment_persistence_failure_leaves_a_replayable_removal() {
     ));
     drop(stored);
     let transaction = manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .load()
         .await
         .expect("load replayable removal")
@@ -5278,11 +5365,7 @@ async fn attachment_persistence_failure_leaves_a_replayable_removal() {
         transaction.phase(),
         LifecycleTransactionPhase::AvailabilityPublished
     );
-    assert!(
-        manager
-            .lifecycle_recovery_required
-            .load(AtomicOrdering::Acquire)
-    );
+    assert!(manager.publication.is_lifecycle_recovery_required());
 
     std::fs::remove_dir(&attachment_path).expect("remove attachment failure fixture");
     manager
@@ -5299,17 +5382,14 @@ async fn attachment_persistence_failure_leaves_a_replayable_removal() {
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect cleared removal journal")
             .is_none()
     );
-    assert!(
-        !manager
-            .lifecycle_recovery_required
-            .load(AtomicOrdering::Acquire)
-    );
+    assert!(!manager.publication.is_lifecycle_recovery_required());
 }
 
 #[tokio::test]
@@ -5412,7 +5492,7 @@ async fn agent_inspect_does_not_retarget_a_recreated_git_worktree_by_path() {
         .expect("inspect replacement worktree");
 
     assert_eq!(status.registration, AgentProjectRegistration::Unregistered);
-    let registry = manager.registry.lock().await;
+    let registry = manager.publication.registry().lock().await;
     assert_eq!(
         registry.agent_binding(&context.conversation),
         None,
@@ -5449,7 +5529,7 @@ async fn agent_inspect_reconciles_a_moved_git_worktree_by_identity() {
         status.project_path,
         std::fs::canonicalize(&moved).expect("canonical moved project")
     );
-    let registry = manager.registry.lock().await;
+    let registry = manager.publication.registry().lock().await;
     assert_eq!(
         registry.instances[&instance_id].current_path.as_deref(),
         Some(status.project_path.as_path())
@@ -5511,17 +5591,25 @@ PATH = "/usr/bin:/bin"
 
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .get_project(&project_path)
             .is_none(),
         "failed host publication leaves project registration unpublished"
     );
-    let catalog_path = manager.registry.lock().await.storage_path().to_path_buf();
+    let catalog_path = manager
+        .publication
+        .registry()
+        .lock()
+        .await
+        .storage_path()
+        .to_path_buf();
     assert!(
         manager
-            .catalog_publication_journal
+            .publication
+            .catalog_publication_journal()
             .load(&catalog_path)
             .await
             .expect("inspect aborted catalog publication journal")
@@ -5530,7 +5618,8 @@ PATH = "/usr/bin:/bin"
     );
     assert!(
         manager
-            .lifecycle_journal
+            .publication
+            .lifecycle_journal()
             .load()
             .await
             .expect("inspect retryable lifecycle intent")
@@ -5538,7 +5627,7 @@ PATH = "/usr/bin:/bin"
         "the outer lifecycle intent remains available for startup recovery"
     );
     assert!(
-        manager.lifecycle_recovery_required.load(Ordering::Acquire),
+        manager.publication.is_lifecycle_recovery_required(),
         "no later lifecycle mutation is admitted before recovery"
     );
 }
@@ -5803,7 +5892,7 @@ async fn test_resolve_service_by_domain_uses_one_label_wildcard_owner() {
             ],
         )
         .expect("install wildcard owner");
-    manager.domain_index.store(index);
+    manager.publication.domain_index().store(index);
 
     let resolution = manager
         .resolve_service_by_domain("preview.frame.app.localhost")

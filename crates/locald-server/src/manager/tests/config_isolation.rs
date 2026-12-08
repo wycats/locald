@@ -314,7 +314,10 @@ async fn another_project_finishes_while_controller_preparation_is_held() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(manager.registry.lock().await.instances.len(), 2);
+    assert_eq!(
+        manager.publication.registry().lock().await.instances.len(),
+        2
+    );
     manager.shutdown().await.unwrap();
 }
 
@@ -463,7 +466,8 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
     }
 
     manager
-        .lifecycle_journal
+        .publication
+        .lifecycle_journal()
         .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
         .await
         .unwrap();
@@ -480,7 +484,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
     // Mark the 12 historical checkouts Missing in the persisted catalog and
     // remove their directories, mirroring everyday agent-worktree churn.
     {
-        let mut catalog = manager.registry.lock().await;
+        let mut catalog = manager.publication.registry().lock().await;
         for (instance_id, path, _) in &missing_idle {
             let record = catalog.instances.get_mut(instance_id).unwrap();
             record.current_path = None;
@@ -638,7 +642,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         );
     }
     assert_eq!(
-        reopened.registry.lock().await.instances[&missing_returning_id].presence,
+        reopened.publication.registry().lock().await.instances[&missing_returning_id].presence,
         CatalogPresence::Active
     );
     assert!(
@@ -649,7 +653,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
 
     // Replacement Git checkout at the missing Git locator must NOT be adopted.
     assert_eq!(
-        reopened.registry.lock().await.instances[&missing_git_id].presence,
+        reopened.publication.registry().lock().await.instances[&missing_git_id].presence,
         CatalogPresence::Missing
     );
     assert!(!reopened.project_runtime_exists(missing_git_id).await);

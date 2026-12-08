@@ -77,7 +77,7 @@ async fn unmanaged_background_reload_cannot_register_a_physical_replacement() {
         availability_path(&fixture.availability_data_dir, fixture.historical_instance);
     std::fs::remove_file(historical_availability_path)
         .expect("make historical instance use the unmanaged reload path");
-    let catalog_before = fixture.manager.registry.lock().await.clone();
+    let catalog_before = fixture.manager.publication.registry().lock().await.clone();
     let historical_controller = fixture
         .manager
         .get_service_controller("historical:web")
@@ -91,11 +91,15 @@ async fn unmanaged_background_reload_cannot_register_a_physical_replacement() {
         .expect_err("background reload must retain the established instance identity");
 
     assert!(format!("{error:#}").contains("project identity changed"));
-    assert_eq!(*fixture.manager.registry.lock().await, catalog_before);
+    assert_eq!(
+        *fixture.manager.publication.registry().lock().await,
+        catalog_before
+    );
     assert!(
         !fixture
             .manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -278,7 +282,7 @@ async fn moved_instance_config_reload_restarts_stale_path_runtime_by_identity() 
     write_availability_worker_config(&new_path, "move-reload", "move-reload.localhost", &["web"]);
     let canonical_new = std::fs::canonicalize(&new_path).expect("canonical moved reload path");
     {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let record = registry
             .instances
             .get_mut(&instance_id)
@@ -345,7 +349,7 @@ async fn availability_convergence_remove_moved_instance_preserves_reused_path_wa
     .await
     .expect("discover replacement project");
     let replacement_id = {
-        let mut registry = manager.registry.lock().await;
+        let mut registry = manager.publication.registry().lock().await;
         let moved = registry
             .instances
             .get_mut(&moved_id)
@@ -397,7 +401,8 @@ async fn availability_convergence_remove_moved_instance_preserves_reused_path_wa
     );
     assert!(
         manager
-            .registry
+            .publication
+            .registry()
             .lock()
             .await
             .instances
@@ -459,7 +464,15 @@ PATH = "/usr/bin:/bin"
         .await
         .expect("ignore queued reload after removal");
     assert!(manager.services.lock().await.is_empty());
-    assert!(manager.registry.lock().await.instances.is_empty());
+    assert!(
+        manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .is_empty()
+    );
     assert!(
         manager
             .domain_index()
@@ -1103,7 +1116,7 @@ async fn registry_clean_preserves_watcher_for_reused_worktree_path() {
             .is_path_forgotten(&canonical_reused)
             .await
     );
-    let registry = manager.registry.lock().await;
+    let registry = manager.publication.registry().lock().await;
     assert!(!registry.instances.contains_key(&first_id));
     assert!(registry.instances.contains_key(&second_id));
 }
@@ -3128,8 +3141,8 @@ RUNTIME_CONFIG = "${services.worker.generated.runtime.path}"
     };
     let active_contents =
         std::fs::read(&active_generation).expect("read active generated-file generation");
-    let active_domain_index = manager.domain_index.snapshot();
-    let active_catalog = manager.registry.lock().await.clone();
+    let active_domain_index = manager.publication.domain_index().snapshot();
+    let active_catalog = manager.publication.registry().lock().await.clone();
 
     std::fs::write(&source_path, r#"{"listener":"#).expect("write malformed generated-file source");
     let malformed_error = manager
@@ -3184,9 +3197,9 @@ RUNTIME_CONFIG = "${services.worker.generated.runtime.path}"
     );
     assert!(Arc::ptr_eq(
         &active_domain_index,
-        &manager.domain_index.snapshot()
+        &manager.publication.domain_index().snapshot()
     ));
-    assert_eq!(*manager.registry.lock().await, active_catalog);
+    assert_eq!(*manager.publication.registry().lock().await, active_catalog);
 }
 
 #[tokio::test]
@@ -3926,7 +3939,7 @@ source = "runtime.json"
         .prepublication_stop_plan(
             test_instance_id(),
             &config,
-            manager.domain_index.snapshot(),
+            manager.publication.domain_index().snapshot(),
             &HashMap::new(),
             None,
             PrepublicationStopOptions {
@@ -3950,7 +3963,7 @@ source = "runtime.json"
         .prepublication_stop_plan(
             test_instance_id(),
             &config,
-            manager.domain_index.snapshot(),
+            manager.publication.domain_index().snapshot(),
             &HashMap::new(),
             None,
             PrepublicationStopOptions {
