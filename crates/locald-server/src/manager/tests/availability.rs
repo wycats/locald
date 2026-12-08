@@ -4929,10 +4929,6 @@ async fn availability_convergence_project_stop_batches_before_global_persistence
     );
     web.projection_generation = 1;
     api.projection_generation = 1;
-    let unrelated_controller = match &unrelated.runtime_state {
-        ServiceRuntime::Controller(controller) => controller.clone(),
-        ServiceRuntime::None => unreachable!("test service has a controller"),
-    };
     {
         let mut services = manager.services.lock().await;
         insert_test_service(&mut services, "batched-stop:web", web);
@@ -4940,7 +4936,7 @@ async fn availability_convergence_project_stop_batches_before_global_persistence
         insert_test_service(&mut services, "unrelated:web", unrelated);
     }
 
-    let unrelated_guard = unrelated_controller.lock().await;
+    let persistence_guard = manager.state_persistence_lock.lock().await;
     let pause_task = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();
@@ -4965,14 +4961,23 @@ async fn availability_convergence_project_stop_batches_before_global_persistence
         }
     })
     .await
-    .expect("all selected controllers stop before persistence can read unrelated state");
+    .expect(
+        "all selected controllers stop before global persistence acquires state_persistence_lock",
+    );
     assert!(!pause_task.is_finished());
 
-    drop(unrelated_guard);
+    drop(persistence_guard);
     pause_task
         .await
         .expect("join batched pause")
         .expect("finish batched pause");
+    let services = manager.services.lock().await;
+    assert!(
+        get_test_service(&services, "unrelated:web").is_some_and(|service| {
+            matches!(service.runtime_state, ServiceRuntime::Controller(_))
+        }),
+        "unrelated project service remains running after batched stop"
+    );
 }
 
 #[tokio::test]
