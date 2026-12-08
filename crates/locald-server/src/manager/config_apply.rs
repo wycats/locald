@@ -27,7 +27,6 @@ use locald_core::{
 use locald_publisher_protocol as publisher_protocol;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering as AtomicOrdering;
 use tracing::{error, info, warn};
 
 #[derive(Debug)]
@@ -1937,9 +1936,7 @@ impl ProcessManager {
             };
 
             let controller = factory.create(name.to_owned(), service_config, &ctx);
-            let controller_generation = self
-                .next_controller_generation
-                .fetch_add(1, AtomicOrdering::Relaxed);
+            let controller_generation = self.services.next_generation();
 
             // Hook up logs immediately so we catch build logs
             let manager = self.clone();
@@ -1964,10 +1961,11 @@ impl ProcessManager {
                     health_status: HealthStatus::Starting,
                     health_source: HealthSource::None,
                 };
-                self.runtime_recovery_snapshots
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(key.clone(), (controller_generation, snapshot));
+                self.services.record_recovery_snapshot(
+                    key.clone(),
+                    controller_generation,
+                    snapshot,
+                );
                 c.logs().await
             };
             // Insert into map immediately so status is visible

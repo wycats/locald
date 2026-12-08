@@ -213,16 +213,17 @@ impl ProcessManager {
     /// Decode the previous ownership ledger before admitting any replacement.
     /// No process or checkout is inspected, signalled, or awaited here.
     pub(crate) async fn prepare_previous_runtime_recovery(&self) -> Result<RuntimeRestorePlan> {
-        let _persistence_guard = self.state_persistence_lock.lock().await;
+        let _persistence_guard = self.services.lock_persistence().await;
         if self
-            .previous_runtime
+            .services
+            .previous_runtime()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .initialized
         {
             return Ok(RuntimeRestorePlan);
         }
-        let previous = self.state_manager.load().await?;
+        let previous = self.services.state_manager().load().await?;
         let catalog = self.publication.registry().lock().await.clone();
         let generated = catalog
             .instances
@@ -232,7 +233,8 @@ impl ProcessManager {
             .collect();
         let groups = classified_groups(previous.services, &catalog);
         *self
-            .previous_runtime
+            .services
+            .previous_runtime()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = PreviousRuntimeRecovery {
             initialized: true,
@@ -243,7 +245,8 @@ impl ProcessManager {
     }
 
     fn previous_runtime_groups(&self) -> Vec<Arc<RecoveryGroup>> {
-        self.previous_runtime
+        self.services
+            .previous_runtime()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .groups
@@ -397,7 +400,8 @@ impl ProcessManager {
         &self,
         instance: ProjectInstanceId,
     ) -> Option<Arc<GeneratedRecovery>> {
-        self.previous_runtime
+        self.services
+            .previous_runtime()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .generated
@@ -758,7 +762,8 @@ impl ProcessManager {
         // migration establishes every future restart decision before IPC is
         // admitted, so no Running bit is carried forward as lifecycle intent.
         for generated in self
-            .previous_runtime
+            .services
+            .previous_runtime()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .generated
@@ -942,7 +947,8 @@ mod tests {
         blocked.process_identity = Some(identity(100));
         blocked.container_id = Some("preserve-container".to_owned());
         manager
-            .state_manager
+            .services
+            .state_manager()
             .save(&ServerState {
                 services: vec![blocked.clone()],
             })
@@ -993,7 +999,7 @@ mod tests {
 
         // B's regular persistence must carry A even when B has no controllers.
         manager.persist_state_checked().await.unwrap();
-        let saved = manager.state_manager.load().await.unwrap();
+        let saved = manager.services.state_manager().load().await.unwrap();
         assert_eq!(saved.services.len(), 1);
         assert_eq!(saved.services[0].pid, blocked.pid);
         assert_eq!(saved.services[0].process_identity, blocked.process_identity);
@@ -1009,7 +1015,8 @@ mod tests {
         let mut previous = record(unrelated, path.clone(), Some(std::process::id()));
         previous.service_key = None;
         manager
-            .state_manager
+            .services
+            .state_manager()
             .save(&ServerState {
                 services: vec![previous],
             })
@@ -1111,7 +1118,8 @@ mod tests {
         two.path = directory.path().join("two");
         two.process_identity.as_mut().unwrap().birth = None;
         manager
-            .state_manager
+            .services
+            .state_manager()
             .save(&ServerState {
                 services: vec![one, two],
             })
@@ -1177,7 +1185,8 @@ mod tests {
             ..birth
         });
         manager
-            .state_manager
+            .services
+            .state_manager()
             .save(&ServerState {
                 services: vec![one.clone(), two.clone()],
             })
@@ -1206,7 +1215,7 @@ mod tests {
                 .is_err()
         );
         manager.persist_state_checked().await.unwrap();
-        let retained = manager.state_manager.load().await.unwrap();
+        let retained = manager.services.state_manager().load().await.unwrap();
         assert_eq!(retained.services.len(), 2);
         assert_eq!(retained.services[0].pid, Some(pid));
         assert_eq!(retained.services[0].process_identity, one.process_identity);
@@ -1228,7 +1237,8 @@ mod tests {
             .capture_process_identity(pid)
             .unwrap();
         manager
-            .state_manager
+            .services
+            .state_manager()
             .save(&ServerState {
                 services: vec![previous],
             })
@@ -1267,7 +1277,7 @@ mod tests {
             std::fs::read(outside.join("generated/keep")).unwrap(),
             b"untouched"
         );
-        let retained = manager.state_manager.load().await.unwrap();
+        let retained = manager.services.state_manager().load().await.unwrap();
         assert!(retained.services.iter().all(|record| record.pid.is_none()));
         assert!(
             manager
@@ -1297,7 +1307,8 @@ mod tests {
             })
             .collect();
         manager
-            .state_manager
+            .services
+            .state_manager()
             .save(&ServerState { services: records })
             .await
             .unwrap();

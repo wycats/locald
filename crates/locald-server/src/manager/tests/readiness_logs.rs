@@ -169,7 +169,8 @@ async fn started_service_ownership_is_durable_while_readiness_is_blocked() {
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
             let persisted = manager
-                .state_manager
+                .services
+                .state_manager()
                 .load()
                 .await
                 .expect("load runtime state during readiness");
@@ -320,7 +321,8 @@ async fn runtime_persistence_ignores_status_pids_without_a_cleanup_handle() {
 
     manager.persist_state().await;
     let running = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load running controller identity");
@@ -330,7 +332,8 @@ async fn runtime_persistence_ignores_status_pids_without_a_cleanup_handle() {
     controller.lock().await.state.status = ServiceState::Stopped;
     manager.persist_state().await;
     let stopped = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load stopped controller identity");
@@ -835,7 +838,8 @@ async fn portful_controller_liveness_does_not_bypass_the_exact_readiness_deadlin
         HealthStatus::Unhealthy
     );
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load persisted readiness failure");

@@ -3454,7 +3454,8 @@ async fn explicit_legacy_stop_retires_pending_restore_evidence() {
     let (manager, _instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "legacy-stop").await;
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -3485,7 +3486,8 @@ async fn explicit_legacy_stop_retires_pending_restore_evidence() {
 
     assert!(
         manager
-            .state_manager
+            .services
+            .state_manager()
             .load()
             .await
             .expect("reload stopped legacy state")

@@ -172,7 +172,7 @@ async fn independent_persistence_completes_while_required_ownership_read_waits()
     .await
     .expect("independent publication must not wait for busy controller")
     .expect("persist independent project");
-    let state = manager.state_manager.load().await.unwrap();
+    let state = manager.services.state_manager().load().await.unwrap();
     let retained = state
         .services
         .iter()
@@ -235,7 +235,7 @@ async fn busy_controller_cannot_reuse_another_generations_ownership() {
         .await
         .expect_err("must not invent ownership for unseen generation");
     assert!(error.to_string().contains("no ownership snapshot"));
-    let state = manager.state_manager.load().await.unwrap();
+    let state = manager.services.state_manager().load().await.unwrap();
     assert_eq!(
         state.services[0].pid,
         Some(32001),
@@ -292,7 +292,7 @@ async fn another_project_finishes_while_controller_preparation_is_held() {
         !waiting.is_finished(),
         "the held project has not been released"
     );
-    let persisted = manager.state_manager.load().await.unwrap();
+    let persisted = manager.services.state_manager().load().await.unwrap();
     assert!(
         persisted
             .services
@@ -476,7 +476,8 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
     // processes; clear state.json to represent a clean shutdown so Linux
     // kernel threads at those PIDs are not misread as lingering children.
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&locald_core::state::ServerState::default())
         .await
         .unwrap();

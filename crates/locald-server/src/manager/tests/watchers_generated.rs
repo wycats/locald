@@ -812,7 +812,8 @@ async fn shutdown_gate_rejects_a_stop_already_queued_on_runtime_projection() {
         .await
         .expect("start shutdown-stop project");
     let persisted_before = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load running state before shutdown");
@@ -861,7 +862,8 @@ async fn shutdown_gate_rejects_a_stop_already_queued_on_runtime_projection() {
 
     assert_eq!(stop_count.load(Ordering::SeqCst), 1);
     let persisted_after = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload state after shutdown");
@@ -2192,7 +2194,8 @@ RUNTIME_CONFIG = "${services.api.worker.generated.runtime.path}"
     );
 
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("load stopped generated-file projection");

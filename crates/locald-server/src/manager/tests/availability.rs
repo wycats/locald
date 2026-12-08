@@ -1898,7 +1898,8 @@ async fn fake_clock_restart_restores_a_still_live_persisted_demand() {
         .await
         .expect("persist live manual demand");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState::default())
         .await
         .expect("persist empty runtime evidence for restart");
@@ -1958,7 +1959,8 @@ async fn fake_clock_restart_never_restores_expired_demand_or_cooldown() {
         .await
         .expect("persist expiring manual demand");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -2047,7 +2049,8 @@ async fn fake_clock_restart_restores_always_on_but_preserves_its_pause() {
         .await
         .expect("persist Always On policy");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState::default())
         .await
         .expect("persist empty Always On runtime evidence");
@@ -4964,7 +4967,7 @@ async fn availability_convergence_project_stop_batches_before_global_persistence
         insert_test_service(&mut services, "unrelated:web", unrelated);
     }
 
-    let persistence_guard = manager.state_persistence_lock.lock().await;
+    let persistence_guard = manager.services.lock_persistence().await;
     let pause_task = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();
@@ -5451,7 +5454,8 @@ async fn availability_convergence_restore_retires_paused_runtime_snapshot() {
         .await
         .expect("pause restore project");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -5477,7 +5481,8 @@ async fn availability_convergence_restore_retires_paused_runtime_snapshot() {
     manager.restore_policy_owned_projects(restore_plan).await;
 
     let restored_evidence = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload retired runtime snapshot");
@@ -5688,7 +5693,8 @@ async fn shutdown_drains_inflight_availability_stop_before_teardown() {
 
     assert_eq!(stop_attempts.load(Ordering::SeqCst), 2);
     let persisted = manager
-        .state_manager
+        .services
+        .state_manager()
         .load()
         .await
         .expect("reload convergence state after shutdown");
@@ -5854,7 +5860,8 @@ async fn stale_runtime_reconciliation_does_not_restore_without_availability_poli
         &["web"],
     );
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -5912,7 +5919,8 @@ async fn fresh_daemon_restores_an_availability_managed_always_on_project() {
         .await
         .expect("persist Always On restore policy");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState::default())
         .await
         .expect("persist empty runtime snapshot");
@@ -5994,7 +6002,8 @@ async fn always_on_restore_without_launch_context_fails_with_stable_guidance() {
         .await
         .expect("persist Always On policy");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState::default())
         .await
         .expect("persist empty runtime snapshot");
@@ -6083,7 +6092,8 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
         .await
         .expect("enable removed project Always On");
     manager
-        .state_manager
+        .services
+        .state_manager()
         .save(&ServerState {
             services: vec![PersistedServiceState {
                 service_key: None,
@@ -6151,7 +6161,8 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
     );
     assert!(
         fresh
-            .state_manager
+            .services
+            .state_manager()
             .load()
             .await
             .expect("reload fresh runtime state")
