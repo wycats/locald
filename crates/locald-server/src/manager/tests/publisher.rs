@@ -307,52 +307,6 @@ async fn blocked_hosts_convergence_does_not_own_publisher_transition_boundary() 
 }
 
 #[tokio::test]
-async fn catalog_v5_migration_backs_up_and_publishes_v6_transactionally() {
-    let (directory, mut manager, catalog_base, _catalog_target, previous_hosts, _candidate_hosts) =
-        catalog_publication_fixture().await;
-    let raw_v5 = encode_v5_catalog(&catalog_base);
-    tokio::fs::write(catalog_base.storage_path(), &raw_v5)
-        .await
-        .expect("install v5 migration source");
-    let calls = Arc::new(StdMutex::new(Vec::new()));
-    manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
-
-    manager
-        .migrate_catalog_schema_if_needed()
-        .await
-        .expect("migrate v5 catalog");
-
-    assert_eq!(
-        catalog_schema_version(catalog_base.storage_path())
-            .await
-            .expect("inspect migrated schema"),
-        Some(u64::from(locald_core::catalog::CATALOG_VERSION))
-    );
-    assert_eq!(
-        tokio::fs::read(directory.path().join("catalog-v5.json"))
-            .await
-            .expect("read exact v5 backup"),
-        raw_v5
-    );
-    assert_eq!(
-        calls
-            .lock()
-            .expect("recording host sync mutex poisoned")
-            .as_slice(),
-        &[previous_hosts.as_strings()]
-    );
-    assert!(
-        manager
-            .publication
-            .catalog_publication_journal()
-            .load(catalog_base.storage_path())
-            .await
-            .expect("load cleared migration journal")
-            .is_none()
-    );
-}
-
-#[tokio::test]
 async fn catalog_commit_serializes_publisher_renew_until_declaration_retirement() {
     let directory = tempdir().expect("create publisher serialization fixture");
     let project_path = directory.path().join("project");

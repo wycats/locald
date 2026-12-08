@@ -1,6 +1,6 @@
 use crate::catalog_publication::{
     CatalogPublicationJournal, CatalogPublicationPhase, CatalogPublicationTransaction,
-    catalog_schema_version, ensure_v5_backup, ensure_v5_recovery_backup, host_set_for_catalog,
+    host_set_for_catalog,
 };
 use crate::lifecycle_transaction::LifecycleJournal;
 use crate::publication::PublisherAuthority;
@@ -402,52 +402,6 @@ impl PublicationStore {
         result
     }
 
-    pub(super) async fn migrate_catalog_schema_if_needed(
-        &self,
-        ctx: PublicationContext<'_>,
-    ) -> Result<()> {
-        let publication_guard = self.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let catalog = self.registry.lock().await.clone();
-        let catalog_path = catalog.storage_path().to_path_buf();
-        match catalog_schema_version(&catalog_path)
-            .await
-            .context("failed to inspect the durable project catalog schema")?
-        {
-            Some(version) if version == u64::from(locald_core::catalog::CATALOG_VERSION) => Ok(()),
-            Some(version) if version == u64::from(locald_core::catalog::CATALOG_VERSION - 1) => {
-                ensure_v5_backup(&catalog_path)
-                    .await
-                    .context("failed to preserve the exact version-5 project catalog")?;
-                publication_guard
-                    .publish_catalog_transition_kind(
-                        catalog.clone(),
-                        catalog,
-                        true,
-                        locald_core::catalog::CATALOG_VERSION - 1,
-                        ctx,
-                    )
-                    .await
-                    .into_result()
-                    .context("failed to publish the version-6 project catalog")?;
-                let published_version = catalog_schema_version(&catalog_path)
-                    .await
-                    .context("failed to verify the published project catalog schema")?;
-                anyhow::ensure!(
-                    published_version == Some(u64::from(locald_core::catalog::CATALOG_VERSION)),
-                    "catalog schema migration completed without publishing version {}",
-                    locald_core::catalog::CATALOG_VERSION
-                );
-                Ok(())
-            }
-            Some(version) => anyhow::bail!(
-                "durable project catalog uses unsupported schema version {version}; expected {} or its version-5 migration predecessor",
-                locald_core::catalog::CATALOG_VERSION
-            ),
-            None => anyhow::bail!("durable project catalog disappeared before schema migration"),
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn is_lifecycle_recovery_required(&self) -> bool {
         self.lifecycle_recovery_required
@@ -480,24 +434,6 @@ impl PublicationGuard<'_> {
         catalog_target: Registry,
         ctx: PublicationContext<'_>,
     ) -> CatalogPublicationOutcome {
-        self.publish_catalog_transition_kind(
-            catalog_base,
-            catalog_target,
-            false,
-            locald_core::catalog::CATALOG_VERSION,
-            ctx,
-        )
-        .await
-    }
-
-    pub(super) async fn publish_catalog_transition_kind(
-        &self,
-        catalog_base: Registry,
-        catalog_target: Registry,
-        schema_migration: bool,
-        catalog_source_version: u32,
-        ctx: PublicationContext<'_>,
-    ) -> CatalogPublicationOutcome {
         let mut published_domain_index = None;
         let completion: Result<()> = async {
             self.store
@@ -516,31 +452,12 @@ impl PublicationGuard<'_> {
                 .context("failed to derive the previous complete hosts projection")?;
             let candidate_hosts = host_set_for_catalog(&catalog_target)
                 .context("failed to derive the candidate complete hosts projection")?;
-            let transaction = if schema_migration {
-                anyhow::ensure!(
-                    catalog_base == catalog_target,
-                    "catalog schema migration must preserve one equal logical image"
-                );
-                CatalogPublicationTransaction::new_v5_migration(
-                    catalog_target.clone(),
-                    &candidate_hosts,
-                )?
-            } else if catalog_source_version == locald_core::catalog::CATALOG_VERSION {
-                CatalogPublicationTransaction::new(
-                    catalog_base.clone(),
-                    catalog_target.clone(),
-                    &previous_hosts,
-                    &candidate_hosts,
-                )?
-            } else {
-                CatalogPublicationTransaction::new_from_catalog_source(
-                    catalog_base.clone(),
-                    catalog_target.clone(),
-                    &previous_hosts,
-                    &candidate_hosts,
-                    catalog_source_version,
-                )?
-            };
+            let transaction = CatalogPublicationTransaction::new(
+                catalog_base.clone(),
+                catalog_target.clone(),
+                &previous_hosts,
+                &candidate_hosts,
+            )?;
             let generation = transaction.target_generation();
             let catalog_path = transaction.catalog_path().to_path_buf();
 
@@ -559,10 +476,7 @@ impl PublicationGuard<'_> {
             // the target, so only the complete HostSet and live projection need to
             // be reaffirmed.
             let durable_catalog = load_durable_catalog_image(&catalog_path).await;
-            if current == catalog_target
-                && !transaction.is_schema_migration()
-                && transaction.catalog_source_version() == locald_core::catalog::CATALOG_VERSION
-            {
+            if current == catalog_target {
                 match durable_catalog {
                     Ok(Some(durable)) if durable == catalog_target => {
                         self.store
@@ -986,14 +900,6 @@ impl PublicationGuard<'_> {
         else {
             return Ok(());
         };
-        if transaction.source_requires_v5_backup() {
-            ensure_v5_recovery_backup(
-                &catalog_path,
-                &[transaction.catalog_base(), transaction.catalog_target()],
-            )
-            .await
-            .context("failed to preserve version-5 catalog evidence before publication recovery")?;
-        }
         let generation = transaction.target_generation();
         let current = self.store.registry.lock().await.clone();
 

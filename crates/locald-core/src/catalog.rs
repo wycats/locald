@@ -29,10 +29,6 @@ use uuid::Uuid;
 
 /// The current identity, domain-ownership, and published-declaration schema.
 pub const CATALOG_VERSION: u32 = 6;
-const PUBLISHED_DECLARATION_PREDECESSOR_VERSION: u32 = 5;
-const SERVICE_DOMAIN_CATALOG_VERSION: u32 = 4;
-const AGENT_BINDING_CATALOG_VERSION: u32 = 3;
-const LEGACY_CATALOG_VERSION: u32 = 2;
 
 /// Paths used to initialize a catalog and collect legacy locator evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,15 +381,6 @@ pub enum CatalogError {
         expected: u32,
     },
 
-    #[error(
-        "catalog `{path}` requires journaled schema migration from version {found} to {expected}"
-    )]
-    SchemaMigrationRequired {
-        path: PathBuf,
-        found: u64,
-        expected: u32,
-    },
-
     #[error("invalid catalog or legacy state `{path}`: {reason}")]
     InvalidData { path: PathBuf, reason: String },
 
@@ -626,8 +613,14 @@ impl ProjectCatalog {
     }
 
     async fn load_existing(path: &Path) -> Result<Self, CatalogError> {
-        Self::load_existing_with_parent_sync(path, |path| async move { sync_parent(&path).await })
+        let content = tokio::fs::read(path)
             .await
+            .map_err(|source| CatalogError::Io {
+                operation: "read catalog",
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Self::decode_for_lifecycle_recovery(&content, path)
     }
 
     async fn load_existing_for_lifecycle_recovery(path: &Path) -> Result<Self, CatalogError> {
@@ -665,106 +658,14 @@ impl ProjectCatalog {
                 path: path.to_path_buf(),
                 reason: "missing unsigned `version`".to_owned(),
             })?;
-        match version {
-            version if version == u64::from(CATALOG_VERSION) => {
-                Self::deserialize_current(value, path)
-            }
-            version if version == u64::from(PUBLISHED_DECLARATION_PREDECESSOR_VERSION) => {
-                Self::migrate_v5(value, path)
-            }
-            version if version == u64::from(SERVICE_DOMAIN_CATALOG_VERSION) => {
-                Self::migrate_v4(value, path)
-            }
-            version if version == u64::from(AGENT_BINDING_CATALOG_VERSION) => {
-                Self::migrate_v3(value, path)
-            }
-            version if version == u64::from(LEGACY_CATALOG_VERSION) => {
-                Self::migrate_v2(value, path)
-            }
-            found => Err(CatalogError::UnsupportedVersion {
+        if version == u64::from(CATALOG_VERSION) {
+            Self::deserialize_current(value, path)
+        } else {
+            Err(CatalogError::UnsupportedVersion {
                 path: path.to_path_buf(),
-                found,
+                found: version,
                 expected: CATALOG_VERSION,
-            }),
-        }
-    }
-
-    async fn load_existing_with_parent_sync<Sync, SyncFuture>(
-        path: &Path,
-        parent_sync: Sync,
-    ) -> Result<Self, CatalogError>
-    where
-        Sync: FnOnce(PathBuf) -> SyncFuture,
-        SyncFuture: std::future::Future<Output = Result<(), CatalogError>>,
-    {
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|source| CatalogError::Io {
-                operation: "read catalog",
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if content.trim().is_empty() {
-            return Err(CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "existing catalog is empty".to_owned(),
-            });
-        }
-
-        let value: Value =
-            serde_json::from_str(&content).map_err(|source| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: source.to_string(),
-            })?;
-        let version = value
-            .get("version")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "missing unsigned `version`".to_owned(),
-            })?;
-        match version {
-            version if version == u64::from(CATALOG_VERSION) => {
-                Self::deserialize_current(value, path)
-            }
-            version if version == u64::from(PUBLISHED_DECLARATION_PREDECESSOR_VERSION) => {
-                // The daemon's catalog/domain/hosts publication transaction
-                // owns v5-to-v6 replacement and its create-once raw backup.
-                // This ordinary loader must not establish a competing commit
-                // point outside that journal.
-                let _ = Self::migrate_v5(value, path)?;
-                Err(CatalogError::SchemaMigrationRequired {
-                    path: path.to_path_buf(),
-                    found: u64::from(PUBLISHED_DECLARATION_PREDECESSOR_VERSION),
-                    expected: CATALOG_VERSION,
-                })
-            }
-            version if version == u64::from(SERVICE_DOMAIN_CATALOG_VERSION) => {
-                let catalog = Self::migrate_v4(value, path)?;
-                match replace_catalog_with_parent_sync(&catalog, path, parent_sync).await {
-                    Ok(()) | Err(CatalogError::PublishedNotDurable { .. }) => Ok(catalog),
-                    Err(error) => Err(error),
-                }
-            }
-            version if version == u64::from(AGENT_BINDING_CATALOG_VERSION) => {
-                let catalog = Self::migrate_v3(value, path)?;
-                match replace_catalog_with_parent_sync(&catalog, path, parent_sync).await {
-                    Ok(()) | Err(CatalogError::PublishedNotDurable { .. }) => Ok(catalog),
-                    Err(error) => Err(error),
-                }
-            }
-            version if version == u64::from(LEGACY_CATALOG_VERSION) => {
-                let catalog = Self::migrate_v2(value, path)?;
-                match replace_catalog_with_parent_sync(&catalog, path, parent_sync).await {
-                    Ok(()) | Err(CatalogError::PublishedNotDurable { .. }) => Ok(catalog),
-                    Err(error) => Err(error),
-                }
-            }
-            found => Err(CatalogError::UnsupportedVersion {
-                path: path.to_path_buf(),
-                found,
-                expected: CATALOG_VERSION,
-            }),
+            })
         }
     }
 
@@ -813,83 +714,6 @@ impl ProjectCatalog {
                 reason: source.to_string(),
             })?;
         catalog.storage_path = path.to_path_buf();
-        catalog.validate()?;
-        Ok(catalog)
-    }
-
-    fn migrate_v5(mut value: Value, path: &Path) -> Result<Self, CatalogError> {
-        reject_predecessor_published_projection(&value, path, 5)?;
-        install_published_projection_defaults(&mut value, path)?;
-        Self::deserialize_current(value, path)
-    }
-
-    fn migrate_v4(mut value: Value, path: &Path) -> Result<Self, CatalogError> {
-        reject_predecessor_published_projection(&value, path, 4)?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "catalog must be an object".to_owned(),
-            })?;
-        object.insert("version".to_owned(), Value::from(CATALOG_VERSION));
-        install_published_projection_defaults(&mut value, path)?;
-        Self::deserialize_current(value, path)
-    }
-
-    fn migrate_v3(mut value: Value, path: &Path) -> Result<Self, CatalogError> {
-        reject_predecessor_published_projection(&value, path, 3)?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "catalog must be an object".to_owned(),
-            })?;
-        object.insert("version".to_owned(), Value::from(CATALOG_VERSION));
-        object.insert(
-            "agent_bindings".to_owned(),
-            Value::Object(serde_json::Map::new()),
-        );
-        install_published_projection_defaults(&mut value, path)?;
-        Self::deserialize_current(value, path)
-    }
-
-    fn migrate_v2(mut value: Value, path: &Path) -> Result<Self, CatalogError> {
-        reject_predecessor_published_projection(&value, path, 2)?;
-        let had_domain_index = value.get("domain_index").is_some();
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "catalog must be an object".to_owned(),
-            })?;
-        object.insert("version".to_owned(), Value::from(CATALOG_VERSION));
-        object.insert(
-            "agent_bindings".to_owned(),
-            Value::Object(serde_json::Map::new()),
-        );
-        if !had_domain_index {
-            object.insert(
-                "domain_index".to_owned(),
-                serde_json::to_value(DomainIndex::default()).map_err(|source| {
-                    CatalogError::InvalidData {
-                        path: path.to_path_buf(),
-                        reason: source.to_string(),
-                    }
-                })?,
-            );
-        }
-
-        install_published_projection_defaults(&mut value, path)?;
-
-        let mut catalog: Self =
-            serde_json::from_value(value).map_err(|source| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: source.to_string(),
-            })?;
-        catalog.storage_path = path.to_path_buf();
-        if !had_domain_index {
-            catalog.hydrate_legacy_domain_index()?;
-        }
         catalog.validate()?;
         Ok(catalog)
     }
@@ -1402,42 +1226,6 @@ impl ProjectCatalog {
         self.agent_bindings.get(conversation).copied()
     }
 
-    /// Upgrade one catalog image embedded in a replayable lifecycle journal.
-    ///
-    /// Catalog files migrate before use, but a prepared transaction may retain
-    /// older before/after images across the daemon upgrade.
-    pub fn upgrade_embedded_schema(&mut self) -> Result<bool, CatalogError> {
-        let upgraded = match self.version {
-            CATALOG_VERSION => false,
-            PUBLISHED_DECLARATION_PREDECESSOR_VERSION | SERVICE_DOMAIN_CATALOG_VERSION => {
-                self.version = CATALOG_VERSION;
-                self.published_services.clear();
-                self.retired_configuration_revisions.clear();
-                for instance in self.instances.values_mut() {
-                    instance.configuration_revision = 0;
-                }
-                true
-            }
-            AGENT_BINDING_CATALOG_VERSION => {
-                self.version = CATALOG_VERSION;
-                self.agent_bindings.clear();
-                self.published_services.clear();
-                self.retired_configuration_revisions.clear();
-                for instance in self.instances.values_mut() {
-                    instance.configuration_revision = 0;
-                }
-                true
-            }
-            version => {
-                return Err(CatalogError::Invariant(format!(
-                    "embedded catalog schema version {version} cannot be upgraded to {CATALOG_VERSION}"
-                )));
-            }
-        };
-        self.validate()?;
-        Ok(upgraded)
-    }
-
     /// Bind one opaque conversation to its first resolved project instance.
     ///
     /// Repeating the same binding is idempotent. A different target fails
@@ -1555,32 +1343,6 @@ impl ProjectCatalog {
         mutable_record.domain_slug = Some(slug.clone());
         self.validate()?;
         Ok(Some(slug))
-    }
-
-    fn hydrate_legacy_domain_index(&mut self) -> Result<(), CatalogError> {
-        let instances = self
-            .instances
-            .iter()
-            .map(|(instance_id, record)| (*instance_id, record.domain_claims.clone()))
-            .collect::<Vec<_>>();
-        let mut index = DomainIndex::default();
-        for (instance_id, domains) in instances {
-            let claims = domains
-                .into_iter()
-                .map(|domain| {
-                    Ok(DomainClaim::legacy(
-                        domain.parse::<DomainName>()?,
-                        instance_id,
-                    ))
-                })
-                .collect::<Result<Vec<_>, DomainError>>()?;
-            index = index.replacing_instance(instance_id, claims)?;
-        }
-        for (instance_id, record) in &mut self.instances {
-            record.domain_claims = index.domains_for_instance(*instance_id);
-        }
-        self.domain_index = index;
-        Ok(())
     }
 
     async fn commit_candidate_with_parent_sync<Sync, SyncFuture>(
@@ -2752,74 +2514,6 @@ impl ProjectCatalog {
         }
         Ok(())
     }
-}
-
-fn reject_predecessor_published_projection(
-    value: &Value,
-    path: &Path,
-    version: u32,
-) -> Result<(), CatalogError> {
-    let object = value.as_object().ok_or_else(|| CatalogError::InvalidData {
-        path: path.to_path_buf(),
-        reason: "catalog must be an object".to_owned(),
-    })?;
-    if object.contains_key("published_services")
-        || object.contains_key("retired_configuration_revisions")
-        || object
-            .get("instances")
-            .and_then(Value::as_object)
-            .is_some_and(|instances| {
-                instances
-                    .values()
-                    .any(|record| record.get("configuration_revision").is_some())
-            })
-    {
-        return Err(CatalogError::InvalidData {
-            path: path.to_path_buf(),
-            reason: format!(
-                "version-{version} catalog contains version-{CATALOG_VERSION} published-declaration fields"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn install_published_projection_defaults(
-    value: &mut Value,
-    path: &Path,
-) -> Result<(), CatalogError> {
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| CatalogError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "catalog must be an object".to_owned(),
-        })?;
-    object.insert("version".to_owned(), Value::from(CATALOG_VERSION));
-    object.insert(
-        "published_services".to_owned(),
-        Value::Object(serde_json::Map::new()),
-    );
-    object.insert(
-        "retired_configuration_revisions".to_owned(),
-        Value::Object(serde_json::Map::new()),
-    );
-    let instances = object
-        .get_mut("instances")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| CatalogError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "catalog is missing object `instances`".to_owned(),
-        })?;
-    for record in instances.values_mut() {
-        let record = record
-            .as_object_mut()
-            .ok_or_else(|| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "catalog instance record must be an object".to_owned(),
-            })?;
-        record.insert("configuration_revision".to_owned(), Value::from(0_u64));
-    }
-    Ok(())
 }
 
 fn parse_semantic_origin(value: &str) -> Result<(DomainName, u16), String> {
@@ -4030,71 +3724,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn predecessor_catalogs_with_v6_fields_fail_without_rewrite() {
+    async fn unsupported_predecessor_catalog_versions_fail_closed_without_rewrite() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
         let catalog = ProjectCatalog::with_path(paths.catalog.clone());
 
-        for version in [
-            LEGACY_CATALOG_VERSION,
-            AGENT_BINDING_CATALOG_VERSION,
-            SERVICE_DOMAIN_CATALOG_VERSION,
-            PUBLISHED_DECLARATION_PREDECESSOR_VERSION,
-        ] {
+        for version in 2..CATALOG_VERSION {
             let mut value = serde_json::to_value(&catalog).expect("serialize current catalog");
             value["version"] = Value::from(version);
             let mut bytes =
-                serde_json::to_vec_pretty(&value).expect("encode predecessor with future fields");
+                serde_json::to_vec_pretty(&value).expect("encode unsupported predecessor catalog");
             bytes.push(b'\n');
             tokio::fs::write(&paths.catalog, &bytes)
                 .await
-                .expect("write malformed predecessor catalog");
+                .expect("write predecessor catalog");
 
             let error = ProjectCatalog::load_from_paths(paths.clone())
                 .await
-                .expect_err("predecessor with v6 fields must fail closed");
-            assert!(error.to_string().contains("published-declaration fields"));
+                .expect_err("predecessor catalog must fail closed");
+            assert!(matches!(
+                error,
+                CatalogError::UnsupportedVersion {
+                    found,
+                    expected: CATALOG_VERSION,
+                    ..
+                } if found == u64::from(version)
+            ));
+            let recovery_error =
+                ProjectCatalog::load_from_paths_for_lifecycle_recovery(paths.clone(), false)
+                    .await
+                    .expect_err("recovery loader must reject predecessor catalog");
+            assert!(matches!(
+                recovery_error,
+                CatalogError::UnsupportedVersion {
+                    found,
+                    expected: CATALOG_VERSION,
+                    ..
+                } if found == u64::from(version)
+            ));
             assert_eq!(
                 tokio::fs::read(&paths.catalog)
                     .await
-                    .expect("read preserved malformed predecessor"),
+                    .expect("read preserved predecessor catalog"),
                 bytes
             );
         }
-    }
-
-    #[tokio::test]
-    async fn v5_is_decoded_for_recovery_but_requires_journaled_normal_migration() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let catalog = ProjectCatalog::with_path(paths.catalog.clone());
-        let raw_v5 =
-            catalog_fixture_bytes(&catalog, PUBLISHED_DECLARATION_PREDECESSOR_VERSION, true);
-        tokio::fs::write(&paths.catalog, &raw_v5)
-            .await
-            .expect("write v5 catalog");
-
-        let recovered =
-            ProjectCatalog::load_from_paths_for_lifecycle_recovery(paths.clone(), false)
-                .await
-                .expect("decode v5 recovery image");
-        assert_eq!(
-            recovered.configuration_revision(ProjectInstanceId::random()),
-            None
-        );
-        let error = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect_err("normal loader must defer to journaled migration");
-        assert!(matches!(
-            error,
-            CatalogError::SchemaMigrationRequired { .. }
-        ));
-        assert_eq!(
-            tokio::fs::read(&paths.catalog)
-                .await
-                .expect("read preserved v5 catalog"),
-            raw_v5
-        );
     }
 
     #[tokio::test]
@@ -6274,211 +5948,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_without_domain_index_migrates_identity_and_flat_claims_byte_stably() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let project = fixture.git_project("v2-flat-project");
-        let mut source = ProjectCatalog::with_path(paths.catalog.clone());
-        let discovery = ProjectCatalog::discover(project.clone())
-            .await
-            .expect("discover v2 Git project");
-        let instance_id = source
-            .register_project(discovery, Some("v2-flat".to_owned()))
-            .expect("register v2 Git project");
-        source.legacy_paths.insert(project, instance_id);
-        {
-            let record = source
-                .instances
-                .get_mut(&instance_id)
-                .expect("registered v2 instance");
-            record.pinned = true;
-            record.domain_slug = Some("v2-flat".to_owned());
-        }
-        source
-            .replace_domain_claims(
-                instance_id,
-                [DomainClaim::legacy(
-                    "v2-flat.localhost".parse().expect("valid legacy domain"),
-                    instance_id,
-                )],
-            )
-            .expect("record v2 flat claim");
-        let v2_bytes = catalog_fixture_bytes(&source, LEGACY_CATALOG_VERSION, false);
-        tokio::fs::write(&paths.catalog, v2_bytes)
-            .await
-            .expect("write v2 catalog without domain index");
-
-        let migrated = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect("migrate v2 flat catalog");
-
-        assert_eq!(migrated.repositories, source.repositories);
-        assert_eq!(migrated.worktrees, source.worktrees);
-        assert_eq!(migrated.projects, source.projects);
-        assert_eq!(migrated.instances, source.instances);
-        assert_eq!(migrated.legacy_paths, source.legacy_paths);
-        assert_eq!(migrated.unresolved_legacy, source.unresolved_legacy);
-        assert_eq!(
-            migrated.domain_index().resolve("v2-flat.localhost"),
-            Some(&DomainTarget::Service {
-                project_instance_id: instance_id,
-                service_name: None,
-                primary: true,
-            })
-        );
-
-        let first_v5_bytes = tokio::fs::read(&paths.catalog)
-            .await
-            .expect("read migrated v5 catalog");
-        assert_eq!(
-            catalog_fixture_version(&first_v5_bytes),
-            u64::from(CATALOG_VERSION)
-        );
-        assert!(
-            serde_json::from_slice::<Value>(&first_v5_bytes)
-                .expect("parse migrated v5 catalog")
-                .get("domain_index")
-                .is_some()
-        );
-
-        let reopened = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect("reopen migrated v5 catalog");
-        let second_v5_bytes = tokio::fs::read(&paths.catalog)
-            .await
-            .expect("read reopened v5 catalog");
-        assert_eq!(reopened, migrated);
-        assert_eq!(second_v5_bytes, first_v5_bytes);
-    }
-
-    #[tokio::test]
-    async fn v4_migrates_service_targets_and_empty_wildcards_to_v5() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let project = fixture.project("v4-domain-project");
-        let mut source = ProjectCatalog::with_path(paths.catalog.clone());
-        let instance_id = source
-            .register_project(
-                ProjectCatalog::discover(project)
-                    .await
-                    .expect("discover v4 project"),
-                Some("v4-domain".to_owned()),
-            )
-            .expect("register v4 project");
-        source
-            .replace_domain_claims(
-                instance_id,
-                [DomainClaim::service(
-                    "v4-domain.localhost".parse().expect("valid v4 domain"),
-                    instance_id,
-                    "v4-domain:web".to_owned(),
-                )],
-            )
-            .expect("record v4 domain");
-        let mut value = serde_json::to_value(&source).expect("serialize v4 fixture");
-        value["version"] = Value::from(SERVICE_DOMAIN_CATALOG_VERSION);
-        remove_published_projection_fields(&mut value);
-        value["domain_index"]
-            .as_object_mut()
-            .expect("domain index object")
-            .remove("wildcard_claims");
-        for target in value["domain_index"]["claims"]
-            .as_object_mut()
-            .expect("exact claim map")
-            .values_mut()
-        {
-            if target.get("kind").and_then(Value::as_str) == Some("service") {
-                target
-                    .as_object_mut()
-                    .expect("service target object")
-                    .remove("primary");
-            }
-        }
-        tokio::fs::write(
-            &paths.catalog,
-            serde_json::to_vec_pretty(&value).expect("encode v4 fixture"),
-        )
-        .await
-        .expect("write v4 fixture");
-
-        let migrated = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect("migrate v4 catalog");
-
-        assert_eq!(
-            migrated
-                .domain_index()
-                .domain_for_service(instance_id, "v4-domain:web")
-                .map(DomainName::as_str),
-            Some("v4-domain.localhost")
-        );
-        assert!(migrated.domain_index().wildcard_claims().is_empty());
-        assert_eq!(
-            catalog_fixture_version(
-                &tokio::fs::read(&paths.catalog)
-                    .await
-                    .expect("read migrated v5 catalog")
-            ),
-            u64::from(CATALOG_VERSION)
-        );
-    }
-
-    #[tokio::test]
-    async fn v3_migrates_with_an_empty_agent_binding_index() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let project = fixture.git_project("v3-agent-project");
-        let mut source = ProjectCatalog::with_path(paths.catalog.clone());
-        let instance_id = source
-            .register_project(
-                ProjectCatalog::discover(project.clone())
-                    .await
-                    .expect("discover v3 project"),
-                Some("v3-agent".to_owned()),
-            )
-            .expect("register v3 project");
-        let key = AgentConversationKey::digest("private conversation")
-            .expect("digest private conversation");
-        source
-            .bind_agent_conversation(key.clone(), instance_id)
-            .expect("bind current catalog");
-        let mut value = serde_json::to_value(&source).expect("serialize v3 migration fixture");
-        value["version"] = Value::from(AGENT_BINDING_CATALOG_VERSION);
-        remove_published_projection_fields(&mut value);
-        value
-            .as_object_mut()
-            .expect("catalog fixture object")
-            .remove("agent_bindings");
-        tokio::fs::write(
-            &paths.catalog,
-            serde_json::to_vec_pretty(&value).expect("encode v3 fixture"),
-        )
-        .await
-        .expect("write v3 fixture");
-
-        let migrated = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect("migrate v3 catalog");
-
-        assert_eq!(migrated.agent_binding(&key), None);
-        assert_eq!(
-            catalog_fixture_version(
-                &tokio::fs::read(&paths.catalog)
-                    .await
-                    .expect("read migrated v5 catalog")
-            ),
-            u64::from(CATALOG_VERSION)
-        );
-        let stored: Value = serde_json::from_slice(
-            &tokio::fs::read(&paths.catalog)
-                .await
-                .expect("read migrated catalog"),
-        )
-        .expect("parse migrated catalog");
-        assert_eq!(stored["agent_bindings"], serde_json::json!({}));
-    }
-
-    #[tokio::test]
     async fn agent_binding_is_durable_idempotent_and_released_by_forget() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
@@ -6580,103 +6049,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_with_domain_index_preserves_exact_service_targets() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let project = fixture.project("v2-indexed-project");
-        let mut source = ProjectCatalog::with_path(paths.catalog.clone());
-        let discovery = ProjectCatalog::discover(project)
-            .await
-            .expect("discover v2 project");
-        let instance_id = source
-            .register_project(discovery, Some("v2-indexed".to_owned()))
-            .expect("register v2 project");
-        source
-            .replace_domain_claims(
-                instance_id,
-                [DomainClaim::service(
-                    "v2-indexed.localhost".parse().expect("valid exact domain"),
-                    instance_id,
-                    "v2-indexed:web".to_owned(),
-                )],
-            )
-            .expect("record v2 exact target");
-        let v2_bytes = catalog_fixture_bytes(&source, LEGACY_CATALOG_VERSION, true);
-        tokio::fs::write(&paths.catalog, v2_bytes)
-            .await
-            .expect("write v2 catalog with domain index");
-
-        let migrated = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect("migrate indexed v2 catalog");
-
-        assert_eq!(migrated.instances, source.instances);
-        assert_eq!(
-            migrated.domain_index().resolve("v2-indexed.localhost"),
-            Some(&DomainTarget::Service {
-                project_instance_id: instance_id,
-                service_name: Some("v2-indexed:web".to_owned()),
-                primary: true,
-            })
-        );
-        let stored = tokio::fs::read(&paths.catalog)
-            .await
-            .expect("read indexed v5 catalog");
-        assert_eq!(catalog_fixture_version(&stored), u64::from(CATALOG_VERSION));
-    }
-
-    #[tokio::test]
-    async fn invalid_v2_migration_preserves_original_bytes() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let project = fixture.project("invalid-v2-project");
-        let mut source = ProjectCatalog::with_path(paths.catalog.clone());
-        let instance_id = source
-            .register_project(
-                ProjectCatalog::discover(project)
-                    .await
-                    .expect("discover invalid v2 project"),
-                Some("invalid-v2".to_owned()),
-            )
-            .expect("register invalid v2 project");
-        source
-            .replace_domain_claims(
-                instance_id,
-                [DomainClaim::service(
-                    "indexed.localhost".parse().expect("valid indexed domain"),
-                    instance_id,
-                    "invalid-v2:web".to_owned(),
-                )],
-            )
-            .expect("record indexed v2 claim");
-        let mut value: Value = serde_json::from_slice(&catalog_fixture_bytes(
-            &source,
-            LEGACY_CATALOG_VERSION,
-            true,
-        ))
-        .expect("parse invalid v2 fixture");
-        value["instances"][instance_id.to_string()]["domain_claims"] =
-            serde_json::json!(["different.localhost"]);
-        let mut original = serde_json::to_vec_pretty(&value).expect("encode invalid v2 fixture");
-        original.push(b'\n');
-        tokio::fs::write(&paths.catalog, &original)
-            .await
-            .expect("write invalid v2 catalog");
-
-        let error = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect_err("inconsistent v2 catalog must fail migration");
-
-        assert!(matches!(error, CatalogError::Invariant(_)));
-        assert_eq!(
-            tokio::fs::read(&paths.catalog)
-                .await
-                .expect("read rejected v2 catalog"),
-            original
-        );
-    }
-
-    #[tokio::test]
     async fn native_v5_requires_domain_index_without_rewriting() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
@@ -6726,40 +6098,6 @@ mod tests {
                 .expect("read rejected v5 catalog"),
             original
         );
-    }
-
-    #[tokio::test]
-    async fn v2_migration_sync_failure_returns_published_v5() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let catalog = ProjectCatalog::with_path(paths.catalog.clone());
-        let v2_bytes = catalog_fixture_bytes(&catalog, LEGACY_CATALOG_VERSION, false);
-        tokio::fs::write(&paths.catalog, v2_bytes)
-            .await
-            .expect("write v2 migration fixture");
-
-        let migrated =
-            ProjectCatalog::load_existing_with_parent_sync(&paths.catalog, |path| async move {
-                Err(CatalogError::Io {
-                    operation: "perform injected migration parent sync",
-                    path,
-                    source: io::Error::other("injected migration parent sync failure"),
-                })
-            })
-            .await
-            .expect("post-rename migration sync failure must keep the published catalog active");
-
-        let published = tokio::fs::read(&paths.catalog)
-            .await
-            .expect("read published migration result");
-        assert_eq!(
-            catalog_fixture_version(&published),
-            u64::from(CATALOG_VERSION)
-        );
-        let reopened = ProjectCatalog::load_existing(&paths.catalog)
-            .await
-            .expect("published v5 migration remains readable");
-        assert_eq!(reopened, migrated);
     }
 
     #[tokio::test]
@@ -6841,57 +6179,6 @@ mod tests {
             reopened.instances[&instance_id]
                 .domain_claims
                 .contains("*.frame.domain-project.localhost")
-        );
-    }
-
-    #[tokio::test]
-    async fn legacy_flat_domain_claims_hydrate_as_owned_exact_names() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let project = fixture.project("legacy-domain-project");
-        let mut catalog = ProjectCatalog::load_from_paths(paths.clone())
-            .await
-            .expect("initialize catalog");
-        let discovery = ProjectCatalog::discover(project)
-            .await
-            .expect("discover project");
-        let instance_id = catalog
-            .register_project_and_save(discovery, Some("legacy-domain".to_owned()))
-            .await
-            .expect("register project");
-        let mut stored: Value =
-            serde_json::from_slice(&tokio::fs::read(&paths.catalog).await.expect("read catalog"))
-                .expect("parse catalog");
-        stored["version"] = Value::from(LEGACY_CATALOG_VERSION);
-        remove_published_projection_fields(&mut stored);
-        stored
-            .as_object_mut()
-            .expect("catalog object")
-            .remove("domain_index");
-        stored["instances"][instance_id.to_string()]["domain_claims"] =
-            serde_json::json!(["LEGACY.LOCALHOST."]);
-        tokio::fs::write(
-            &paths.catalog,
-            serde_json::to_vec_pretty(&stored).expect("serialize legacy catalog"),
-        )
-        .await
-        .expect("write legacy catalog");
-
-        let reopened = ProjectCatalog::load_from_paths(paths)
-            .await
-            .expect("hydrate legacy claims");
-
-        assert_eq!(
-            reopened.domain_index().resolve("legacy.localhost"),
-            Some(&DomainTarget::Service {
-                project_instance_id: instance_id,
-                service_name: None,
-                primary: true,
-            })
-        );
-        assert_eq!(
-            reopened.instances[&instance_id].domain_claims,
-            BTreeSet::from(["legacy.localhost".to_owned()])
         );
     }
 

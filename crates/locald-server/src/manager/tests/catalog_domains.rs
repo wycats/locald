@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::support::*;
-use crate::catalog_publication::ensure_v5_backup;
 use locald_core::config::{ExecServiceConfig, LocaldConfig, ProjectConfig, ServiceConfig};
 use locald_core::registry::Registry;
 use locald_core::service::RuntimeState;
@@ -87,63 +86,7 @@ async fn catalog_publication_commits_hosts_catalog_and_live_index_as_one_transit
 }
 
 #[tokio::test]
-async fn initial_lifecycle_migration_preserves_raw_v5_before_catalog_publication() {
-    let (directory, mut manager, catalog_base, _catalog_target, _previous_hosts, _candidate_hosts) =
-        catalog_publication_fixture().await;
-    let raw_v5 = encode_v5_catalog(&catalog_base);
-    tokio::fs::write(catalog_base.storage_path(), &raw_v5)
-        .await
-        .expect("install v5 lifecycle migration source");
-    manager.set_host_syncer(MockHostSetWriter::noop());
-    assert!(
-        manager
-            .publication
-            .lifecycle_journal()
-            .migration_marker()
-            .await
-            .expect("inspect absent lifecycle marker")
-            .is_none()
-    );
-
-    manager
-        .recover_and_migrate_lifecycle_state()
-        .await
-        .expect("complete initial lifecycle migration from v5");
-
-    assert_eq!(
-        tokio::fs::read(directory.path().join("catalog-v5.json"))
-            .await
-            .expect("read exact v5 lifecycle backup"),
-        raw_v5
-    );
-    assert_eq!(
-        catalog_schema_version(catalog_base.storage_path())
-            .await
-            .expect("inspect lifecycle-migrated catalog"),
-        Some(u64::from(locald_core::catalog::CATALOG_VERSION))
-    );
-    assert!(
-        manager
-            .publication
-            .lifecycle_journal()
-            .migration_marker()
-            .await
-            .expect("load completed lifecycle marker")
-            .is_some()
-    );
-    assert!(
-        manager
-            .publication
-            .lifecycle_journal()
-            .load()
-            .await
-            .expect("inspect cleared lifecycle journal")
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_verification() {
+async fn completed_lifecycle_migration_defers_presence_verification() {
     let (directory, mut manager, catalog_base, _catalog_target, _previous_hosts, _candidate_hosts) =
         catalog_publication_fixture().await;
     let instance_id = *catalog_base
@@ -168,10 +111,6 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
         .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
         .await
         .expect("publish completed lifecycle marker");
-    let raw_v5 = encode_v5_catalog(&catalog_base);
-    tokio::fs::write(catalog_base.storage_path(), &raw_v5)
-        .await
-        .expect("install v5 presence reconciliation source");
     std::fs::remove_dir(&project_path).expect("remove publication fixture project");
     manager.set_host_syncer(MockHostSetWriter::noop());
 
@@ -179,25 +118,9 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
         .recover_and_migrate_lifecycle_state()
         .await
         .expect("recover shared lifecycle authority");
-    manager
-        .migrate_catalog_schema_if_needed()
-        .await
-        .expect("migrate schema without checking locators");
     assert!(manager.ensure_project_verified(instance_id).await.is_err());
     assert!(manager.project_verification_pending(instance_id));
 
-    assert_eq!(
-        tokio::fs::read(directory.path().join("catalog-v5.json"))
-            .await
-            .expect("read exact v5 presence backup"),
-        raw_v5
-    );
-    assert_eq!(
-        catalog_schema_version(catalog_base.storage_path())
-            .await
-            .expect("inspect presence-reconciled catalog"),
-        Some(u64::from(locald_core::catalog::CATALOG_VERSION))
-    );
     let in_memory = manager.publication.registry().lock().await.instances[&instance_id].clone();
     assert_eq!(in_memory, catalog_base.instances[&instance_id]);
     assert!(in_memory.current_path.is_some());
@@ -229,88 +152,6 @@ async fn completed_lifecycle_migration_preserves_raw_v5_and_defers_presence_veri
             .expect("inspect cleared presence catalog journal")
             .is_none()
     );
-}
-
-#[tokio::test]
-async fn initial_lifecycle_migration_still_accepts_a_v2_catalog_source() {
-    let (directory, mut manager, catalog_base, _catalog_target, _previous_hosts, _candidate_hosts) =
-        catalog_publication_fixture().await;
-    let raw_v2 = encode_v2_catalog(&catalog_base);
-    tokio::fs::write(catalog_base.storage_path(), &raw_v2)
-        .await
-        .expect("install v2 lifecycle migration source");
-    manager.set_host_syncer(MockHostSetWriter::noop());
-
-    manager
-        .recover_and_migrate_lifecycle_state()
-        .await
-        .expect("complete initial lifecycle migration from v2");
-
-    assert_eq!(
-        catalog_schema_version(catalog_base.storage_path())
-            .await
-            .expect("inspect lifecycle-migrated v2 catalog"),
-        Some(u64::from(locald_core::catalog::CATALOG_VERSION))
-    );
-    assert!(
-        !directory.path().join("catalog-v5.json").exists(),
-        "v2 migration must not fabricate a v5 backup"
-    );
-    assert!(
-        manager
-            .publication
-            .lifecycle_journal()
-            .migration_marker()
-            .await
-            .expect("load completed v2 lifecycle marker")
-            .is_some()
-    );
-}
-
-#[tokio::test]
-async fn prepared_catalog_v5_migration_recovers_then_retries_from_exact_backup() {
-    let (_directory, mut manager, catalog_base, _catalog_target, previous_hosts, _candidate_hosts) =
-        catalog_publication_fixture().await;
-    let raw_v5 = encode_v5_catalog(&catalog_base);
-    tokio::fs::write(catalog_base.storage_path(), &raw_v5)
-        .await
-        .expect("install v5 migration source");
-    ensure_v5_backup(catalog_base.storage_path())
-        .await
-        .expect("create v5 backup");
-    let transaction =
-        CatalogPublicationTransaction::new_v5_migration(catalog_base.clone(), &previous_hosts)
-            .expect("prepare migration transaction");
-    manager
-        .publication
-        .catalog_publication_journal()
-        .create(&transaction)
-        .await
-        .expect("persist prepared migration");
-    let calls = Arc::new(StdMutex::new(Vec::new()));
-    manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
-
-    manager
-        .recover_catalog_publication_state()
-        .await
-        .expect("recover prepared migration rollback");
-    assert_eq!(
-        catalog_schema_version(catalog_base.storage_path())
-            .await
-            .expect("inspect rolled-back schema"),
-        Some(5)
-    );
-    manager
-        .migrate_catalog_schema_if_needed()
-        .await
-        .expect("retry v5 migration");
-    assert_eq!(
-        catalog_schema_version(catalog_base.storage_path())
-            .await
-            .expect("inspect retried schema"),
-        Some(u64::from(locald_core::catalog::CATALOG_VERSION))
-    );
-    assert_eq!(calls.lock().expect("host calls").len(), 2);
 }
 
 #[tokio::test]
@@ -952,159 +793,6 @@ async fn catalog_publication_recovery_reaffirms_aborted_previous_hosts() {
             .as_slice(),
         &[previous_hosts.as_strings()]
     );
-}
-
-#[tokio::test]
-async fn catalog_publication_recovery_compares_supported_v3_catalogs_semantically() {
-    for phase in [
-        CatalogPublicationPhase::Prepared,
-        CatalogPublicationPhase::Aborted,
-        CatalogPublicationPhase::HostsApplied,
-        CatalogPublicationPhase::StateCommitted,
-    ] {
-        let (
-            _directory,
-            mut manager,
-            catalog_base,
-            catalog_target,
-            previous_hosts,
-            candidate_hosts,
-        ) = catalog_publication_fixture().await;
-        let transaction = CatalogPublicationTransaction::new(
-            catalog_base.clone(),
-            catalog_target.clone(),
-            &previous_hosts,
-            &candidate_hosts,
-        )
-        .expect("build v3 recovery transaction");
-        let generation = transaction.target_generation();
-        manager
-            .publication
-            .catalog_publication_journal()
-            .create(&transaction)
-            .await
-            .expect("prepare v3 recovery journal");
-
-        match phase {
-            CatalogPublicationPhase::Prepared => {}
-            CatalogPublicationPhase::Aborted => {
-                manager
-                    .publication
-                    .catalog_publication_journal()
-                    .advance(
-                        generation,
-                        CatalogPublicationPhase::Prepared,
-                        CatalogPublicationPhase::Aborted,
-                        transaction.catalog_path(),
-                    )
-                    .await
-                    .expect("record aborted v3 recovery phase");
-            }
-            CatalogPublicationPhase::HostsApplied | CatalogPublicationPhase::StateCommitted => {
-                manager
-                    .publication
-                    .catalog_publication_journal()
-                    .advance(
-                        generation,
-                        CatalogPublicationPhase::Prepared,
-                        CatalogPublicationPhase::HostsApplied,
-                        transaction.catalog_path(),
-                    )
-                    .await
-                    .expect("record hosts-applied v3 recovery phase");
-                manager
-                    .publication
-                    .registry()
-                    .lock()
-                    .await
-                    .commit_candidate(catalog_target.clone())
-                    .await
-                    .expect("publish v3 recovery target fixture");
-                if phase == CatalogPublicationPhase::StateCommitted {
-                    manager
-                        .publication
-                        .catalog_publication_journal()
-                        .advance(
-                            generation,
-                            CatalogPublicationPhase::HostsApplied,
-                            CatalogPublicationPhase::StateCommitted,
-                            transaction.catalog_path(),
-                        )
-                        .await
-                        .expect("record state-committed v3 recovery phase");
-                }
-            }
-        }
-
-        downgrade_catalog_publication_journal_to_v3(&manager).await;
-        let target_is_authoritative = matches!(
-            phase,
-            CatalogPublicationPhase::HostsApplied | CatalogPublicationPhase::StateCommitted
-        );
-        let expected = if target_is_authoritative {
-            &catalog_target
-        } else {
-            &catalog_base
-        };
-        let durable_v3 = encode_v3_catalog(expected);
-        tokio::fs::write(expected.storage_path(), &durable_v3)
-            .await
-            .expect("write durable v3 catalog fixture");
-        let calls = Arc::new(StdMutex::new(Vec::new()));
-        manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
-
-        manager
-            .recover_catalog_publication_state()
-            .await
-            .unwrap_or_else(|error| panic!("recover {phase:?} v3 publication: {error:#}"));
-
-        assert_eq!(
-            *manager.publication.registry().lock().await,
-            *expected,
-            "{phase:?}"
-        );
-        assert_eq!(
-            manager.domain_index().snapshot().as_ref(),
-            expected.domain_index(),
-            "{phase:?}"
-        );
-        let expected_hosts = if target_is_authoritative {
-            candidate_hosts.as_strings()
-        } else {
-            previous_hosts.as_strings()
-        };
-        assert_eq!(
-            calls
-                .lock()
-                .expect("recording host sync mutex poisoned")
-                .as_slice(),
-            &[expected_hosts],
-            "{phase:?}"
-        );
-        assert_eq!(
-            tokio::fs::read(expected.storage_path())
-                .await
-                .expect("read recovered durable v3 catalog"),
-            durable_v3,
-            "recovery must not publish a third catalog image for {phase:?}"
-        );
-        assert!(
-            manager
-                .publication
-                .catalog_publication_journal()
-                .load(expected.storage_path())
-                .await
-                .expect("load cleared v3 recovery journal")
-                .is_none(),
-            "{phase:?}"
-        );
-        assert!(
-            !manager
-                .publication
-                .is_catalog_publication_recovery_required(),
-            "{phase:?}"
-        );
-    }
 }
 
 #[tokio::test]
