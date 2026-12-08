@@ -414,7 +414,7 @@ impl ProcessManager {
             return Ok(());
         }
         let retained = match crate::generated_files::cleanup_previous_instance(
-            &self.availability_data_dir,
+            self.availability.data_dir(),
             instance,
         )
         .await
@@ -749,7 +749,7 @@ impl ProcessManager {
             })
             .collect::<Vec<_>>();
         let retained_generated_files =
-            crate::generated_files::cleanup_all_instances(&self.availability_data_dir).await?;
+            crate::generated_files::cleanup_all_instances(self.availability.data_dir()).await?;
         self.watch_cleanup
             .retain_startup_cleanups(retained_generated_files, &previous_records)
             .await;
@@ -950,7 +950,8 @@ mod tests {
             .unwrap();
         let generated_root = |instance: ProjectInstanceId| {
             manager
-                .availability_data_dir
+                .availability
+                .data_dir()
                 .join("instances")
                 .join(instance.to_string())
                 .join("generated")
@@ -1073,7 +1074,7 @@ mod tests {
         let outside = directory.path().join("outside");
         std::fs::create_dir_all(outside.join("generated")).unwrap();
         std::fs::write(outside.join("generated/keep"), b"user-owned").unwrap();
-        let instances = manager.availability_data_dir.join("instances");
+        let instances = manager.availability.data_dir().join("instances");
         std::fs::create_dir_all(&instances).unwrap();
         std::os::unix::fs::symlink(&outside, instances.join(ids[0].to_string())).unwrap();
         manager.prepare_previous_runtime_recovery().await.unwrap();
@@ -1233,14 +1234,14 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut availability = AvailabilityStore::load(&manager.availability_data_dir, ids[0])
+        let mut availability = AvailabilityStore::load(manager.availability.data_dir(), ids[0])
             .await
             .unwrap();
         availability.set_always_on(true).await.unwrap();
         let outside = directory.path().join("outside");
         std::fs::create_dir_all(outside.join("generated")).unwrap();
         std::fs::write(outside.join("generated/keep"), b"untouched").unwrap();
-        let instances = manager.availability_data_dir.join("instances");
+        let instances = manager.availability.data_dir().join("instances");
         // Keep the policy file in the ordinary instance directory, but use a
         // generated symlink whose removal would reveal unwanted file cleanup.
         std::os::unix::fs::symlink(

@@ -1,5 +1,6 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::option_if_let_else)]
+mod availability_runtime;
 mod drafts;
 mod log_hub;
 mod project_verification;
@@ -8,6 +9,19 @@ mod runtime_recovery;
 #[cfg(test)]
 mod test_hooks;
 mod watch_cleanup;
+pub(crate) use availability_runtime::AvailabilityRetryDispatch;
+#[cfg(test)]
+use availability_runtime::{
+    AVAILABILITY_BUSY_RETRY_DELAY, AVAILABILITY_MAINTENANCE_INTERVAL, AvailabilityRetryState,
+    ReentrantAvailabilityTransition,
+};
+use availability_runtime::{
+    AvailabilityActionFinalization, AvailabilityConvergenceOptions, AvailabilityConvergenceOutcome,
+    AvailabilityCoordinator, AvailabilityManagementState, AvailabilityRetryAttempt,
+    AvailabilityRetryClaim, AvailabilityRetryMode, AvailabilityRuntime,
+    AvailabilityRuntimeIdentity, AvailabilityStartSuperseded, PendingInitialAvailabilityGuard,
+    SharedAvailabilityClock,
+};
 pub(crate) use log_hub::InstanceLogEntry;
 #[cfg(test)]
 use log_hub::LogBuffer;
@@ -62,6 +76,8 @@ use crate::runtime::Runtime;
 use crate::state::StateManager;
 use anyhow::{Context, Result};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
+#[cfg(test)]
+use locald_core::Clock;
 use locald_core::attachments::{
     Attachment, AttachmentCompatibilityEvidence, AttachmentSource, AttachmentStore,
     AttachmentStoreSnapshot, EditorSession, ManualCliSession, ProjectFilter, ProjectListEntry,
@@ -87,12 +103,12 @@ use locald_core::{
     AgentConversationKey, AgentProjectRegistration, AgentProjectStatus, AgentServiceStatus,
     AgentWorkspaceContext, AgentWorktreeStatus, AvailabilityBatch, AvailabilityBatchOperation,
     AvailabilityDemandStatus, AvailabilityError, AvailabilityReason, AvailabilityStore,
-    CatalogError, CatalogPresence, Clock, ConvergenceDecision, DemandKey, DemandKind, DomainClaim,
+    CatalogError, CatalogPresence, ConvergenceDecision, DemandKey, DemandKind, DomainClaim,
     DomainError, DomainIndex, DomainName, DomainPattern, DomainTarget, EnsureDemandResult,
     ProjectAvailability, ProjectAvailabilityStatus, ProjectDiscovery, ProjectInstanceId,
     ProjectInstanceOrigin, ProjectLifecycleState, PublishedHttpHealthPolicy,
     PublishedServiceAdmission, PublishedServiceDeclaration, RenewDemandResult, SemanticOrigin,
-    SharedDomainIndex, SystemClock, availability_path, sanitize_project_name_for_dns,
+    SharedDomainIndex, availability_path, sanitize_project_name_for_dns,
     sanitize_service_name_for_dns,
 };
 #[cfg(test)]
@@ -122,15 +138,6 @@ const SERVICE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from
 // lifecycle work while they wait in the daemon-managed retry queue.
 const BACKGROUND_SERVICE_READINESS_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
-const AVAILABILITY_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-const AVAILABILITY_BUSY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-const AVAILABILITY_RETRY_DELAYS: [std::time::Duration; 5] = [
-    std::time::Duration::from_secs(30),
-    std::time::Duration::from_mins(1),
-    std::time::Duration::from_mins(2),
-    std::time::Duration::from_mins(4),
-    std::time::Duration::from_mins(5),
-];
 const PROXY_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const SERVICE_READINESS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const MAX_PUBLISHER_BEGIN_OPERATIONS: usize = 256;
@@ -179,160 +186,18 @@ const fn demand_kind_code(kind: DemandKind) -> &'static str {
     }
 }
 
-// This scope is entered only while holding a shared availability-transition
-// permit. It lets a transition admitted before shutdown finish its semantic
-// convergence while shutdown's exclusive permit waits to begin teardown.
-tokio::task_local! {
-    static AVAILABILITY_TRANSITION_ADMITTED: usize;
-}
-
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("Service not found")]
 pub struct ServiceNotFoundError;
-
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("project instance {instance_id} startup was superseded by {decision:?}")]
-struct AvailabilityStartSuperseded {
-    instance_id: ProjectInstanceId,
-    decision: ConvergenceDecision,
-    state: ProjectLifecycleState,
-    reasons: Vec<AvailabilityReason>,
-}
-
-#[derive(Clone, Debug)]
-struct AvailabilityConvergenceOutcome {
-    decision: ConvergenceDecision,
-    availability: ProjectAvailability,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct AvailabilityRuntimeIdentity {
-    configuration_revision: Option<u64>,
-    attempt_generation: u64,
-    service_runtimes: BTreeMap<ServiceKey, (u64, bool)>,
-}
 
 struct ServiceStatusListSnapshot {
     entries: Vec<(ProjectInstanceId, ServiceStatus)>,
     runtime_identities: HashMap<ProjectInstanceId, AvailabilityRuntimeIdentity>,
 }
 
-struct AvailabilityActionFinalization {
-    result: Result<()>,
-    attempted_runtime_identity: Option<AvailabilityRuntimeIdentity>,
-    clear_on_success: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct AvailabilityRetryState {
-    failure_count: usize,
-    /// `None` means an automatic attempt or the background queue has atomically
-    /// claimed this instance, so there is no promised attempt time to project.
-    next_attempt_at: Option<SystemTime>,
-}
-
-#[derive(Debug)]
-struct AvailabilityRetryClaim {
-    retries: Arc<StdMutex<HashMap<ProjectInstanceId, AvailabilityRetryState>>>,
-    runtime_recovery_identities:
-        Arc<StdMutex<HashMap<ProjectInstanceId, AvailabilityRuntimeIdentity>>>,
-    retry_changed: Arc<Notify>,
-    event_sender: broadcast::Sender<Event>,
-    clock: SharedAvailabilityClock,
-    instance_id: ProjectInstanceId,
-    failure_count: usize,
-    restore_delay: std::time::Duration,
-    detached_retry: Option<AvailabilityRetryState>,
-    detached_recovery_identity: Option<AvailabilityRuntimeIdentity>,
-    armed: bool,
-}
-
-impl AvailabilityRetryClaim {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for AvailabilityRetryClaim {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut retries = self
-            .retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let restored = if let Some(detached_retry) = self.detached_retry.take() {
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                retries.entry(self.instance_id)
-            {
-                entry.insert(detached_retry);
-                true
-            } else {
-                false
-            }
-        } else if let Some(retry) = retries.get_mut(&self.instance_id) {
-            let restored =
-                retry.failure_count == self.failure_count && retry.next_attempt_at.is_none();
-            if restored {
-                retry.next_attempt_at = Some(self.clock.now() + self.restore_delay);
-            }
-            restored
-        } else {
-            false
-        };
-        drop(retries);
-        let recovery_restored =
-            self.detached_recovery_identity
-                .take()
-                .is_some_and(|recovery_identity| {
-                    let mut recoveries = self
-                        .runtime_recovery_identities
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        recoveries.entry(self.instance_id)
-                    {
-                        entry.insert(recovery_identity);
-                        true
-                    } else {
-                        false
-                    }
-                });
-        if restored || recovery_restored {
-            self.retry_changed.notify_one();
-            let _ = self.event_sender.send(Event::ServiceListChanged);
-        }
-    }
-}
-
-pub(crate) struct AvailabilityRetryDispatch {
-    retry_instances_seen: HashSet<ProjectInstanceId>,
-    queued_retries: Vec<AvailabilityRetryClaim>,
-}
-
-#[derive(Debug)]
-enum AvailabilityRetryAttempt {
-    Proceed,
-    Claimed(AvailabilityRetryClaim),
-    Deferred,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AvailabilityRetryMode {
-    Automatic,
-    AutomaticLifecycleOnly,
-    Explicit,
-    ConfigurationChange,
-}
-
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("locald is shutting down")]
 struct DaemonShuttingDown;
-
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-#[error("availability transitions cannot be nested")]
-struct ReentrantAvailabilityTransition;
 
 struct TaskGuard(tokio::task::JoinHandle<()>);
 impl Drop for TaskGuard {
@@ -485,13 +350,6 @@ impl ConfigIdentityExpectation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AvailabilityManagementState {
-    Managed,
-    PendingInitial,
-    LegacyUnmanaged,
-}
-
 impl LifecycleTargetResolution {
     fn identity(&self) -> LifecycleTargetIdentity {
         match self {
@@ -536,11 +394,6 @@ impl LifecycleTargetResolution {
             ),
         }
     }
-}
-
-struct PendingInitialAvailabilityGuard {
-    instance_id: ProjectInstanceId,
-    pending: Arc<StdMutex<HashSet<ProjectInstanceId>>>,
 }
 
 struct ConfigApplyOutcome {
@@ -879,44 +732,12 @@ impl<'a> ConfigApplyOptions<'a> {
     }
 }
 
-impl Drop for PendingInitialAvailabilityGuard {
-    fn drop(&mut self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.instance_id);
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ServiceProjectionToken {
     instance_id: ProjectInstanceId,
     controller_generation: u64,
     projection_generation: u64,
     has_controller: bool,
-}
-
-#[derive(Debug)]
-struct AvailabilityCoordinator {
-    runtime: Arc<Mutex<()>>,
-}
-
-impl AvailabilityCoordinator {
-    fn new() -> Self {
-        Self {
-            runtime: Arc::new(Mutex::new(())),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct AvailabilityConvergenceOptions {
-    verbose: bool,
-    apply_config_when_up: bool,
-    defer_config_reload_during_cooldown: bool,
-    service_readiness_timeout: std::time::Duration,
-    share_service_readiness_budget: bool,
-    retry_mode: AvailabilityRetryMode,
 }
 
 struct CataloguedStartRequest {
@@ -935,32 +756,6 @@ enum AttachmentDemandActivity {
 
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeRestorePlan;
-
-#[derive(Clone)]
-struct SharedAvailabilityClock(Arc<dyn Clock>);
-
-impl SharedAvailabilityClock {
-    fn system() -> Self {
-        Self(Arc::new(SystemClock))
-    }
-
-    #[cfg(test)]
-    fn new(clock: impl Clock + 'static) -> Self {
-        Self(Arc::new(clock))
-    }
-}
-
-impl fmt::Debug for SharedAvailabilityClock {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("SharedAvailabilityClock")
-    }
-}
-
-impl Clock for SharedAvailabilityClock {
-    fn now(&self) -> SystemTime {
-        self.0.now()
-    }
-}
 
 impl ServiceProjectionToken {
     fn matches(self, service: &Service) -> bool {
@@ -1006,26 +801,13 @@ pub struct ProcessManager {
     publisher_transition_lock: Arc<Mutex<()>>,
     attachments: Arc<Mutex<AttachmentStore>>,
     attachment_transition_lock: Arc<Mutex<()>>,
-    pending_initial_availability: Arc<StdMutex<HashSet<ProjectInstanceId>>>,
+    availability: AvailabilityRuntime,
     health_monitor: HealthMonitor,
     factories: Vec<Arc<dyn ServiceFactory>>,
     port_allocator: PortAllocator,
     config_transition_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
-    availability_coordinators: Arc<Mutex<HashMap<ProjectInstanceId, Arc<AvailabilityCoordinator>>>>,
-    availability_retries: Arc<StdMutex<HashMap<ProjectInstanceId, AvailabilityRetryState>>>,
-    availability_runtime_recovery_identity:
-        Arc<StdMutex<HashMap<ProjectInstanceId, AvailabilityRuntimeIdentity>>>,
-    availability_runtime_attempt_generations: Arc<StdMutex<HashMap<ProjectInstanceId, u64>>>,
-    availability_retry_changed: Arc<Notify>,
-    availability_transition_gate: Arc<RwLock<()>>,
-    // A named service stop is a daemon-memory, one-off runtime override. It
-    // survives automatic availability convergence without rewriting project
-    // availability, and explicit lifecycle actions or daemon restart clear it.
-    service_stop_suppressions: Arc<Mutex<HashSet<ServiceKey>>>,
     drafts: crate::drafts::DraftStore,
     draft_operations: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
-    availability_data_dir: PathBuf,
-    availability_clock: SharedAvailabilityClock,
     runtime_projection_lock: Arc<RwLock<()>>,
     project_verification: Arc<project_verification::ProjectVerification>,
     checkout_inspection_slots: Arc<tokio::sync::Semaphore>,
@@ -1205,7 +987,7 @@ impl ProcessManager {
         }
         let generated_files_result = if let Some(prepared) = prepared_generated_files {
             crate::generated_files::materialize_prepared(
-                &self.availability_data_dir,
+                self.availability.data_dir(),
                 key,
                 &listener_runtime.bindings,
                 &prepared,
@@ -1214,7 +996,7 @@ impl ProcessManager {
             .map(Some)
         } else {
             crate::generated_files::materialize(
-                &self.availability_data_dir,
+                self.availability.data_dir(),
                 path,
                 key,
                 service_config,
@@ -1315,36 +1097,11 @@ impl ProcessManager {
     }
 
     fn availability_now(&self) -> SystemTime {
-        self.availability_clock.now()
-    }
-
-    fn availability_retry_delay(failure_count: usize) -> std::time::Duration {
-        AVAILABILITY_RETRY_DELAYS[failure_count
-            .saturating_sub(1)
-            .min(AVAILABILITY_RETRY_DELAYS.len() - 1)]
-    }
-
-    fn notify_availability_retry_changed(&self) {
-        self.availability_retry_changed.notify_one();
-        let _ = self.event_sender.send(Event::ServiceListChanged);
+        self.availability.now()
     }
 
     fn clear_availability_retry(&self, instance_id: ProjectInstanceId) {
-        let retry_removed = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id)
-            .is_some();
-        let recovery_removed = self
-            .availability_runtime_recovery_identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id)
-            .is_some();
-        if retry_removed || recovery_removed {
-            self.notify_availability_retry_changed();
-        }
+        self.availability.clear_retry(instance_id);
     }
 
     fn set_availability_runtime_recovery_identity(
@@ -1352,27 +1109,13 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
         runtime_identity: Option<AvailabilityRuntimeIdentity>,
     ) {
-        let mut recoveries = self
-            .availability_runtime_recovery_identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match runtime_identity {
-            Some(runtime_identity) => {
-                recoveries.insert(instance_id, runtime_identity);
-            }
-            None => {
-                recoveries.remove(&instance_id);
-            }
-        }
+        self.availability
+            .set_runtime_recovery_identity(instance_id, runtime_identity);
     }
 
     fn advance_availability_runtime_attempt_generation(&self, instance_id: ProjectInstanceId) {
-        let mut generations = self
-            .availability_runtime_attempt_generations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = generations.entry(instance_id).or_default();
-        *generation = generation.saturating_add(1);
+        self.availability
+            .advance_runtime_attempt_generation(instance_id);
     }
 
     fn availability_runtime_recovery_matches(
@@ -1380,11 +1123,8 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
         runtime_identity: &AvailabilityRuntimeIdentity,
     ) -> bool {
-        self.availability_runtime_recovery_identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&instance_id)
-            .is_some_and(|pending| pending == runtime_identity)
+        self.availability
+            .runtime_recovery_matches(instance_id, runtime_identity)
     }
 
     async fn availability_runtime_identity(
@@ -1413,13 +1153,7 @@ impl ProcessManager {
                 )
             })
             .collect();
-        let attempt_generation = self
-            .availability_runtime_attempt_generations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&instance_id)
-            .copied()
-            .unwrap_or_default();
+        let attempt_generation = self.availability.attempt_generation(instance_id);
         AvailabilityRuntimeIdentity {
             configuration_revision,
             attempt_generation,
@@ -1427,263 +1161,44 @@ impl ProcessManager {
         }
     }
 
-    fn ensure_availability_retry_scheduled(&self, instance_id: ProjectInstanceId) {
-        let now = self.availability_now();
-        let mut retries = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let inserted =
-            if let std::collections::hash_map::Entry::Vacant(entry) = retries.entry(instance_id) {
-                entry.insert(AvailabilityRetryState {
-                    failure_count: 1,
-                    next_attempt_at: Some(now + Self::availability_retry_delay(1)),
-                });
-                true
-            } else {
-                false
-            };
-        drop(retries);
-        if inserted {
-            self.notify_availability_retry_changed();
-        }
-    }
-
     async fn hydrate_availability_retries(&self, instance_ids: &[ProjectInstanceId]) {
-        let now = self.availability_now();
-        for instance_id in instance_ids.iter().copied() {
-            if self
-                .availability_retries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&instance_id)
-            {
-                continue;
-            }
-            let mut availability = match self.load_availability(instance_id).await {
-                Ok(availability) => availability,
-                Err(error) => {
-                    warn!("Failed to hydrate availability retry for {instance_id}: {error:#}");
-                    continue;
-                }
-            };
-            match availability.snapshot().await {
-                Ok(snapshot)
-                    if snapshot.desired_up_at(now)
-                        && snapshot.last_convergence_error().is_some() =>
-                {
-                    self.ensure_availability_retry_scheduled(instance_id);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    warn!("Failed to hydrate availability retry for {instance_id}: {error:#}");
-                }
-            }
-        }
+        self.availability.hydrate_retries(instance_ids).await;
     }
 
     fn record_availability_retry_failure(&self, instance_id: ProjectInstanceId) {
-        let now = self.availability_now();
-        let mut retries = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let failure_count = retries
-            .get(&instance_id)
-            .map_or(1, |retry| retry.failure_count.saturating_add(1));
-        retries.insert(
-            instance_id,
-            AvailabilityRetryState {
-                failure_count,
-                next_attempt_at: Some(now + Self::availability_retry_delay(failure_count)),
-            },
-        );
-        drop(retries);
-        self.notify_availability_retry_changed();
+        self.availability.record_retry_failure(instance_id);
     }
 
+    #[cfg(test)]
     fn automatic_availability_retry_attempt(
         &self,
         instance_id: ProjectInstanceId,
     ) -> AvailabilityRetryAttempt {
-        let now = self.availability_now();
-        let mut retries = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let inserted = !retries.contains_key(&instance_id);
-        let retry = retries
-            .entry(instance_id)
-            .or_insert_with(|| AvailabilityRetryState {
-                failure_count: 1,
-                next_attempt_at: Some(now + Self::availability_retry_delay(1)),
-            });
-        let attempt = match retry.next_attempt_at {
-            Some(next_attempt_at) if now >= next_attempt_at => {
-                let failure_count = retry.failure_count;
-                retry.next_attempt_at = None;
-                AvailabilityRetryAttempt::Claimed(AvailabilityRetryClaim {
-                    retries: self.availability_retries.clone(),
-                    runtime_recovery_identities: self
-                        .availability_runtime_recovery_identity
-                        .clone(),
-                    retry_changed: self.availability_retry_changed.clone(),
-                    event_sender: self.event_sender.clone(),
-                    clock: self.availability_clock.clone(),
-                    instance_id,
-                    failure_count,
-                    restore_delay: Self::availability_retry_delay(failure_count),
-                    detached_retry: None,
-                    detached_recovery_identity: None,
-                    armed: true,
-                })
-            }
-            Some(_) | None => AvailabilityRetryAttempt::Deferred,
-        };
-        let changed = inserted || matches!(&attempt, AvailabilityRetryAttempt::Claimed(_));
-        drop(retries);
-        if changed {
-            self.notify_availability_retry_changed();
-        }
-        attempt
+        self.availability.automatic_retry_attempt(instance_id)
     }
 
     fn queue_overdue_availability_retry(
         &self,
         instance_id: ProjectInstanceId,
     ) -> Option<AvailabilityRetryClaim> {
-        let now = self.availability_now();
-        let mut retries = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let failure_count = retries.get_mut(&instance_id).and_then(|retry| {
-            retry
-                .next_attempt_at
-                .is_some_and(|next_attempt_at| next_attempt_at <= now)
-                .then(|| {
-                    retry.next_attempt_at = None;
-                    retry.failure_count
-                })
-        });
-        drop(retries);
-        if failure_count.is_some() {
-            self.notify_availability_retry_changed();
-        }
-        failure_count.map(|failure_count| AvailabilityRetryClaim {
-            retries: self.availability_retries.clone(),
-            runtime_recovery_identities: self.availability_runtime_recovery_identity.clone(),
-            retry_changed: self.availability_retry_changed.clone(),
-            event_sender: self.event_sender.clone(),
-            clock: self.availability_clock.clone(),
-            instance_id,
-            failure_count,
-            restore_delay: AVAILABILITY_BUSY_RETRY_DELAY,
-            detached_retry: None,
-            detached_recovery_identity: None,
-            armed: true,
-        })
-    }
-
-    fn reset_availability_retry_for_explicit_attempt(
-        &self,
-        instance_id: ProjectInstanceId,
-    ) -> AvailabilityRetryClaim {
-        let prior_retry = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id);
-        let recovery_identity = self
-            .availability_runtime_recovery_identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id);
-        if prior_retry.is_some() || recovery_identity.is_some() {
-            self.notify_availability_retry_changed();
-        }
-        let detached_retry = prior_retry.unwrap_or_else(|| AvailabilityRetryState {
-            failure_count: 1,
-            next_attempt_at: Some(self.availability_now() + Self::availability_retry_delay(1)),
-        });
-        AvailabilityRetryClaim {
-            retries: self.availability_retries.clone(),
-            runtime_recovery_identities: self.availability_runtime_recovery_identity.clone(),
-            retry_changed: self.availability_retry_changed.clone(),
-            event_sender: self.event_sender.clone(),
-            clock: self.availability_clock.clone(),
-            instance_id,
-            failure_count: detached_retry.failure_count,
-            restore_delay: std::time::Duration::ZERO,
-            detached_retry: Some(detached_retry),
-            detached_recovery_identity: recovery_identity,
-            armed: true,
-        }
+        self.availability.queue_overdue_retry(instance_id)
     }
 
     fn availability_retry_deadline(&self, instance_id: ProjectInstanceId) -> Option<SystemTime> {
-        self.availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&instance_id)
-            .and_then(|retry| retry.next_attempt_at)
-    }
-
-    fn schedule_overdue_availability_retry(
-        &self,
-        instance_id: ProjectInstanceId,
-        delay: std::time::Duration,
-    ) -> Option<AvailabilityRetryState> {
-        let now = self.availability_now();
-        let mut retries = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let scheduled = retries.get_mut(&instance_id).and_then(|retry| {
-            retry
-                .next_attempt_at
-                .is_some_and(|next_attempt_at| next_attempt_at <= now)
-                .then(|| {
-                    retry.next_attempt_at = Some(now + delay);
-                    *retry
-                })
-        });
-        drop(retries);
-        if scheduled.is_some() {
-            self.notify_availability_retry_changed();
-        }
-        scheduled
+        self.availability.retry_deadline(instance_id)
     }
 
     fn defer_overdue_availability_retry(&self, instance_id: ProjectInstanceId) {
-        self.schedule_overdue_availability_retry(instance_id, AVAILABILITY_BUSY_RETRY_DELAY);
+        self.availability.defer_overdue_retry(instance_id);
     }
 
+    #[cfg(test)]
     fn availability_maintenance_delay(&self) -> std::time::Duration {
-        let now = self.availability_now();
-        self.availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .filter_map(|retry| retry.next_attempt_at)
-            .map(|deadline| deadline.duration_since(now).unwrap_or_default())
-            .min()
-            .map_or(AVAILABILITY_MAINTENANCE_INTERVAL, |delay| {
-                delay.min(AVAILABILITY_MAINTENANCE_INTERVAL)
-            })
+        self.availability.maintenance_delay()
     }
 
     pub(crate) async fn wait_for_availability_maintenance(&self) {
-        let periodic_deadline = tokio::time::Instant::now() + AVAILABILITY_MAINTENANCE_INTERVAL;
-        loop {
-            let retry_changed = self.availability_retry_changed.notified();
-            let retry_deadline =
-                tokio::time::Instant::now() + self.availability_maintenance_delay();
-            tokio::select! {
-                () = tokio::time::sleep_until(periodic_deadline.min(retry_deadline)) => return,
-                () = retry_changed => {}
-            }
-        }
+        self.availability.wait_for_maintenance().await;
     }
 
     fn availability_retry_attempt(
@@ -1693,44 +1208,19 @@ impl ProcessManager {
         availability: &ProjectAvailability,
         retry_mode: AvailabilityRetryMode,
     ) -> AvailabilityRetryAttempt {
-        if !matches!(decision, ConvergenceDecision::EnsureUp)
-            || availability.last_convergence_error().is_none()
-        {
-            self.clear_availability_retry(instance_id);
-            return AvailabilityRetryAttempt::Proceed;
-        }
-        if matches!(retry_mode, AvailabilityRetryMode::AutomaticLifecycleOnly) {
-            return AvailabilityRetryAttempt::Deferred;
-        }
-        if matches!(
-            retry_mode,
-            AvailabilityRetryMode::Explicit | AvailabilityRetryMode::ConfigurationChange
-        ) {
-            return AvailabilityRetryAttempt::Claimed(
-                self.reset_availability_retry_for_explicit_attempt(instance_id),
-            );
-        }
-        self.automatic_availability_retry_attempt(instance_id)
+        self.availability
+            .retry_attempt(instance_id, decision, availability, retry_mode)
     }
 
-    fn convergence_failure_reason(desired_up: bool) -> &'static str {
-        if desired_up {
-            "The last convergence attempt failed; locald will retry automatically. Resume retries immediately."
-        } else {
-            "The last convergence attempt toward stopped failed; locald will retry automatically."
-        }
+    const fn convergence_failure_reason(desired_up: bool) -> &'static str {
+        AvailabilityRuntime::convergence_failure_reason(desired_up)
     }
 
     async fn load_availability(
         &self,
         instance_id: ProjectInstanceId,
     ) -> std::result::Result<AvailabilityStore<SharedAvailabilityClock>, AvailabilityError> {
-        AvailabilityStore::load_with_clock(
-            &self.availability_data_dir,
-            instance_id,
-            self.availability_clock.clone(),
-        )
-        .await
+        self.availability.load(instance_id).await
     }
 
     async fn trusted_launch_path_if_present(
@@ -1748,10 +1238,6 @@ impl ProcessManager {
             .map(ToOwned::to_owned))
     }
 
-    fn availability_transition_key(&self) -> usize {
-        Arc::as_ptr(&self.availability_transition_gate) as usize
-    }
-
     fn ensure_accepting_new_lifecycle_request(&self) -> Result<()> {
         if self.is_shutting_down() {
             Err(DaemonShuttingDown.into())
@@ -1761,9 +1247,7 @@ impl ProcessManager {
     }
 
     fn ensure_accepting_lifecycle_requests(&self) -> Result<()> {
-        let availability_transition_admitted = AVAILABILITY_TRANSITION_ADMITTED
-            .try_with(|admitted| *admitted == self.availability_transition_key())
-            .unwrap_or(false);
+        let availability_transition_admitted = self.availability.is_transition_admitted();
         if self.is_shutting_down() && !availability_transition_admitted {
             Err(DaemonShuttingDown.into())
         } else {
@@ -1798,19 +1282,12 @@ impl ProcessManager {
         MakeTransition: FnOnce() -> Transition,
         Transition: std::future::Future<Output = Result<Output>>,
     {
-        let reentrant = AVAILABILITY_TRANSITION_ADMITTED
-            .try_with(|admitted| *admitted == self.availability_transition_key())
-            .unwrap_or(false);
-        if reentrant {
-            return Err(ReentrantAvailabilityTransition.into());
-        }
-        let transition_guard = self.availability_transition_gate.read().await;
-        self.ensure_accepting_new_lifecycle_request()?;
-        let result = AVAILABILITY_TRANSITION_ADMITTED
-            .scope(self.availability_transition_key(), make_transition())
-            .await;
-        drop(transition_guard);
-        result
+        self.availability
+            .run_admitted_transition(
+                || self.ensure_accepting_new_lifecycle_request(),
+                make_transition,
+            )
+            .await
     }
 
     pub async fn get_service_controller(
@@ -1913,6 +1390,9 @@ impl ProcessManager {
 
         let (publication, publisher_authority) =
             PublicationStore::new(registry, &availability_data_dir)?;
+        let drafts = crate::drafts::DraftStore::new(&availability_data_dir);
+        let availability =
+            AvailabilityRuntime::new(availability_data_dir, availability_clock, event_tx.clone());
 
         let health_monitor = HealthMonitor::new(
             services.clone(),
@@ -1947,22 +1427,13 @@ impl ProcessManager {
             publisher_transition_lock: Arc::new(Mutex::new(())),
             attachments,
             attachment_transition_lock: Arc::new(Mutex::new(())),
-            pending_initial_availability: Arc::new(StdMutex::new(HashSet::new())),
+            availability,
             health_monitor,
             factories,
             port_allocator: PortAllocator::new(),
             config_transition_locks: Arc::new(Mutex::new(HashMap::new())),
-            availability_coordinators: Arc::new(Mutex::new(HashMap::new())),
-            availability_retries: Arc::new(StdMutex::new(HashMap::new())),
-            availability_runtime_recovery_identity: Arc::new(StdMutex::new(HashMap::new())),
-            availability_runtime_attempt_generations: Arc::new(StdMutex::new(HashMap::new())),
-            availability_retry_changed: Arc::new(Notify::new()),
-            availability_transition_gate: Arc::new(RwLock::new(())),
-            service_stop_suppressions: Arc::new(Mutex::new(HashSet::new())),
-            drafts: crate::drafts::DraftStore::new(&availability_data_dir),
+            drafts,
             draft_operations: Arc::new(Mutex::new(HashMap::new())),
-            availability_data_dir,
-            availability_clock,
             runtime_projection_lock: Arc::new(RwLock::new(())),
             project_verification: Arc::new(project_verification::ProjectVerification::default()),
             checkout_inspection_slots: project_verification::inspection_slots(),
@@ -2858,7 +2329,7 @@ impl ProcessManager {
                             .is_some_and(|resolved_env| current_env == *resolved_env);
                         let prepared_generated_file_set =
                             crate::generated_files::prepare_for_materialization(
-                                &self.availability_data_dir,
+                                self.availability.data_dir(),
                                 project_path,
                                 &key,
                                 service_config,
@@ -3108,10 +2579,8 @@ impl ProcessManager {
 
     fn retire_log_buffers_for_instance(&self, instance_id: ProjectInstanceId) {
         self.clear_availability_retry(instance_id);
-        self.availability_runtime_attempt_generations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id);
+        self.availability
+            .remove_runtime_attempt_generation(instance_id);
         self.logs.retire_instance(instance_id);
     }
 
@@ -5600,7 +5069,7 @@ impl ProcessManager {
         let service_stop_suppressions = self
             .await_publisher_cold_admission(
                 publisher_cold_admission,
-                self.service_stop_suppressions.lock(),
+                self.availability.service_stop_suppressions().lock(),
             )
             .await?
             .clone();
@@ -5784,19 +5253,7 @@ impl ProcessManager {
                 }
             }
             let pending_initial = if initial_registration {
-                let inserted = self
-                    .pending_initial_availability
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(instance_id);
-                anyhow::ensure!(
-                    inserted,
-                    "initial availability publication is already pending for project instance {instance_id}"
-                );
-                Some(PendingInitialAvailabilityGuard {
-                    instance_id,
-                    pending: Arc::clone(&self.pending_initial_availability),
-                })
+                Some(self.availability.begin_pending_initial(instance_id)?)
             } else {
                 None
             };
@@ -5976,7 +5433,7 @@ impl ProcessManager {
                         &mut publisher_preparation,
                         async {
                             crate::generated_files::prepare_for_materialization(
-                                &self.availability_data_dir,
+                                self.availability.data_dir(),
                                 &path,
                                 &key,
                                 service_config,
@@ -6359,7 +5816,7 @@ impl ProcessManager {
         let mut staged_service_runtimes = HashMap::new();
         for service_name in &sorted_services {
             let key = Self::service_key(instance_id, service_name.clone());
-            if self.service_stop_suppressions.lock().await.contains(&key)
+            if self.availability.is_service_stop_suppressed(&key).await
                 || reusable_service_envs.contains_key(&key)
             {
                 continue;
@@ -6433,7 +5890,7 @@ impl ProcessManager {
                 config.project.name, service_name, service_config
             );
             let name = key.display_name(&config.project.name);
-            if self.service_stop_suppressions.lock().await.contains(&key) {
+            if self.availability.is_service_stop_suppressed(&key).await {
                 info!("Service {name} remains stopped until an explicit lifecycle action");
                 continue;
             }
@@ -6983,7 +6440,7 @@ impl ProcessManager {
             }
             self.ensure_accepting_lifecycle_requests()?;
             self.stop_service_locked(&key, &path).await?;
-            self.service_stop_suppressions.lock().await.insert(key);
+            self.availability.suppress_service_stop(key).await;
             return Ok(());
         }
     }
@@ -7757,11 +7214,7 @@ impl ProcessManager {
         let proxy_ports = { *self.proxy_ports.lock().await };
         let mut snapshots = Vec::new();
         let mut managed_keys = HashSet::new();
-        let attempt_generations = self
-            .availability_runtime_attempt_generations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let attempt_generations = self.availability.snapshot_attempt_generations();
         let mut runtime_identities = HashMap::new();
 
         {
@@ -7922,7 +7375,7 @@ impl ProcessManager {
         self.watch_cleanup.clear_watchers().await;
         // Drain transitions admitted before the shutdown request. Later
         // readers observe `shutting_down` before entering the admitted scope.
-        let availability_shutdown_guard = self.availability_transition_gate.write().await;
+        let availability_shutdown_guard = self.availability.transition_gate().write().await;
         drop(availability_shutdown_guard);
         let _attachment_transition_guard = self.attachment_transition_lock.lock().await;
         // Availability convergence deliberately avoids the global runtime
@@ -7930,14 +7383,7 @@ impl ProcessManager {
         // every coordinator that existed when shutdown began before taking the
         // global teardown lock. A coordinator created after this snapshot sees
         // `shutting_down` at the convergence boundary before any runtime action.
-        let mut coordinators = {
-            let coordinators = self.availability_coordinators.lock().await;
-            coordinators
-                .iter()
-                .map(|(instance_id, coordinator)| (*instance_id, coordinator.clone()))
-                .collect::<Vec<_>>()
-        };
-        coordinators.sort_by_key(|(instance_id, _)| *instance_id);
+        let coordinators = self.availability.sorted_coordinators().await;
         let mut availability_guards = Vec::with_capacity(coordinators.len());
         for (_, coordinator) in &coordinators {
             availability_guards.push(coordinator.runtime.lock().await);
@@ -8530,10 +7976,7 @@ impl ProcessManager {
     }
 
     async fn availability_record_exists(&self, instance_id: ProjectInstanceId) -> Result<bool> {
-        let path = availability_path(&self.availability_data_dir, instance_id);
-        tokio::fs::try_exists(&path)
-            .await
-            .with_context(|| format!("failed to inspect availability state `{}`", path.display()))
+        self.availability.record_exists(instance_id).await
     }
 
     fn normalize_runtime_evidence_for_initial_migration(
@@ -10997,7 +10440,7 @@ impl ProcessManager {
                     manually_stopped: false,
                 }
             });
-            let availability_file = availability_path(&self.availability_data_dir, *instance_id);
+            let availability_file = availability_path(self.availability.data_dir(), *instance_id);
             let availability_exists = crate::path_entry_exists(&availability_file)
                 .await
                 .with_context(|| {
@@ -11673,13 +11116,9 @@ impl ProcessManager {
             .collect::<Vec<_>>();
         let has_effective_demand = live_demands.iter().any(|(_, effective)| *effective);
         let suppressed_keys = self
-            .service_stop_suppressions
-            .lock()
-            .await
-            .iter()
-            .filter(|key| key.instance() == instance_id)
-            .cloned()
-            .collect::<Vec<_>>();
+            .availability
+            .suppressions_for_instance(instance_id)
+            .await;
         let suppressed = {
             let loaded_services = self.services.lock().await;
             suppressed_keys
@@ -12513,7 +11952,7 @@ impl ProcessManager {
 
         let mut catalog_target = catalog_base.clone();
         for (instance_id, record) in &catalog_base.instances {
-            let availability_file = availability_path(&self.availability_data_dir, *instance_id);
+            let availability_file = availability_path(self.availability.data_dir(), *instance_id);
             let availability_exists = tokio::fs::try_exists(&availability_file)
                 .await
                 .with_context(|| {
@@ -12627,10 +12066,9 @@ impl ProcessManager {
                 self.retire_log_buffers_for_instance(*instance_id);
             }
         }
-        self.service_stop_suppressions
-            .lock()
-            .await
-            .retain(|key| !removed_set.contains(&key.instance()));
+        self.availability
+            .remove_suppressions_for_instances(&removed_set)
+            .await;
         self.persist_state().await;
         drop(publication_guard);
         drop(runtime_projection_guard);
@@ -12830,45 +12268,14 @@ impl ProcessManager {
         &self,
         instance_ids: &[ProjectInstanceId],
     ) -> Vec<ProjectInstanceId> {
-        let now = self.availability_now();
-        let retries = self
-            .availability_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        instance_ids
-            .iter()
-            .filter(|instance_id| {
-                retries
-                    .get(instance_id)
-                    .and_then(|retry| retry.next_attempt_at)
-                    .is_some_and(|deadline| deadline <= now)
-            })
-            .copied()
-            .collect()
+        self.availability.due_retry_instance_ids(instance_ids)
     }
 
     async fn converge_due_project_availability_retries_for(
         &self,
         instance_ids: &[ProjectInstanceId],
     ) -> AvailabilityRetryDispatch {
-        let mut due_retries = {
-            let now = self.availability_now();
-            let retries = self
-                .availability_retries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            instance_ids
-                .iter()
-                .filter_map(|instance_id| {
-                    retries
-                        .get(instance_id)
-                        .and_then(|retry| retry.next_attempt_at)
-                        .filter(|deadline| *deadline <= now)
-                        .map(|deadline| (deadline, *instance_id))
-                })
-                .collect::<Vec<_>>()
-        };
-        due_retries.sort_unstable();
+        let due_retries = self.availability.sorted_due_retries(instance_ids);
 
         // Reserve the one background projection slot with the first idle
         // project. Once selected, every other due retry enters a deadline-free
@@ -13063,19 +12470,10 @@ impl ProcessManager {
         &self,
         instance_id: ProjectInstanceId,
     ) -> Result<AvailabilityManagementState> {
-        let path = availability_path(&self.availability_data_dir, instance_id);
-        if tokio::fs::try_exists(&path)
-            .await
-            .with_context(|| format!("failed to inspect availability state `{}`", path.display()))?
-        {
+        if self.availability.record_exists(instance_id).await? {
             return Ok(AvailabilityManagementState::Managed);
         }
-        if self
-            .pending_initial_availability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&instance_id)
-        {
+        if self.availability.is_pending_initial(instance_id) {
             return Ok(AvailabilityManagementState::PendingInitial);
         }
         anyhow::ensure!(
@@ -13099,58 +12497,27 @@ impl ProcessManager {
     async fn sweep_availability(
         availability: &mut AvailabilityStore<SharedAvailabilityClock>,
     ) -> Result<(ConvergenceDecision, Option<anyhow::Error>)> {
-        match availability.sweep_and_decide().await {
-            Ok(decision) => Ok((decision, None)),
-            Err(error @ AvailabilityError::PublishedNotDurable { .. }) => {
-                let decision = availability.sweep_and_decide().await.with_context(|| {
-                    format!(
-                        "availability was published with incomplete durability ({error}); failed to read the published decision"
-                    )
-                })?;
-                Ok((decision, Some(error.into())))
-            }
-            Err(error) => Err(error.into()),
-        }
+        AvailabilityRuntime::sweep_availability(availability).await
     }
 
     fn capture_availability_publication<Output>(
         result: std::result::Result<Output, AvailabilityError>,
     ) -> Result<(Option<Output>, Option<anyhow::Error>)> {
-        match result {
-            Ok(output) => Ok((Some(output), None)),
-            Err(error @ AvailabilityError::PublishedNotDurable { .. }) => {
-                Ok((None, Some(error.into())))
-            }
-            Err(error) => Err(error.into()),
-        }
+        AvailabilityRuntime::capture_availability_publication(result)
     }
 
     fn merge_availability_durability(
         current: &mut Option<anyhow::Error>,
         next: Option<anyhow::Error>,
     ) {
-        let Some(next) = next else {
-            return;
-        };
-        *current = Some(match current.take() {
-            Some(previous) => previous.context(format!(
-                "an additional availability publication had incomplete durability: {next:#}"
-            )),
-            None => next,
-        });
+        AvailabilityRuntime::merge_availability_durability(current, next);
     }
 
     fn surface_availability_durability<Output>(
         result: Result<Output>,
         durability_error: Option<anyhow::Error>,
     ) -> Result<Output> {
-        match (result, durability_error) {
-            (Ok(_), Some(error)) => Err(error),
-            (Err(action_error), Some(error)) => Err(action_error.context(format!(
-                "availability state was published with incomplete durability: {error:#}"
-            ))),
-            (result, None) => result,
-        }
+        AvailabilityRuntime::surface_availability_durability(result, durability_error)
     }
 
     async fn ensure_service_start_availability_locked(
@@ -13285,11 +12652,7 @@ impl ProcessManager {
         &self,
         instance_id: ProjectInstanceId,
     ) -> Arc<AvailabilityCoordinator> {
-        let mut coordinators = self.availability_coordinators.lock().await;
-        coordinators
-            .entry(instance_id)
-            .or_insert_with(|| Arc::new(AvailabilityCoordinator::new()))
-            .clone()
+        self.availability.coordinator(instance_id).await
     }
 
     async fn active_path_for_instance(&self, instance_id: ProjectInstanceId) -> Option<PathBuf> {
@@ -13346,12 +12709,10 @@ impl ProcessManager {
 
     async fn project_runtime_is_ready(&self, instance_id: ProjectInstanceId) -> bool {
         let suppressed = self
-            .service_stop_suppressions
-            .lock()
+            .availability
+            .suppressions_for_instance(instance_id)
             .await
-            .iter()
-            .filter(|key| key.instance() == instance_id)
-            .cloned()
+            .into_iter()
             .collect::<HashSet<_>>();
         self.project_runtime_is_ready_except(instance_id, &suppressed)
             .await
@@ -13408,7 +12769,7 @@ impl ProcessManager {
     }
 
     async fn clear_service_stop_suppression(&self, key: &ServiceKey) {
-        self.service_stop_suppressions.lock().await.remove(key);
+        self.availability.clear_service_stop_suppression(key).await;
     }
 
     async fn clear_service_stop_suppressions_for(
@@ -13416,17 +12777,15 @@ impl ProcessManager {
         _instance_id: ProjectInstanceId,
         service_keys: &HashSet<ServiceKey>,
     ) {
-        self.service_stop_suppressions
-            .lock()
-            .await
-            .retain(|key| !service_keys.contains(key));
+        self.availability
+            .clear_service_stop_suppressions_for(service_keys)
+            .await;
     }
 
     async fn clear_service_stop_suppressions(&self, instance_id: ProjectInstanceId) {
-        self.service_stop_suppressions
-            .lock()
-            .await
-            .retain(|key| key.instance() != instance_id);
+        self.availability
+            .clear_service_stop_suppressions(instance_id)
+            .await;
     }
 
     async fn stop_project_instance(&self, instance_id: ProjectInstanceId) -> Result<()> {
@@ -13754,8 +13113,7 @@ impl ProcessManager {
         &self,
         instance_id: ProjectInstanceId,
     ) -> Option<OwnedMutexGuard<()>> {
-        let coordinator = self.availability_coordinator(instance_id).await;
-        coordinator.runtime.clone().try_lock_owned().ok()
+        self.availability.try_runtime_guard(instance_id).await
     }
 
     async fn converge_managed_instance_with_readiness_timeout(

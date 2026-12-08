@@ -95,7 +95,8 @@ async fn fieldless_cli_attach_converges_after_an_unpaired_owner_exits() {
         .expect("release prior owner");
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(instance_id, "fieldless-cli-attach:web"))
@@ -114,7 +115,8 @@ async fn fieldless_cli_attach_converges_after_an_unpaired_owner_exits() {
     );
     assert!(
         !manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(instance_id, "fieldless-cli-attach:web")),
@@ -999,7 +1001,8 @@ async fn failed_owner_revalidation_does_not_defer_an_unrelated_due_retry() {
     let dispatch = manager.converge_due_project_availability_retries().await;
 
     let retries = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned");
     assert_eq!(retries[&healthy_instance].failure_count, 2);
@@ -1067,7 +1070,8 @@ async fn queued_retry_deadline_stays_withheld_through_global_sweep() {
 
     let dispatch = manager.converge_due_project_availability_retries().await;
     let withheld = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned")
         .values()
@@ -1082,7 +1086,8 @@ async fn queued_retry_deadline_stays_withheld_through_global_sweep() {
         .converge_all_project_availability_after_retry_dispatch(dispatch)
         .await;
     let retries = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned");
     assert!(
@@ -1478,7 +1483,8 @@ async fn stop_all_suppresses_managed_services_without_pausing_availability() {
     assert_eq!(stop_count.load(Ordering::SeqCst), 1);
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&ServiceKey::new(instance_id, "web"))
@@ -2296,7 +2302,8 @@ async fn failed_desired_up_convergence_uses_bounded_backoff_and_explicit_activit
         .expect_err("first explicit convergence fails");
     let retry_state = || {
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -2654,7 +2661,8 @@ async fn busy_runtime_coordinator_defers_an_overdue_retry_without_advancing_it()
 
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -2672,7 +2680,8 @@ async fn busy_runtime_coordinator_defers_an_overdue_retry_without_advancing_it()
 
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -2886,7 +2895,8 @@ async fn queued_retry_does_not_reenter_after_an_ordinary_slow_start() {
         "the unrelated ordinary start still converges"
     );
     let queued_state = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned")[&queued_retry];
     assert_eq!(queued_state.failure_count, 1);
@@ -2982,7 +2992,8 @@ async fn busy_first_retry_does_not_starve_a_later_due_project() {
 
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&busy_instance)
@@ -3003,7 +3014,8 @@ async fn busy_first_retry_does_not_starve_a_later_due_project() {
 
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&busy_instance)
@@ -3063,7 +3075,8 @@ async fn unreadable_availability_defers_an_overdue_retry_without_spinning() {
 
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3146,7 +3159,8 @@ async fn status_during_blocked_explicit_retry_does_not_advance_the_reset_backoff
         .expect("explicit retry reaches blocked prepare");
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3170,7 +3184,8 @@ async fn status_during_blocked_explicit_retry_does_not_advance_the_reset_backoff
     );
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3185,7 +3200,8 @@ async fn status_during_blocked_explicit_retry_does_not_advance_the_reset_backoff
         .expect_err("blocked explicit retry fails after release");
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")[&instance_id],
         AvailabilityRetryState {
@@ -3238,7 +3254,8 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
         Some(prior_recovery_identity.clone()),
     );
     let prior_retry = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned")[&instance_id];
     let snapshot = availability
@@ -3257,7 +3274,8 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
     };
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3273,7 +3291,8 @@ async fn post_action_error_restores_the_explicit_retry_reset_claim() {
 
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3416,7 +3435,8 @@ async fn prepublication_failure_preserves_or_recreates_retry_bookkeeping() {
     assert!(format!("{explicit_error:#}").contains("failed to record availability"));
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3450,7 +3470,8 @@ async fn prepublication_failure_preserves_or_recreates_retry_bookkeeping() {
     assert!(format!("{automatic_error:#}").contains("failed to record availability"));
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3478,7 +3499,8 @@ async fn prepublication_failure_preserves_or_recreates_retry_bookkeeping() {
     assert!(format!("{clear_error:#}").contains("failed to clear availability"));
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3556,7 +3578,8 @@ async fn automatic_retry_claims_the_deadline_until_the_attempt_finishes() {
     assert_eq!(deadline, clock.time());
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3582,7 +3605,8 @@ async fn automatic_retry_claims_the_deadline_until_the_attempt_finishes() {
     );
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3597,7 +3621,8 @@ async fn automatic_retry_claims_the_deadline_until_the_attempt_finishes() {
     retry.await.expect("blocked automatic retry task joins");
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3697,7 +3722,8 @@ async fn cancelled_automatic_retry_restores_a_bounded_deadline_and_retries_later
     );
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3728,7 +3754,8 @@ async fn cancelled_automatic_retry_restores_a_bounded_deadline_and_retries_later
     .expect("restored automatic retry runs at its next deadline");
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3812,7 +3839,8 @@ async fn detach_preserves_a_surviving_owner_retry_and_stops_the_final_owner_imme
         .expect("detach intermediate owner");
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3852,7 +3880,8 @@ async fn detach_preserves_a_surviving_owner_retry_and_stops_the_final_owner_imme
         .expect("detach final owner");
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3924,7 +3953,8 @@ async fn restart_hydrates_failed_retry_but_restores_healthy_desired_up_immediate
         .await;
     assert!(!reopened.project_runtime_exists(instance_id).await);
     let retry = reopened
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned")[&instance_id];
     assert_eq!(retry.failure_count, 1);
@@ -3954,7 +3984,8 @@ async fn restart_hydrates_failed_retry_but_restores_healthy_desired_up_immediate
     assert!(reopened.project_runtime_is_ready(instance_id).await);
     assert!(
         reopened
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -4049,7 +4080,8 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
         .expect_err("missing desired-up project records convergence failure");
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")[&instance_id],
         AvailabilityRetryState {
@@ -4074,7 +4106,8 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
     manager.retire_log_buffers_for_instance(instance_id);
     {
         let retries = manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned");
         assert!(!retries.contains_key(&instance_id));
@@ -4093,7 +4126,8 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
     );
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -4107,7 +4141,8 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
         .expect("clear stale availability error");
     manager.record_availability_retry_failure(instance_id);
     let newer_retry = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned")[&instance_id];
     let stale_status = manager
@@ -4121,7 +4156,8 @@ async fn missing_project_failure_and_retirement_manage_only_the_exact_retry_stat
     );
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")[&instance_id],
         newer_retry,
@@ -4176,7 +4212,8 @@ async fn disabling_always_on_preserves_backoff_when_live_demand_remains() {
     manager.record_availability_retry_failure(instance_id);
     manager.record_availability_retry_failure(instance_id);
     let retry_before = manager
-        .availability_retries
+        .availability
+        .retries()
         .lock()
         .expect("retry state mutex poisoned")[&instance_id];
 
@@ -4197,7 +4234,8 @@ async fn disabling_always_on_preserves_backoff_when_live_demand_remains() {
     );
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")[&instance_id],
         retry_before,
@@ -4357,7 +4395,8 @@ PATH = "/usr/bin:/bin"
     );
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(instance_id, "service-stop:web"))
@@ -4434,7 +4473,8 @@ PATH = "/usr/bin:/bin"
     );
     assert!(
         !manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(instance_id, "service-stop:web"))
@@ -4507,7 +4547,8 @@ PATH = "/usr/bin:/bin"
     );
     assert!(
         !manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(instance_id, "service-stop:web"))
@@ -4686,7 +4727,8 @@ async fn later_project_pause_supersedes_service_start_at_config_publication() {
     );
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&test_service_key(
@@ -6417,7 +6459,8 @@ PATH = "/usr/bin:/bin"
         .expect("the slow background project enters its readiness wait");
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(slow_instance)
@@ -6430,7 +6473,8 @@ PATH = "/usr/bin:/bin"
     );
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(later_instance)
@@ -6492,7 +6536,8 @@ PATH = "/usr/bin:/bin"
     assert_eq!(creates.load(Ordering::SeqCst), 1);
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(later_instance)
@@ -7253,7 +7298,8 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
     );
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -7283,7 +7329,8 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
     );
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -7309,7 +7356,8 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
     );
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -7335,7 +7383,8 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
     );
     assert!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)

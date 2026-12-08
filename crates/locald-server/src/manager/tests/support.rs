@@ -1859,7 +1859,7 @@ pub(super) async fn assert_shutdown_rejects_queued_availability_transition(
         .await
         .expect("load queued-transition baseline");
 
-    let transition_guard = manager.availability_transition_gate.write().await;
+    let transition_guard = manager.availability.transition_gate().write().await;
     let mut transition_task = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();

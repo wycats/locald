@@ -218,7 +218,7 @@ impl ProcessManager {
 
         // Unknown/missing policy is never permission to run. Read it before
         // acquiring shared publication locks, without changing durable intent.
-        let policy_path = availability_path(&self.availability_data_dir, instance_id);
+        let policy_path = availability_path(self.availability.data_dir(), instance_id);
         anyhow::ensure!(
             tokio::fs::try_exists(&policy_path).await?,
             "availability policy is missing for project instance {instance_id}"

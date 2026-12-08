@@ -1345,7 +1345,8 @@ async fn published_but_not_durable_failure_advances_automatic_retry_bookkeeping(
     assert!(format!("{explicit_error:#}").contains("published with incomplete durability"));
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -1381,7 +1382,8 @@ async fn published_but_not_durable_failure_advances_automatic_retry_bookkeeping(
     assert!(format!("{error:#}").contains("published with incomplete durability"));
     assert_eq!(
         manager
-            .availability_retries
+            .availability
+            .retries()
             .lock()
             .expect("retry state mutex poisoned")
             .get(&instance_id)
@@ -3107,7 +3109,7 @@ domains = ["workbench"]
         (record, declaration)
     };
     let availability_file = availability_path(
-        &manager.availability_data_dir,
+        manager.availability.data_dir(),
         declaration.project_instance_id,
     );
     if availability_file.exists() {
@@ -3534,7 +3536,7 @@ domains = ["workbench"]
 
     // An unreadable policy must not hide the project or make it appear
     // Missing/Paused, nor admit traffic before its own verification.
-    let policy_path = availability_path(&restarted.availability_data_dir, instance_id);
+    let policy_path = availability_path(restarted.availability.data_dir(), instance_id);
     let retained_policy_path = policy_path.with_extension("retained");
     std::fs::rename(&policy_path, &retained_policy_path).unwrap();
     let pending = restarted.project_status(&project_path).await.unwrap();
@@ -3876,7 +3878,8 @@ domains = ["workbench"]
     assert_eq!(stop_count.load(Ordering::SeqCst), 1);
     assert!(
         manager
-            .service_stop_suppressions
+            .availability
+            .service_stop_suppressions()
             .lock()
             .await
             .contains(&managed_key)
