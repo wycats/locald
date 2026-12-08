@@ -680,7 +680,8 @@ async fn config_discovery_succeeds_while_checkout_verification_slots_are_saturat
     // Exhaust all checkout-verification slots to simulate concurrent/stuck inspectors.
     let mut held_permits = Vec::new();
     while let Ok(permit) = manager
-        .checkout_inspection_slots
+        .project_verification
+        .checkout_inspection_slots()
         .clone()
         .try_acquire_owned()
     {

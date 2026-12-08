@@ -43,14 +43,44 @@ pub(super) enum SlotPolicy {
     TryNow,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct ProjectVerification {
     pending: StdMutex<HashMap<ProjectInstanceId, Arc<Mutex<()>>>>,
     errors: StdMutex<HashMap<ProjectInstanceId, String>>,
+    checkout_inspection_slots: Arc<Semaphore>,
+    config_discovery_slots: Arc<Semaphore>,
+    checkout_inspection_stop: Arc<Notify>,
     #[cfg(test)]
     held: StdMutex<HashMap<ProjectInstanceId, ConfigPublicationHook>>,
     #[cfg(test)]
     inspections: StdMutex<HashMap<ProjectInstanceId, usize>>,
+}
+
+impl Default for ProjectVerification {
+    fn default() -> Self {
+        Self {
+            pending: StdMutex::new(HashMap::new()),
+            errors: StdMutex::new(HashMap::new()),
+            checkout_inspection_slots: inspection_slots(),
+            config_discovery_slots: inspection_slots(),
+            checkout_inspection_stop: Arc::new(Notify::new()),
+            #[cfg(test)]
+            held: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            inspections: StdMutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl ProjectVerification {
+    pub(super) fn notify_stop(&self) {
+        self.checkout_inspection_stop.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(super) fn checkout_inspection_slots(&self) -> &Arc<Semaphore> {
+        &self.checkout_inspection_slots
+    }
 }
 
 impl ProcessManager {
@@ -186,7 +216,7 @@ impl ProcessManager {
             .inspect_catalog_locator_in_pool(
                 path,
                 &record,
-                &self.checkout_inspection_slots,
+                &self.project_verification.checkout_inspection_slots,
                 SlotPolicy::Wait(INSPECTION_WAIT_TIMEOUT),
             )
             .await?;
@@ -310,7 +340,7 @@ impl ProcessManager {
             .inspect_catalog_locator_in_pool(
                 &path,
                 &record,
-                &self.checkout_inspection_slots,
+                &self.project_verification.checkout_inspection_slots,
                 policy,
             )
             .await
@@ -365,6 +395,17 @@ impl ProcessManager {
     /// Active-config / service-start identity recheck. Uses the separate
     /// config-discovery slot pool so saturated startup verification cannot
     /// block foreground `locald try` / `locald up` or verified service starts.
+    pub(super) async fn acquire_config_discovery_slot(&self) -> Result<OwnedSemaphorePermit> {
+        acquire_slot(
+            &self.project_verification.config_discovery_slots,
+            SlotPolicy::Wait(INSPECTION_WAIT_TIMEOUT),
+            &self.project_verification.checkout_inspection_stop,
+            &self.shutting_down,
+            CONFIG_DISCOVERY_BUSY_MESSAGE,
+        )
+        .await
+    }
+
     pub(super) async fn inspect_catalog_locator(
         &self,
         path: &Path,
@@ -374,7 +415,7 @@ impl ProcessManager {
             self.inspect_catalog_locator_in_pool(
                 path,
                 record,
-                &self.config_discovery_slots,
+                &self.project_verification.config_discovery_slots,
                 SlotPolicy::Wait(INSPECTION_WAIT_TIMEOUT),
             )
             .await?,
@@ -408,7 +449,7 @@ impl ProcessManager {
             let permit = acquire_slot(
                 slots,
                 policy,
-                &self.checkout_inspection_stop,
+                &self.project_verification.checkout_inspection_stop,
                 &self.shutting_down,
                 CHECKOUT_INSPECTION_BUSY_MESSAGE,
             )
@@ -436,7 +477,7 @@ impl ProcessManager {
                 slots.clone(),
                 policy,
                 INSPECTION_TIMEOUT,
-                self.checkout_inspection_stop.clone(),
+                self.project_verification.checkout_inspection_stop.clone(),
                 self.shutting_down.clone(),
             )
             .await
