@@ -10,6 +10,7 @@ use super::{
 use crate::config_loader::ConfigLoader;
 use crate::generated_files::GeneratedFileSet;
 use crate::health::ReadinessRequirement;
+use crate::port_allocator::PortGuard;
 use crate::state::StateManager;
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
@@ -19,7 +20,7 @@ use locald_core::state::{
     HealthSource, HealthStatus, PersistedServiceState, ServerState, ServiceState,
 };
 use locald_core::{DomainIndex, ProjectInstanceId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -51,11 +52,18 @@ struct SelectedServiceTransition {
     _availability_guard: OwnedMutexGuard<()>,
 }
 
-/// Owns the live service table, controller generation counter, ownership
-/// persistence boundary, and recovery snapshot state.
+#[derive(Debug)]
+pub(super) struct ServiceListenerRuntime {
+    pub(super) bindings: ServiceRuntimeBindings,
+    pub(super) guards: Vec<PortGuard>,
+}
+
+/// Owns the live service table, sticky named listener runtimes, controller
+/// generation counter, ownership persistence boundary, and recovery snapshots.
 #[derive(Clone, Debug)]
 pub(super) struct ServiceTable {
     map: Arc<Mutex<HashMap<ServiceKey, Service>>>,
+    listener_runtimes: Arc<Mutex<HashMap<ServiceKey, ServiceListenerRuntime>>>,
     state_manager: Arc<StateManager>,
     persistence_lock: Arc<Mutex<()>>,
     // Exact observations of controller ownership, keyed by generation. A busy
@@ -69,6 +77,7 @@ impl ServiceTable {
     pub(super) fn new(state_manager: Arc<StateManager>) -> Self {
         Self {
             map: Arc::new(Mutex::new(HashMap::new())),
+            listener_runtimes: Arc::new(Mutex::new(HashMap::new())),
             state_manager,
             persistence_lock: Arc::new(Mutex::new(())),
             recovery_snapshots: Arc::new(StdMutex::new(HashMap::new())),
@@ -83,6 +92,22 @@ impl ServiceTable {
 
     pub(super) fn shared_map(&self) -> Arc<Mutex<HashMap<ServiceKey, Service>>> {
         Arc::clone(&self.map)
+    }
+
+    pub(super) const fn listener_runtimes(
+        &self,
+    ) -> &Arc<Mutex<HashMap<ServiceKey, ServiceListenerRuntime>>> {
+        &self.listener_runtimes
+    }
+
+    pub(super) async fn release_listener_guards(&self, key: &ServiceKey) {
+        if let Some(runtime) = self.listener_runtimes.lock().await.get_mut(key) {
+            runtime.guards.clear();
+        }
+    }
+
+    pub(super) async fn remove_listener_runtime(&self, key: &ServiceKey) {
+        self.listener_runtimes.lock().await.remove(key);
     }
 
     pub(super) fn state_manager(&self) -> &Arc<StateManager> {
@@ -977,7 +1002,7 @@ impl ProcessManager {
 
         if let Some(listener_name) = ListenerName::from_port_field(field) {
             return self
-                .publisher
+                .services
                 .listener_runtimes()
                 .lock()
                 .await
@@ -1019,6 +1044,65 @@ impl ProcessManager {
             }
             _ => anyhow::bail!("Unknown field {field} for service {name}"),
         }
+    }
+
+    pub(super) async fn allocate_listener_runtime(
+        &self,
+        key: &ServiceKey,
+        service_config: &ServiceConfig,
+        primary_port: Option<u16>,
+        display_name: &str,
+    ) -> Result<ServiceListenerRuntime> {
+        let previous = self
+            .services
+            .listener_runtimes()
+            .lock()
+            .await
+            .get(key)
+            .map_or_else(BTreeMap::new, |runtime| {
+                runtime.bindings.listeners().clone()
+            });
+        let mut listeners = BTreeMap::new();
+        let mut guards = Vec::with_capacity(service_config.listeners().len());
+
+        for configured_name in service_config.listeners() {
+            let name = ListenerName::new(configured_name.clone());
+            let guard = if let Some(sticky_port) = previous.get(&name) {
+                if let Some(guard) = self.port_allocator.try_allocate_specific(*sticky_port) {
+                    info!(
+                        "Reusing listener {configured_name} port {sticky_port} for service {display_name}"
+                    );
+                    guard
+                } else {
+                    warn!(
+                        "Listener {configured_name} sticky port {sticky_port} for service {display_name} is taken, assigning a new port"
+                    );
+                    self.port_allocator.allocate()?
+                }
+            } else {
+                self.port_allocator.allocate()?
+            };
+            anyhow::ensure!(
+                Some(guard.port()) != primary_port,
+                "listener `{configured_name}` for service `{display_name}` collided with its primary port"
+            );
+            let port = guard.port();
+            listeners.insert(name, port);
+            guards.push(guard);
+        }
+
+        Ok(ServiceListenerRuntime {
+            bindings: ServiceRuntimeBindings::new(primary_port, listeners),
+            guards,
+        })
+    }
+
+    pub(super) async fn release_listener_guards(&self, key: &ServiceKey) {
+        self.services.release_listener_guards(key).await;
+    }
+
+    pub(super) async fn remove_listener_runtime(&self, key: &ServiceKey) {
+        self.services.remove_listener_runtime(key).await;
     }
 
     /// Stops a specific service by name.
@@ -1701,7 +1785,7 @@ impl ProcessManager {
             }
             retained
         };
-        self.publisher
+        self.services
             .listener_runtimes()
             .lock()
             .await

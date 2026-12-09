@@ -351,21 +351,13 @@ domains = ["retained"]
     let authority = manager.publisher_authority();
     let principal =
         PublisherPrincipal::new(501, 45, crate::publication::PublisherProcessBirth::Test(4));
-    let PublisherAcquisitionPreparation::Required(permit) = authority
-        .reserve_acquisition(
+    let prepared = authority
+        .begin_acquisition_for_test(
             ServiceKey::new(instance_id, ServiceName::new("workbench")),
             principal.clone(),
-            None,
         )
         .await
-        .expect("reserve serialized publication")
-    else {
-        panic!("fresh serialized publication requires preparation");
-    };
-    let prepared = authority
-        .complete_acquisition_preparation(permit)
-        .await
-        .expect("complete serialized publication preparation");
+        .expect("begin serialized publication acquisition");
     let acquired = manager
         .acquire_published_endpoint(
             prepared.acquisition_attempt_handle(),
@@ -1784,14 +1776,7 @@ health_check = { type = "http", path = "/ready", interval = 2, timeout = 3 }
     );
 
     assert!(manager.services.lock().await.is_empty());
-    assert!(
-        manager
-            .publisher
-            .listener_runtimes()
-            .lock()
-            .await
-            .is_empty()
-    );
+    assert!(manager.services.listener_runtimes().lock().await.is_empty());
     let services = manager.list().await;
     assert_eq!(services.len(), 1);
     let status = &services[0];
@@ -2624,21 +2609,13 @@ domains = ["workbench"]
     let authority = manager.publisher_authority();
     let principal =
         PublisherPrincipal::new(501, 42, crate::publication::PublisherProcessBirth::Test(1));
-    let preparation = authority
-        .reserve_acquisition(
+    let prepared = authority
+        .begin_acquisition_for_test(
             ServiceKey::new(instance_id, ServiceName::new("workbench")),
             principal.clone(),
-            None,
         )
         .await
-        .expect("reserve published lifecycle acquisition");
-    let PublisherAcquisitionPreparation::Required(permit) = preparation else {
-        panic!("fresh publication requires preparation");
-    };
-    let prepared = authority
-        .complete_acquisition_preparation(permit)
-        .await
-        .expect("complete published lifecycle preparation");
+        .expect("begin published lifecycle acquisition");
     let acquired = manager
         .acquire_published_endpoint(
             prepared.acquisition_attempt_handle(),
@@ -2937,21 +2914,13 @@ domains = ["workbench"]
     let authority = restarted.publisher_authority();
     let principal =
         PublisherPrincipal::new(501, 43, crate::publication::PublisherProcessBirth::Test(2));
-    let preparation = authority
-        .reserve_acquisition(
+    let prepared = authority
+        .begin_acquisition_for_test(
             ServiceKey::new(instance_id, ServiceName::new("workbench")),
             principal.clone(),
-            None,
         )
         .await
-        .expect("reserve acquisition after restart");
-    let PublisherAcquisitionPreparation::Required(permit) = preparation else {
-        panic!("fresh restart acquisition requires preparation");
-    };
-    let prepared = authority
-        .complete_acquisition_preparation(permit)
-        .await
-        .expect("complete restart acquisition preparation");
+        .expect("begin acquisition after restart");
     let acquired = restarted
         .acquire_published_endpoint(
             prepared.acquisition_attempt_handle(),

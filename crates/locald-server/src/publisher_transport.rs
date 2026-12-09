@@ -7,6 +7,9 @@
 
 #![allow(clippy::redundant_pub_crate)] // Sibling modules consume the private transport boundary.
 
+use crate::publication::{
+    ListenerIdentity, PublisherPrincipal, PublisherProcessBirth, RetainedListenerCapability,
+};
 use async_trait::async_trait;
 #[cfg(any(target_os = "macos", test))]
 use locald_publisher_protocol::MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES;
@@ -233,136 +236,19 @@ impl fmt::Debug for PublisherSocketConfig {
     }
 }
 
-/// Kernel-observed process-birth evidence for one publisher connection.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum PublisherProcessBirthEvidence {
-    /// Darwin process generation from the authenticated audit token.
-    #[cfg(target_os = "macos")]
-    MacOs { process_id_version: i32 },
-    /// Linux boot identity plus `/proc/<pid>/stat` start ticks.
-    #[cfg(target_os = "linux")]
-    Linux { boot_id: Box<str>, start_ticks: u64 },
-}
-
-impl fmt::Debug for PublisherProcessBirthEvidence {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("PublisherProcessBirthEvidence(<redacted>)")
-    }
-}
-
-/// Exact same-user publisher authority observed from the accepted socket.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PublisherPrincipalEvidence {
-    uid: u32,
-    pid: u32,
-    birth: PublisherProcessBirthEvidence,
-}
-
-impl PublisherPrincipalEvidence {
-    pub(crate) const fn uid(&self) -> u32 {
-        self.uid
-    }
-
-    pub(crate) const fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    pub(crate) const fn birth(&self) -> &PublisherProcessBirthEvidence {
-        &self.birth
-    }
-}
-
-impl fmt::Debug for PublisherPrincipalEvidence {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("PublisherPrincipalEvidence(<redacted>)")
-    }
-}
-
-/// Stable kernel identity of a validated listener capability.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum PublisherListenerIdentity {
-    /// Darwin listener identity from `PROC_PIDFDSOCKETINFO`.
-    #[cfg(target_os = "macos")]
-    MacOsIpv4 {
-        address: [u8; 4],
-        port: u16,
-        pcb_generation: u64,
-    },
-    /// Linux listener identity and network-namespace proof.
-    #[cfg(target_os = "linux")]
-    LinuxIpv4 {
-        address: [u8; 4],
-        port: u16,
-        socket_cookie: u64,
-        network_namespace_cookie: u64,
-    },
-}
-
-impl PublisherListenerIdentity {
-    #[cfg(test)]
-    pub(crate) const fn address(&self) -> [u8; 4] {
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::MacOsIpv4 { address, .. } => *address,
-            #[cfg(target_os = "linux")]
-            Self::LinuxIpv4 { address, .. } => *address,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn port(&self) -> u16 {
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::MacOsIpv4 { port, .. } => *port,
-            #[cfg(target_os = "linux")]
-            Self::LinuxIpv4 { port, .. } => *port,
-        }
-    }
-}
-
-impl fmt::Debug for PublisherListenerIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("PublisherListenerIdentity(<redacted>)")
-    }
-}
-
-/// An owned, validated listener whose descriptor keeps its binding reserved.
-pub(crate) struct ValidatedPublisherListener {
-    identity: PublisherListenerIdentity,
-    guard: Arc<TcpListener>,
-}
-
-impl ValidatedPublisherListener {
-    #[cfg(test)]
-    const fn identity(&self) -> &PublisherListenerIdentity {
-        &self.identity
-    }
-
-    /// Consume the capability into its identity and root ownership guard.
-    pub(crate) fn into_parts(self) -> (PublisherListenerIdentity, Arc<dyn Send + Sync>) {
-        (self.identity, self.guard)
-    }
-}
-
-impl fmt::Debug for ValidatedPublisherListener {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ValidatedPublisherListener(<redacted>)")
-    }
-}
-
 /// Authenticated authority accompanying one decoded publisher request.
 pub(crate) struct PublisherRequestContext {
-    principal: PublisherPrincipalEvidence,
-    listener: Option<ValidatedPublisherListener>,
+    principal: PublisherPrincipal,
+    listener: Option<RetainedListenerCapability>,
     peer_closed: Option<oneshot::Receiver<()>>,
 }
 
 impl PublisherRequestContext {
-    pub(crate) const fn principal(&self) -> &PublisherPrincipalEvidence {
+    pub(crate) const fn principal(&self) -> &PublisherPrincipal {
         &self.principal
     }
 
-    pub(crate) fn take_listener(&mut self) -> Option<ValidatedPublisherListener> {
+    pub(crate) fn take_listener(&mut self) -> Option<RetainedListenerCapability> {
         self.listener.take()
     }
 
@@ -1037,8 +923,8 @@ fn receive_request(
         &stream,
         macos_audit_proof,
         MacOsPeerIdentity {
-            user_id: principal.uid,
-            process_id: principal.pid,
+            user_id: principal.uid(),
+            process_id: principal.pid(),
         },
     )?;
     let request = match decode_request_frame(&frame) {
@@ -1507,7 +1393,7 @@ fn set_remaining_write_timeout(
 fn observe_peer_principal(
     stream: &UnixStream,
     expected_uid: u32,
-) -> Result<PublisherPrincipalEvidence, PublisherSocketError> {
+) -> Result<PublisherPrincipal, PublisherSocketError> {
     let (uid, pid) = peer_uid_pid(stream)?;
     if uid != expected_uid {
         return Err(PublisherSocketError::PeerUidMismatch {
@@ -1516,7 +1402,7 @@ fn observe_peer_principal(
         });
     }
     let birth = process_birth_for_peer(stream, pid)?;
-    Ok(PublisherPrincipalEvidence { uid, pid, birth })
+    Ok(PublisherPrincipal::new(uid, pid, birth))
 }
 
 #[cfg(target_os = "linux")]
@@ -1562,7 +1448,7 @@ fn observe_macos_peer_principal(
     stream: &UnixStream,
     expected_uid: u32,
     audit_proof: MacOsAuditToken,
-) -> Result<PublisherPrincipalEvidence, PublisherSocketError> {
+) -> Result<PublisherPrincipal, PublisherSocketError> {
     let (user_id, process_id) = peer_uid_pid(stream)?;
     let identity = MacOsPeerIdentity {
         user_id,
@@ -1575,12 +1461,12 @@ fn observe_macos_peer_principal(
         });
     }
     let process_id_version = validate_current_macos_peer(stream, audit_proof, identity)?;
-    let birth = PublisherProcessBirthEvidence::MacOs { process_id_version };
-    Ok(PublisherPrincipalEvidence {
-        uid: identity.user_id,
-        pid: identity.process_id,
+    let birth = PublisherProcessBirth::MacOs { process_id_version };
+    Ok(PublisherPrincipal::new(
+        identity.user_id,
+        identity.process_id,
         birth,
-    })
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -1693,7 +1579,7 @@ fn capture_process_birth_while_same_peer<Peer: PartialEq, Birth>(
 fn process_birth_for_peer(
     stream: &UnixStream,
     _credential_pid: u32,
-) -> Result<PublisherProcessBirthEvidence, PublisherSocketError> {
+) -> Result<PublisherProcessBirth, PublisherSocketError> {
     let peer_pidfd = getsockopt(stream, nix::sys::socket::sockopt::PeerPidfd)
         .map_err(|error| PublisherSocketError::PeerIdentityUnavailable(error.to_string()))?;
     // pidfd fdinfo renders `Pid` in the procfs mount's PID namespace. Use
@@ -1709,7 +1595,7 @@ fn process_birth_for_peer(
 fn process_birth_for_peer(
     _stream: &UnixStream,
     pid: u32,
-) -> Result<PublisherProcessBirthEvidence, PublisherSocketError> {
+) -> Result<PublisherProcessBirth, PublisherSocketError> {
     process_birth(pid)
 }
 
@@ -1757,7 +1643,7 @@ fn parse_linux_pidfd_proc_pid(fdinfo: &str) -> Result<u32, PublisherSocketError>
     clippy::disallowed_methods,
     reason = "peer authentication requires one synchronous snapshot of the Linux procfs birth identifiers"
 )]
-fn process_birth(pid: u32) -> Result<PublisherProcessBirthEvidence, PublisherSocketError> {
+fn process_birth(pid: u32) -> Result<PublisherProcessBirth, PublisherSocketError> {
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|error| PublisherSocketError::PeerIdentityUnavailable(error.to_string()))?;
     let boot_id = boot_id.trim();
@@ -1781,21 +1667,21 @@ fn process_birth(pid: u32) -> Result<PublisherProcessBirthEvidence, PublisherSoc
         })?
         .parse::<u64>()
         .map_err(|error| PublisherSocketError::PeerIdentityUnavailable(error.to_string()))?;
-    Ok(PublisherProcessBirthEvidence::Linux {
+    Ok(PublisherProcessBirth::Linux {
         boot_id: boot_id.into(),
         start_ticks,
     })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_birth(_pid: u32) -> Result<PublisherProcessBirthEvidence, PublisherSocketError> {
+fn process_birth(_pid: u32) -> Result<PublisherProcessBirth, PublisherSocketError> {
     Err(PublisherSocketError::UnsupportedPlatform)
 }
 
 fn validate_listener(
     descriptor: OwnedFd,
     front_door_ports: &BTreeSet<u16>,
-) -> Result<ValidatedPublisherListener, PublisherSocketError> {
+) -> Result<RetainedListenerCapability, PublisherSocketError> {
     let socket_type =
         getsockopt(&descriptor, SocketType).map_err(|_| PublisherSocketError::ListenerInvalid)?;
     #[cfg(not(target_os = "macos"))]
@@ -1832,17 +1718,17 @@ fn validate_listener(
         ));
     }
     let identity = platform_listener_identity(&listener, address.port())?;
-    Ok(ValidatedPublisherListener {
+    Ok(RetainedListenerCapability::new(
         identity,
-        guard: Arc::new(listener),
-    })
+        Arc::new(listener),
+    ))
 }
 
 #[cfg(target_os = "linux")]
 fn platform_listener_identity(
     listener: &TcpListener,
     port: u16,
-) -> Result<PublisherListenerIdentity, PublisherSocketError> {
+) -> Result<ListenerIdentity, PublisherSocketError> {
     let socket_cookie = linux_socket_cookie(listener.as_fd(), libc::SO_COOKIE)
         .map_err(|_| PublisherSocketError::ListenerInvalid)?;
     let listener_namespace = linux_socket_cookie(listener.as_fd(), libc::SO_NETNS_COOKIE)
@@ -1854,7 +1740,7 @@ fn platform_listener_identity(
     if listener_namespace != daemon_namespace {
         return Err(PublisherSocketError::NetworkNamespaceMismatch);
     }
-    Ok(PublisherListenerIdentity::LinuxIpv4 {
+    Ok(ListenerIdentity::LinuxIpv4 {
         address: Ipv4Addr::LOCALHOST.octets(),
         port,
         socket_cookie,
@@ -1922,9 +1808,9 @@ fn create_linux_namespace_reference() -> io::Result<OwnedFd> {
 fn platform_listener_identity(
     listener: &TcpListener,
     port: u16,
-) -> Result<PublisherListenerIdentity, PublisherSocketError> {
+) -> Result<ListenerIdentity, PublisherSocketError> {
     let pcb_generation = macos_listener_generation(listener.as_raw_fd())?;
-    Ok(PublisherListenerIdentity::MacOsIpv4 {
+    Ok(ListenerIdentity::MacOsIpv4 {
         address: Ipv4Addr::LOCALHOST.octets(),
         port,
         pcb_generation,
@@ -1972,7 +1858,7 @@ fn macos_listener_generation(descriptor: RawFd) -> Result<u64, PublisherSocketEr
 fn platform_listener_identity(
     _listener: &TcpListener,
     _port: u16,
-) -> Result<PublisherListenerIdentity, PublisherSocketError> {
+) -> Result<ListenerIdentity, PublisherSocketError> {
     Err(PublisherSocketError::UnsupportedPlatform)
 }
 
@@ -2876,7 +2762,7 @@ mod tests {
                     .expect("current audit token has a process generation");
             assert_eq!(
                 context.principal.birth(),
-                &PublisherProcessBirthEvidence::MacOs {
+                &PublisherProcessBirth::MacOs {
                     process_id_version: expected_process_id_version,
                 }
             );
@@ -2968,20 +2854,20 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_audit_token_generation_distinguishes_one_pid_incarnation_from_another() {
-        let principal = PublisherPrincipalEvidence {
-            uid: 501,
-            pid: 41,
-            birth: PublisherProcessBirthEvidence::MacOs {
+        let principal = PublisherPrincipal::new(
+            501,
+            41,
+            PublisherProcessBirth::MacOs {
                 process_id_version: 17,
             },
-        };
-        let replacement = PublisherPrincipalEvidence {
-            uid: principal.uid,
-            pid: principal.pid,
-            birth: PublisherProcessBirthEvidence::MacOs {
+        );
+        let replacement = PublisherPrincipal::new(
+            501,
+            41,
+            PublisherProcessBirth::MacOs {
                 process_id_version: 18,
             },
-        };
+        );
 
         assert_ne!(principal, replacement);
     }

@@ -3374,7 +3374,7 @@ listeners = ["chat", "hmr"]
 
     let sticky_bindings = first.bindings.clone();
     manager
-        .publisher
+        .services
         .listener_runtimes()
         .lock()
         .await
@@ -3396,7 +3396,7 @@ listeners = ["chat", "hmr"]
         .await
         .expect("stop releases listener guards");
     {
-        let listener_runtimes = manager.publisher.listener_runtimes().lock().await;
+        let listener_runtimes = manager.services.listener_runtimes().lock().await;
         let stopped = listener_runtimes
             .get(&first_key)
             .expect("stopped listener runtime remains sticky");
@@ -3443,7 +3443,7 @@ listeners = ["chat", "hmr"]
     manager.remove_listener_runtime(&first_key).await;
     assert!(
         !manager
-            .publisher
+            .services
             .listener_runtimes()
             .lock()
             .await
@@ -3509,7 +3509,7 @@ PATH = "/usr/bin:/bin"
 
     let key = ServiceKey::new(instance_id, "web");
     let listener_port = manager
-        .publisher
+        .services
         .listener_runtimes()
         .lock()
         .await

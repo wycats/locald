@@ -1,4 +1,4 @@
-use super::publisher_runtime::ServiceListenerRuntime;
+use super::service_runtime::ServiceListenerRuntime;
 use super::{ProcessManager, Service, ServiceRuntime};
 use crate::config_loader::ConfigLoader;
 use crate::generated_files::{
@@ -487,7 +487,7 @@ impl ProcessManager {
                 .store(published_domain_index);
         }
         if !removed_service_names.is_empty() {
-            let mut listener_runtimes = self.publisher.listener_runtimes().lock().await;
+            let mut listener_runtimes = self.services.listener_runtimes().lock().await;
             for key in removed_service_names {
                 listener_runtimes.remove(key);
             }
@@ -875,7 +875,7 @@ impl ProcessManager {
             };
             // Insert into map immediately so status is visible
             {
-                self.publisher
+                self.services
                     .listener_runtimes()
                     .lock()
                     .await
@@ -978,7 +978,7 @@ impl ProcessManager {
                 }
             }
             for guard in &mut self
-                .publisher
+                .services
                 .listener_runtimes()
                 .lock()
                 .await
