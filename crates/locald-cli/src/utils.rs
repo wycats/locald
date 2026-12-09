@@ -92,6 +92,17 @@ pub fn stop_daemon() -> CliResult<()> {
     Ok(())
 }
 
+/// Poll until the daemon stops answering `Ping`, bounded by `timeout`.
+pub fn wait_for_daemon_shutdown(timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if crate::client::probe(&IpcRequest::Ping).is_err() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn write_daemon_starting(
     mut output: impl std::io::Write,
     sandbox_active: bool,

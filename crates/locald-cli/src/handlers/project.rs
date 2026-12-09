@@ -1,0 +1,846 @@
+use std::io::IsTerminal;
+
+use anyhow::Context;
+use crossterm::style::Stylize;
+use locald_core::project::{EditorSession, ProjectFilter};
+use locald_core::{DemandKey, IpcRequest, IpcResponse, LocaldConfig};
+use serde::Serialize;
+
+use super::output::{
+    print_ensure_result, print_project_list, print_project_status, project_readiness_error,
+    project_superseded_error, section_label,
+};
+use crate::cli::{
+    AddServiceType, EditorCommands, ProjectCommands, RegistryCommands, ServiceCommands,
+};
+use crate::error::{CliError, CliResult, DaemonError};
+use crate::{
+    client, global_config, hints, history, selfupgrade, service, style, try_cmd, update_check,
+    utils,
+};
+
+const MANUAL_FOLLOW_RENEWAL_INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
+
+#[derive(Debug, Serialize)]
+pub(super) struct JsonServiceAction {
+    pub(super) service: String,
+    pub(super) status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct JsonServiceActions {
+    pub(super) services: Vec<JsonServiceAction>,
+}
+
+#[derive(Serialize)]
+struct JsonProjectAction {
+    status: String,
+}
+
+pub(super) fn handle_add(
+    command: &[String],
+    name: Option<&String>,
+    port: Option<u16>,
+) -> CliResult<()> {
+    utils::ensure_daemon_running()?;
+    // Check if the first argument is "postgres" to route to postgres handler
+    if !command.is_empty() && command[0].to_lowercase() == "postgres" {
+        // Extract postgres name from remaining args (default to "db")
+        let pg_name = command.get(1).map(String::as_str).unwrap_or("db");
+        service::add_postgres(pg_name, None)?;
+    } else {
+        let cmd_str = if command.len() == 1 && command[0] == "last" {
+            history::get_last().context("No history found")?
+        } else {
+            command.join(" ")
+        };
+        service::add_exec(cmd_str, name.cloned(), port)?;
+    }
+    Ok(())
+}
+
+pub(super) fn handle_service(command: &ServiceCommands) -> CliResult<()> {
+    match command {
+        ServiceCommands::Add { service_type } => match service_type {
+            AddServiceType::Exec {
+                command,
+                name,
+                port,
+            } => {
+                utils::ensure_daemon_running()?;
+                service::add_exec(command.join(" "), name.clone(), *port)?;
+            }
+            AddServiceType::Postgres { name, version } => {
+                utils::ensure_daemon_running()?;
+                service::add_postgres(name, version.clone())?;
+            }
+            AddServiceType::Container {
+                image,
+                name,
+                container_port,
+                command,
+            } => {
+                utils::ensure_daemon_running()?;
+                service::add_container(
+                    image.clone(),
+                    name.clone(),
+                    *container_port,
+                    command.clone(),
+                )?;
+            }
+            AddServiceType::Site {
+                path,
+                name,
+                port,
+                build,
+            } => {
+                utils::ensure_daemon_running()?;
+                service::add_site(path, name.clone(), *port, build.clone())?;
+            }
+        },
+        ServiceCommands::Reset { name } => {
+            utils::ensure_daemon_running()?;
+            let full_name = resolve_service_name(name)?;
+            client::send_ok(
+                &IpcRequest::Reset {
+                    name: full_name.clone(),
+                },
+                Some(&format!("Failed to reset {full_name}")),
+            )?;
+            println!("{} Reset service {}", style::CHECK, full_name.bold());
+        }
+        ServiceCommands::Stop { name } => {
+            utils::ensure_daemon_running()?;
+            let full_name = resolve_service_name(name)?;
+            client::send_ok(
+                &IpcRequest::Stop {
+                    name: full_name.clone(),
+                },
+                Some(&format!("Failed to stop {full_name}")),
+            )?;
+            println!("{} Stopped service {}", style::CHECK, full_name.bold());
+        }
+        ServiceCommands::Restart { name } => {
+            utils::ensure_daemon_running()?;
+            let full_name = resolve_service_name(name)?;
+            client::send_ok(
+                &IpcRequest::Restart {
+                    name: full_name.clone(),
+                },
+                Some(&format!("Failed to restart {full_name}")),
+            )?;
+            println!("{} Restarted service {}", style::CHECK, full_name.bold());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn handle_up(
+    path: Option<&std::path::Path>,
+    verbose: bool,
+    follow: bool,
+) -> CliResult<()> {
+    let config = global_config::load();
+    let update_rx = if config.updates.auto_check {
+        let (tx, rx) = std::sync::mpsc::channel();
+        update_check::spawn_update_check(move |result| {
+            let _ = tx.send(result);
+        });
+        Some(rx)
+    } else {
+        None
+    };
+
+    let report_update = |update_rx: &Option<std::sync::mpsc::Receiver<Option<String>>>| {
+        if let Some(rx) = update_rx {
+            // Wait up to 500ms for update check to complete. This is long enough
+            // to catch fast responses while not noticeably delaying startup.
+            if let Ok(Some(new_version)) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                eprintln!(
+                    "{} Update available: {} → {}. Run `locald selfupgrade`",
+                    style::INFO,
+                    selfupgrade::CURRENT_VERSION,
+                    new_version
+                );
+            }
+        }
+    };
+
+    let current_version = env!("LOCALD_BUILD_VERSION");
+
+    // Check if already running and check version
+    let should_restart = match client::send_request(&IpcRequest::GetVersion) {
+        Ok(IpcResponse::Version(running_version)) => {
+            if running_version == current_version {
+                false
+            } else {
+                println!(
+                    "Version mismatch (running: {}, current: {}). Restarting...",
+                    running_version, current_version
+                );
+                true
+            }
+        }
+        Ok(_) | Err(_) => false,
+    };
+
+    if should_restart {
+        utils::stop_daemon()?;
+        utils::wait_for_daemon_shutdown(std::time::Duration::from_secs(2));
+    }
+
+    // Check if running (again, in case we just shut it down or it wasn't running)
+    let running = matches!(
+        client::send_request(&IpcRequest::Ping),
+        Ok(IpcResponse::Pong)
+    );
+
+    if running {
+        cliclack::intro("locald up")?;
+    } else {
+        cliclack::intro("locald up")?;
+        let s = cliclack::spinner();
+        s.start("Starting locald server...");
+        utils::ensure_daemon_running()?;
+        s.stop("locald server started");
+    }
+
+    // Resolve path and check for config
+    let current_dir = std::env::current_dir()?;
+    let target_path = resolve_ambient_project_target(path, &current_dir);
+
+    let config_exists = target_path.join("locald.toml").exists();
+
+    // If no path was explicitly provided and no config exists, we are done.
+    if path.is_none() && !config_exists {
+        println!("{} Daemon is running.", style::CHECK);
+        println!("No locald.toml found in current directory. Run `locald init` to create one.");
+        report_update(&update_rx);
+        return Ok(());
+    }
+
+    let (_, ensure_request) = prepare_up_ensure(&target_path, verbose)?;
+
+    let mut attempts = 0;
+    let ensured = loop {
+        let response = if verbose {
+            client::stream_project_ensure(&ensure_request)
+        } else {
+            client::send_request(&ensure_request)
+        };
+        match response {
+            Ok(IpcResponse::ProjectEnsured(result)) => {
+                break result;
+            }
+            Ok(IpcResponse::ProjectEnsureSuperseded(result)) => {
+                return Err(project_superseded_error(&result));
+            }
+            Ok(IpcResponse::Error(message)) => {
+                return Err(project_readiness_error(message));
+            }
+            Ok(response) => {
+                return Err(client::unexpected_response(response));
+            }
+            Err(error) => {
+                if daemon_startup_is_pending(&error) {
+                    if attempts > 50 {
+                        return Err(error);
+                    }
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+    };
+
+    print_ensure_result(&ensured, verbose)?;
+    report_update(&update_rx);
+
+    if !follow {
+        return Ok(());
+    }
+
+    let project_path = ensured.project_path;
+    let renewal_path = project_path.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(MANUAL_FOLLOW_RENEWAL_INTERVAL);
+            let response = client::send_request(&IpcRequest::RenewProjectDemand {
+                project_path: renewal_path.clone(),
+                demand: DemandKey::manual_cli(),
+            });
+            if !manual_follow_renewal_should_continue(&response) {
+                break;
+            }
+        }
+    });
+
+    println!(
+        "{} Following project logs (Ctrl+C stops following; the project remains available)...",
+        style::INFO
+    );
+    client::stream_logs(None, Some(project_path), true)?;
+    Ok(())
+}
+
+pub(super) fn handle_stop(name: Option<&str>, json: bool) -> CliResult<()> {
+    let Some(name) = name else {
+        let current_dir = std::env::current_dir()?;
+        let draft = try_cmd::current_draft()?;
+        let project_root = if draft.is_some() {
+            current_dir
+        } else {
+            resolve_project_stop_target(&current_dir)?
+        };
+        let config_path = project_root.join("locald.toml");
+        let json_actions = if json {
+            Some(if let Some(draft) = &draft {
+                JsonServiceActions {
+                    services: draft
+                        .service_details
+                        .iter()
+                        .map(|service| JsonServiceAction {
+                            service: service.name.clone(),
+                            status: "stopped".to_owned(),
+                        })
+                        .collect(),
+                }
+            } else {
+                project_stop_json_actions(&config_path)?
+            })
+        } else {
+            None
+        };
+        let project_path = resolve_project_locator(&project_root)?;
+        utils::ensure_daemon_running()?;
+        client::send_ok(
+            &IpcRequest::PauseProject {
+                project_path: project_path.clone(),
+            },
+            Some("Failed to pause project"),
+        )?;
+        if let Some(json_actions) = json_actions {
+            println!("{}", serde_json::to_string_pretty(&json_actions)?);
+        } else {
+            println!("{} Paused project {}", style::CHECK, project_path.display());
+        }
+        return Ok(());
+    };
+
+    let service_name = resolve_service_name(name)?;
+    utils::ensure_daemon_running()?;
+    client::send_ok(
+        &IpcRequest::Stop {
+            name: service_name.clone(),
+        },
+        Some(&format!("Failed to stop {service_name}")),
+    )?;
+    if json {
+        let output = serde_json::to_string_pretty(&JsonServiceActions {
+            services: vec![JsonServiceAction {
+                service: service_name,
+                status: "stopped".to_string(),
+            }],
+        })?;
+        println!("{output}");
+    } else {
+        println!("{} Stopped service {}", style::CHECK, service_name.bold());
+    }
+    Ok(())
+}
+
+pub(super) fn handle_set_always_on(path: Option<&std::path::Path>, enabled: bool) -> CliResult<()> {
+    utils::ensure_daemon_running()?;
+    let current_dir = std::env::current_dir()?;
+    let locator = resolve_ambient_project_target(path, &current_dir);
+    let project_path = resolve_project_locator(&locator)?;
+    let (action, past) = if enabled {
+        ("enable", "enabled")
+    } else {
+        ("disable", "disabled")
+    };
+    client::send_ok(
+        &IpcRequest::SetAlwaysOn {
+            project_path,
+            enabled,
+        },
+        Some(&format!("Failed to {action} Always On")),
+    )?;
+    println!("{} Always On {past}.", style::CHECK);
+    Ok(())
+}
+
+pub(super) fn handle_restart(name: &str, json: bool) -> CliResult<()> {
+    let full_name = resolve_service_name(name)?;
+    client::send_ok(
+        &IpcRequest::Restart {
+            name: full_name.clone(),
+        },
+        Some(&format!("Failed to restart {full_name}")),
+    )?;
+    if json {
+        let response = JsonServiceActions {
+            services: vec![JsonServiceAction {
+                service: full_name,
+                status: "restarted".to_string(),
+            }],
+        };
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        println!("{} Restarted service {}", style::CHECK, full_name.bold());
+    }
+    Ok(())
+}
+
+pub(super) fn handle_status(
+    path: Option<&std::path::Path>,
+    all: bool,
+    json: bool,
+) -> CliResult<()> {
+    utils::ensure_daemon_running()?;
+    if !json && std::io::stderr().is_terminal() {
+        warn_if_daemon_identity_mismatch();
+    }
+    if all {
+        let entries = client::send_expect(
+            &IpcRequest::ProjectList { filter: None },
+            Some("Failed to fetch project status"),
+            |response| match response {
+                IpcResponse::ProjectList(entries) => Ok(entries),
+                other => Err(client::unexpected_response(other)),
+            },
+        )?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        } else {
+            print_project_list(&entries);
+        }
+        return Ok(());
+    }
+
+    let current_dir = std::env::current_dir()?;
+    let locator = resolve_ambient_project_target(path, &current_dir);
+    let project_path = resolve_project_locator(&locator)?;
+    let info = client::send_expect(
+        &IpcRequest::ProjectStatus { project_path },
+        Some("Failed to fetch project status"),
+        |response| match response {
+            IpcResponse::ProjectStatus(info) => Ok(info),
+            other => Err(client::unexpected_response(other)),
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else {
+        print_project_status(&info);
+    }
+    Ok(())
+}
+
+pub(super) fn handle_logs(service: Option<&str>, follow: bool) -> CliResult<()> {
+    utils::ensure_daemon_running()?;
+    let current_dir = std::env::current_dir()?;
+    let (service_name, project_path) = if let Some(draft) = try_cmd::current_draft()? {
+        (
+            service.map(|name| {
+                if name.contains(':') {
+                    name.to_owned()
+                } else {
+                    format!("{}:{name}", draft.project_name.unwrap_or_default())
+                }
+            }),
+            Some(current_dir.canonicalize()?),
+        )
+    } else {
+        resolve_logs_context(service, &current_dir)?
+    };
+
+    client::stream_logs(service_name, project_path, follow)?;
+    Ok(())
+}
+
+pub(super) fn handle_project(command: &ProjectCommands) -> CliResult<()> {
+    match command {
+        ProjectCommands::Editor { command } => {
+            utils::ensure_daemon_running()?;
+            match command {
+                EditorCommands::Ensure {
+                    path,
+                    window_id,
+                    host_pid,
+                    json,
+                } => {
+                    let project_path = resolve_project_locator(path)?;
+                    let editor = EditorSession::new(window_id.clone(), *host_pid)
+                        .map_err(|error| CliError::message(format!("{error:#}")))?;
+                    match client::send_request(&IpcRequest::EditorEnsureProject {
+                        project_path,
+                        editor,
+                    }) {
+                        Ok(IpcResponse::ProjectEnsured(result)) => {
+                            if *json {
+                                println!("{}", serde_json::to_string_pretty(&result)?);
+                            } else {
+                                print_ensure_result(&result, false)?;
+                            }
+                        }
+                        Ok(IpcResponse::ProjectEnsureSuperseded(result)) => {
+                            return Err(project_superseded_error(&result));
+                        }
+                        Ok(IpcResponse::Error(message)) => {
+                            return Err(project_readiness_error(message));
+                        }
+                        Ok(response) => return Err(client::unexpected_response(response)),
+                        Err(error) => return Err(error),
+                    }
+                }
+                EditorCommands::Renew {
+                    path,
+                    window_id,
+                    host_pid,
+                    json,
+                } => {
+                    handle_editor_action(
+                        path,
+                        window_id,
+                        *host_pid,
+                        *json,
+                        |project_path, editor| IpcRequest::EditorRenewProject {
+                            project_path,
+                            editor,
+                        },
+                        "renewed",
+                    )?;
+                }
+                EditorCommands::Release {
+                    path,
+                    window_id,
+                    host_pid,
+                    json,
+                } => {
+                    handle_editor_action(
+                        path,
+                        window_id,
+                        *host_pid,
+                        *json,
+                        |project_path, editor| IpcRequest::EditorReleaseProject {
+                            project_path,
+                            editor,
+                        },
+                        "released",
+                    )?;
+                }
+            }
+        }
+        ProjectCommands::Restart { path, json } => {
+            utils::ensure_daemon_running()?;
+            let project_path = resolve_project_locator(path)?;
+            client::send_ok(&IpcRequest::ProjectRestart { project_path }, None)?;
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&JsonProjectAction {
+                        status: "restarted".to_owned(),
+                    })?
+                );
+            }
+        }
+        ProjectCommands::Status { path, json } => {
+            utils::ensure_daemon_running()?;
+            let abs_path = resolve_project_locator(path)?;
+            let info = client::send_expect(
+                &IpcRequest::ProjectStatus {
+                    project_path: abs_path,
+                },
+                Some("Failed to fetch project status"),
+                |response| match response {
+                    IpcResponse::ProjectStatus(info) => Ok(info),
+                    other => Err(client::unexpected_response(other)),
+                },
+            )?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("Path: {}", info.project_path.display());
+                if let Some(name) = info.project_name {
+                    println!("Name: {name}");
+                }
+                println!("Running: {}", if info.is_running { "yes" } else { "no" });
+
+                if info.services.is_empty() {
+                    println!("Services: none");
+                } else {
+                    println!("Services:");
+                    for service in info.services {
+                        println!("  - {service}");
+                    }
+                }
+            }
+        }
+        ProjectCommands::List { json, filter } => {
+            utils::ensure_daemon_running()?;
+            let filter = match filter.as_deref() {
+                None => None,
+                Some("active") => Some(ProjectFilter::Active),
+                Some("always-on") => Some(ProjectFilter::AlwaysOn),
+                Some("recent") => Some(ProjectFilter::Recent),
+                Some("all") => Some(ProjectFilter::All),
+                Some(other) => {
+                    return Err(CliError::message(format!("Unknown filter: {other}")));
+                }
+            };
+
+            let entries = client::send_expect(
+                &IpcRequest::ProjectList { filter },
+                Some("Failed to list projects"),
+                |response| match response {
+                    IpcResponse::ProjectList(entries) => Ok(entries),
+                    other => Err(client::unexpected_response(other)),
+                },
+            )?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("No projects found.");
+            } else {
+                println!("{:<10} {:<6} {:<40} NAME", "SECTION", "RUN", "PATH");
+                for entry in entries {
+                    let run = if entry.is_running { "yes" } else { "no" };
+                    let section = section_label(entry.section);
+                    let name = entry.project_name.unwrap_or_default();
+                    println!(
+                        "{:<10} {:<6} {:<40} {}",
+                        section,
+                        run,
+                        entry.project_path.display(),
+                        name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_editor_action(
+    path: &std::path::Path,
+    window_id: &str,
+    host_pid: u32,
+    json: bool,
+    build_request: impl FnOnce(std::path::PathBuf, EditorSession) -> IpcRequest,
+    status: &str,
+) -> CliResult<()> {
+    let project_path = resolve_project_locator(path)?;
+    let editor = EditorSession::new(window_id.to_owned(), host_pid)
+        .map_err(|error| CliError::message(format!("{error:#}")))?;
+    client::send_ok(&build_request(project_path, editor), None)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&JsonProjectAction {
+                status: status.to_owned(),
+            })?
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn handle_registry(command: &RegistryCommands) -> CliResult<()> {
+    utils::ensure_daemon_running()?;
+    match command {
+        RegistryCommands::List => {
+            let projects = client::send_expect(
+                &IpcRequest::RegistryList,
+                Some("Failed to list registered projects"),
+                |response| match response {
+                    IpcResponse::RegistryList(projects) => Ok(projects),
+                    other => Err(client::unexpected_response(other)),
+                },
+            )?;
+            if projects.is_empty() {
+                println!("No projects registered.");
+            } else {
+                println!("{:<30} {:<10} {:<10}", "PATH", "NAME", "PINNED");
+                for project in projects {
+                    println!(
+                        "{:<30} {:<10} {:<10}",
+                        project.path.display(),
+                        project.name.unwrap_or_default(),
+                        if project.pinned { "Yes" } else { "No" }
+                    );
+                }
+            }
+        }
+        RegistryCommands::Clean => {
+            let count = client::send_expect(
+                &IpcRequest::RegistryClean,
+                Some("Failed to clean registry"),
+                |response| match response {
+                    IpcResponse::RegistryCleaned(count) => Ok(count),
+                    other => Err(client::unexpected_response(other)),
+                },
+            )?;
+            println!(
+                "{} Forgot {} missing projects; project data was preserved.",
+                style::CHECK,
+                count
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn project_stop_json_actions(
+    config_path: &std::path::Path,
+) -> CliResult<JsonServiceActions> {
+    let config_content =
+        std::fs::read_to_string(config_path).context("Failed to read locald.toml")?;
+    let config: LocaldConfig =
+        toml::from_str(&config_content).context("Failed to parse locald.toml")?;
+    let services = config
+        .services
+        .iter()
+        .map(|(service_name, service)| JsonServiceAction {
+            service: format!("{}:{}", config.project.name, service_name),
+            status: if service.is_published() {
+                "route_paused"
+            } else {
+                "stopped"
+            }
+            .to_owned(),
+        })
+        .collect();
+    Ok(JsonServiceActions { services })
+}
+
+pub(super) fn resolve_project_locator(path: &std::path::Path) -> CliResult<std::path::PathBuf> {
+    locald_core::normalize_project_locator(path).map_err(|source| {
+        CliError::message(format!(
+            "Failed to resolve project path `{}`: {source}",
+            path.display()
+        ))
+    })
+}
+
+pub(super) fn prepare_up_ensure(
+    project_locator: &std::path::Path,
+    verbose: bool,
+) -> CliResult<(std::path::PathBuf, IpcRequest)> {
+    let project_path = resolve_project_locator(project_locator)?;
+    let request = IpcRequest::EnsureProject {
+        project_path: project_path.clone(),
+        demand: DemandKey::manual_cli(),
+        verbose,
+        launch_path: Some(utils::trusted_launch_path()?),
+    };
+    Ok((project_path, request))
+}
+
+pub(super) fn nearest_project_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    path.ancestors()
+        .find(|ancestor| ancestor.join("locald.toml").is_file())
+        .map(std::path::Path::to_path_buf)
+}
+
+pub(super) fn resolve_ambient_project_target(
+    explicit_path: Option<&std::path::Path>,
+    current_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    explicit_path.map_or_else(
+        || nearest_project_root(current_dir).unwrap_or_else(|| current_dir.to_path_buf()),
+        std::path::Path::to_path_buf,
+    )
+}
+
+pub(super) fn resolve_project_stop_target(
+    current_dir: &std::path::Path,
+) -> CliResult<std::path::PathBuf> {
+    nearest_project_root(current_dir).ok_or_else(|| {
+        CliError::message(
+            "No locald.toml found in current directory or its parents. Please specify a service name.",
+        )
+    })
+}
+
+fn resolve_service_name(name: &str) -> CliResult<String> {
+    let current_dir = std::env::current_dir()?;
+    let config_path = nearest_project_root(&current_dir)
+        .unwrap_or(current_dir)
+        .join("locald.toml");
+    Ok(resolve_service_name_from_config(name, &config_path))
+}
+
+pub(super) fn resolve_service_name_from_config(
+    name: &str,
+    config_path: &std::path::Path,
+) -> String {
+    if name.contains(':') {
+        return name.to_owned();
+    }
+    std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|content| toml::from_str::<LocaldConfig>(&content).ok())
+        .map_or_else(
+            || name.to_owned(),
+            |config| format!("{}:{name}", config.project.name),
+        )
+}
+
+pub(super) fn resolve_logs_context(
+    service: Option<&str>,
+    current_dir: &std::path::Path,
+) -> CliResult<(Option<String>, Option<std::path::PathBuf>)> {
+    let project_root = nearest_project_root(current_dir);
+    let config_path = project_root
+        .as_deref()
+        .unwrap_or(current_dir)
+        .join("locald.toml");
+    let service_name = service.map(|name| resolve_service_name_from_config(name, &config_path));
+    let project_path = if service.is_some_and(|name| name.contains(':')) {
+        None
+    } else {
+        project_root
+            .map(|root| resolve_project_locator(&root))
+            .transpose()?
+    };
+    Ok((service_name, project_path))
+}
+
+pub(super) const fn daemon_startup_is_pending(error: &CliError) -> bool {
+    matches!(
+        error,
+        CliError::Daemon(DaemonError::NotRunning { .. } | DaemonError::ConnectionRefused { .. })
+    )
+}
+
+pub(super) const fn manual_follow_renewal_should_continue(
+    response: &CliResult<IpcResponse>,
+) -> bool {
+    match response {
+        Ok(IpcResponse::Ok) => true,
+        Err(error) => daemon_startup_is_pending(error),
+        _ => false,
+    }
+}
+
+fn warn_if_daemon_identity_mismatch() {
+    let Ok(cli_executable) = std::env::current_exe() else {
+        return;
+    };
+
+    let Ok(IpcResponse::DaemonIdentity(identity)) =
+        client::send_request(&IpcRequest::GetDaemonIdentity)
+    else {
+        return;
+    };
+
+    if let Some(warning) = hints::daemon_identity_mismatch_warning(
+        env!("LOCALD_BUILD_VERSION"),
+        &cli_executable,
+        &identity,
+    ) {
+        eprintln!("{warning}");
+    }
+}
