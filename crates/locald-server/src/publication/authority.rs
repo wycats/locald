@@ -324,7 +324,7 @@ impl PublisherAuthority {
     /// no-host-suspend marker. Real system wake observation is preferred; the
     /// no-op fallback is used only when the system monitor is unavailable.
     #[cfg(target_os = "linux")]
-    pub(super) fn activate_linux_sandbox_explicit_no_suspend_wake_monitor(
+    pub(crate) fn activate_linux_sandbox_explicit_no_suspend_wake_monitor(
         &self,
     ) -> Result<(), protocol::ProtocolError> {
         self.activate_wake_monitor(&LinuxSandboxExplicitNoHostSuspendWakeMonitor {

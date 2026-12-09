@@ -64,10 +64,7 @@ where
     System: WakeMonitor,
     Fallback: WakeMonitor,
 {
-    pub(super) fn register(
-        &self,
-        sink: Arc<dyn WakeSink>,
-    ) -> Result<Box<dyn WakeRegistration>, WakeError> {
+    fn register(&self, sink: Arc<dyn WakeSink>) -> Result<Box<dyn WakeRegistration>, WakeError> {
         match self.system.register(Arc::clone(&sink)) {
             Ok(registration) => Ok(registration),
             Err(WakeError::Unavailable) => self.fallback.register(sink),
