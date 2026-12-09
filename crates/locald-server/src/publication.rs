@@ -5,10 +5,6 @@
 //! principals, attempts, retained listener capabilities, leases, and their
 //! suspend-inclusive deadlines. None of these types is serializable.
 
-#![allow(
-    dead_code,
-    reason = "b.3.4 builds the authority engine before b.3.5 exposes authenticated transport"
-)]
 #![allow(clippy::redundant_pub_crate)] // Sibling modules share this crate-internal authority API.
 
 use locald_core::ipc::PublicationState;
@@ -17,7 +13,8 @@ use locald_core::{
     Registry, SemanticOrigin, ServiceKey,
 };
 use locald_publisher_client::{
-    SystemWakeMonitor, WakeError, WakeMonitor, WakeRegistration, WakeSink,
+    SuspendAwareClock, SystemSuspendAwareClock, SystemWakeMonitor, WakeError, WakeMonitor,
+    WakeRegistration, WakeSink,
 };
 use locald_publisher_protocol as protocol;
 use rand::{RngCore as _, rngs::OsRng};
@@ -29,13 +26,12 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, watch};
 
-const LEASE_TTL: Duration = Duration::from_secs(30);
-const RENEW_AFTER: Duration = Duration::from_secs(10);
-const ACQUISITION_ATTEMPT_TTL: Duration = Duration::from_secs(15);
-const REBIND_ATTEMPT_TTL: Duration = Duration::from_secs(15);
-const WAIT_READY_TTL: Duration = Duration::from_secs(30);
-const PREPARATION_TTL: Duration = Duration::from_mins(1);
-const FRAME_DELIVERY_TTL: Duration = Duration::from_secs(5);
+const LEASE_TTL: Duration = Duration::from_millis(protocol::LEASE_TTL_MS);
+const RENEW_AFTER: Duration = Duration::from_millis(protocol::RENEW_TARGET_MS);
+const ACQUISITION_ATTEMPT_TTL: Duration = Duration::from_millis(protocol::ATTEMPT_TTL_MS);
+const REBIND_ATTEMPT_TTL: Duration = Duration::from_millis(protocol::ATTEMPT_TTL_MS);
+const WAIT_READY_TTL: Duration = Duration::from_millis(protocol::WAIT_TIMEOUT_MS);
+const PREPARATION_TTL: Duration = Duration::from_millis(protocol::PREPARATION_TIMEOUT_MS);
 
 /// No-op half of the explicit Linux-sandbox no-host-suspend guarantee.
 ///
@@ -97,11 +93,6 @@ struct ReadinessWaitFence {
 }
 
 impl PublicationInstant {
-    #[cfg(test)]
-    const fn from_duration(duration: Duration) -> Self {
-        Self(duration)
-    }
-
     fn checked_add(self, duration: Duration) -> Result<Self, PublicationRegistryError> {
         self.0
             .checked_add(duration)
@@ -136,66 +127,12 @@ type SharedPublicationClock = Arc<dyn PublicationClock>;
 #[derive(Debug, Clone, Copy, Default)]
 struct SystemPublicationClock;
 
-#[cfg(target_os = "linux")]
-impl PublicationClock for SystemPublicationClock {
-    #[allow(unsafe_code)]
-    fn now(&self) -> Result<PublicationInstant, PublicationClockError> {
-        let mut value = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `value` is a valid writable `timespec`, and CLOCK_BOOTTIME
-        // requires no additional lifetime or ownership contract.
-        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut value) } != 0 {
-            return Err(PublicationClockError::Unavailable);
-        }
-        let seconds =
-            u64::try_from(value.tv_sec).map_err(|_| PublicationClockError::Unavailable)?;
-        let nanos = u32::try_from(value.tv_nsec).map_err(|_| PublicationClockError::Unavailable)?;
-        Ok(PublicationInstant(Duration::new(seconds, nanos)))
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl PublicationClock for SystemPublicationClock {
-    #[allow(unsafe_code)]
-    fn now(&self) -> Result<PublicationInstant, PublicationClockError> {
-        #[repr(C)]
-        struct MachTimebaseInfo {
-            numer: u32,
-            denom: u32,
-        }
-
-        unsafe extern "C" {
-            fn mach_continuous_time() -> u64;
-            fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
-        }
-
-        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
-        // SAFETY: `info` is a valid writable C representation and both calls
-        // have no caller-owned lifetime obligations.
-        let status = unsafe { mach_timebase_info(&raw mut info) };
-        if status != 0 || info.denom == 0 {
-            return Err(PublicationClockError::Unavailable);
-        }
-        // SAFETY: `mach_continuous_time` has no preconditions.
-        let ticks = unsafe { mach_continuous_time() };
-        let nanos = u128::from(ticks)
-            .checked_mul(u128::from(info.numer))
-            .and_then(|value| value.checked_div(u128::from(info.denom)))
-            .ok_or(PublicationClockError::Unavailable)?;
-        let seconds =
-            u64::try_from(nanos / 1_000_000_000).map_err(|_| PublicationClockError::Unavailable)?;
-        let subsecond =
-            u32::try_from(nanos % 1_000_000_000).map_err(|_| PublicationClockError::Unavailable)?;
-        Ok(PublicationInstant(Duration::new(seconds, subsecond)))
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl PublicationClock for SystemPublicationClock {
     fn now(&self) -> Result<PublicationInstant, PublicationClockError> {
-        Err(PublicationClockError::Unavailable)
+        SystemSuspendAwareClock
+            .now()
+            .map(|instant| PublicationInstant(instant.as_duration()))
+            .map_err(|_| PublicationClockError::Unavailable)
     }
 }
 
@@ -246,13 +183,10 @@ impl fmt::Debug for DaemonEpoch {
 /// Kernel-observed process birth evidence. This is never persisted.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PublisherProcessBirth {
-    MacOs {
-        process_id_version: i32,
-    },
-    Linux {
-        boot_id: Box<str>,
-        start_ticks: u64,
-    },
+    #[cfg(target_os = "macos")]
+    MacOs { process_id_version: i32 },
+    #[cfg(target_os = "linux")]
+    Linux { boot_id: Box<str>, start_ticks: u64 },
     #[cfg(test)]
     Test(u64),
 }
@@ -275,6 +209,33 @@ impl PublisherPrincipal {
     pub(crate) fn new(uid: u32, pid: u32, birth: PublisherProcessBirth) -> Self {
         Self { uid, pid, birth }
     }
+
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        allow(
+            dead_code,
+            reason = "macOS transport validates peer credentials via uid/pid accessors"
+        )
+    )]
+    pub(crate) const fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(
+            dead_code,
+            reason = "macOS transport validates peer credentials via uid/pid accessors"
+        )
+    )]
+    pub(crate) const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn birth(&self) -> &PublisherProcessBirth {
+        &self.birth
+    }
 }
 
 impl fmt::Debug for PublisherPrincipal {
@@ -286,6 +247,7 @@ impl fmt::Debug for PublisherPrincipal {
 /// Kernel identity of one retained listener capability.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ListenerIdentity {
+    #[cfg(any(target_os = "macos", test))]
     MacOsIpv4 {
         address: [u8; 4],
         port: u16,
@@ -293,6 +255,7 @@ pub(crate) enum ListenerIdentity {
         /// `PROC_PIDFDSOCKETINFO` from the received descriptor.
         pcb_generation: u64,
     },
+    #[cfg(target_os = "linux")]
     LinuxIpv4 {
         address: [u8; 4],
         port: u16,
@@ -301,6 +264,30 @@ pub(crate) enum ListenerIdentity {
     },
     #[cfg(test)]
     Test(u64),
+}
+
+impl ListenerIdentity {
+    #[cfg(test)]
+    pub(crate) const fn address(&self) -> [u8; 4] {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::MacOsIpv4 { address, .. } => *address,
+            #[cfg(target_os = "linux")]
+            Self::LinuxIpv4 { address, .. } => *address,
+            Self::Test(_) => [127, 0, 0, 1],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn port(&self) -> u16 {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::MacOsIpv4 { port, .. } => *port,
+            #[cfg(target_os = "linux")]
+            Self::LinuxIpv4 { port, .. } => *port,
+            Self::Test(_) => 0,
+        }
+    }
 }
 
 impl fmt::Debug for ListenerIdentity {
@@ -340,10 +327,6 @@ impl OperationCancellationController {
 
     fn cancel(&self) {
         self.sender.send_replace(true);
-    }
-
-    fn sender(&self) -> watch::Sender<bool> {
-        self.sender.clone()
     }
 }
 
@@ -546,13 +529,18 @@ impl RetainedListenerCapability {
 
     fn loopback_port(&self) -> Option<u16> {
         match &self.identity {
-            ListenerIdentity::MacOsIpv4 { address, port, .. }
-            | ListenerIdentity::LinuxIpv4 { address, port, .. }
-                if *address == [127, 0, 0, 1] =>
-            {
+            #[cfg(any(target_os = "macos", test))]
+            ListenerIdentity::MacOsIpv4 { address, port, .. } if *address == [127, 0, 0, 1] => {
                 Some(*port)
             }
-            ListenerIdentity::MacOsIpv4 { .. } | ListenerIdentity::LinuxIpv4 { .. } => None,
+            #[cfg(any(target_os = "macos", test))]
+            ListenerIdentity::MacOsIpv4 { .. } => None,
+            #[cfg(target_os = "linux")]
+            ListenerIdentity::LinuxIpv4 { address, port, .. } if *address == [127, 0, 0, 1] => {
+                Some(*port)
+            }
+            #[cfg(target_os = "linux")]
+            ListenerIdentity::LinuxIpv4 { .. } => None,
             #[cfg(test)]
             ListenerIdentity::Test(_) => None,
         }
@@ -640,25 +628,12 @@ enum AttemptState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalAttemptFailure {
     EndpointUnhealthy,
-    OperationCanceled,
-    Internal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LeaseSchedule {
     renew_after: Duration,
     expires_in: Duration,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PreparationFence {
-    epoch: DaemonEpoch,
-    service: ServiceKey,
-    generation: u64,
-    token: AuthorityToken,
-    principal: PublisherPrincipal,
-    configuration_revision: u64,
-    deadline: PublicationInstant,
 }
 
 /// Opaque authority clock fence minted when the manager admits a Begin
@@ -705,16 +680,6 @@ struct CandidatePreparationFence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AcquisitionFence {
-    handle: AcquisitionAttemptHandle,
-    principal: PublisherPrincipal,
-    listener: ListenerIdentity,
-    acknowledged_origin: SemanticOrigin,
-    configuration_revision: u64,
-    deadline: PublicationInstant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct RebindFence {
     handle: RebindAttemptHandle,
     lease: LeaseHandle,
@@ -727,23 +692,14 @@ struct RebindFence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ExpiryFence {
-    lease: LeaseHandle,
-    renewal_revision: u64,
-    deadline: PublicationInstant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BeginPreparation {
-    Started(OperationPermit<PreparationFence>),
-    Joined(PreparationFence),
-    Terminal {
-        fence: PreparationFence,
-        failure: TerminalAttemptFailure,
-    },
-    ExistingAttempt {
+enum BeginAcquisitionAttempt {
+    Started {
         handle: AcquisitionAttemptHandle,
-        state: AttemptState,
+        origin: SemanticOrigin,
+        expires_in: Duration,
+    },
+    Existing {
+        handle: AcquisitionAttemptHandle,
         origin: SemanticOrigin,
         expires_in: Duration,
     },
@@ -753,14 +709,6 @@ enum BeginPreparation {
 enum BeginCandidatePreparation {
     Started(OperationPermit<CandidatePreparationFence>),
     Joined(CandidatePreparationFence),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BeginAcquire {
-    Started(OperationPermit<AcquisitionFence>),
-    Joined(AcquisitionFence),
-    Terminal(TerminalAttemptFailure),
-    Replay(LeaseGrant),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -792,7 +740,6 @@ struct LeaseGrant {
     binding_revision: u64,
     origin: SemanticOrigin,
     schedule: LeaseSchedule,
-    expiry_fence: ExpiryFence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -903,8 +850,6 @@ enum PublicationRegistryError {
     DeclarationConflict,
     #[error("a publication generation or revision overflowed")]
     GenerationOverflow,
-    #[error("the deadline has not elapsed")]
-    DeadlineNotElapsed,
     #[error("the readiness wait reached its deadline")]
     WaitDeadlineElapsed,
 }
@@ -927,53 +872,12 @@ impl DeclarationAuthority {
 }
 
 #[derive(Debug)]
-enum PreparationPhase {
-    InFlight(OperationCancellationController),
-    Terminal(TerminalAttemptFailure),
-}
-
-#[derive(Debug)]
-struct Preparation {
-    fence: PreparationFence,
-    phase: PreparationPhase,
-}
-
-#[derive(Debug)]
-struct AcquisitionRequest {
-    fence: AcquisitionFence,
-}
-
-#[derive(Debug)]
-enum AcquisitionPhase {
-    Pending,
-    InFlight {
-        request: AcquisitionRequest,
-        cancellation: OperationCancellationController,
-    },
-    Terminal {
-        request: AcquisitionRequest,
-        failure: TerminalAttemptFailure,
-    },
-}
-
-#[derive(Debug)]
 struct AcquisitionAttempt {
     handle: AcquisitionAttemptHandle,
     principal: PublisherPrincipal,
     origin: SemanticOrigin,
     configuration_revision: u64,
     deadline: PublicationInstant,
-    phase: AcquisitionPhase,
-}
-
-impl AcquisitionAttempt {
-    fn state(&self) -> AttemptState {
-        match self.phase {
-            AcquisitionPhase::Pending => AttemptState::Pending,
-            AcquisitionPhase::InFlight { .. } => AttemptState::InFlight,
-            AcquisitionPhase::Terminal { .. } => AttemptState::Terminal,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -1047,7 +951,6 @@ struct LiveLease {
 #[derive(Debug)]
 enum SlotState {
     Vacant,
-    Preparing(Preparation),
     Attempt(Box<AcquisitionAttempt>),
     Live(Box<LiveLease>),
 }
@@ -1146,6 +1049,7 @@ impl PublicationRegistry {
         self.epoch.clone()
     }
 
+    #[cfg(test)]
     fn declared_len(&self) -> usize {
         self.slots.len()
     }
@@ -1173,7 +1077,7 @@ impl PublicationRegistry {
                         }
                         ObservedEndpointHealth::Healthy => PublicationState::CheckingEndpoint,
                     },
-                    SlotState::Vacant | SlotState::Preparing(_) | SlotState::Attempt(_) => {
+                    SlotState::Vacant | SlotState::Attempt(_) => {
                         PublicationState::WaitingForPublisher
                     }
                 }
@@ -1194,10 +1098,7 @@ impl PublicationRegistry {
             SlotState::Live(lease) if lease.acquisition_replay.handle.wire() == *wire => {
                 Some(lease.acquisition_replay.handle.clone())
             }
-            SlotState::Vacant
-            | SlotState::Preparing(_)
-            | SlotState::Attempt(_)
-            | SlotState::Live(_) => None,
+            SlotState::Vacant | SlotState::Attempt(_) | SlotState::Live(_) => None,
         })
     }
 
@@ -1211,7 +1112,7 @@ impl PublicationRegistry {
                 .as_ref()
                 .filter(|attempt| attempt.handle.wire() == *wire)
                 .map(|attempt| attempt.handle.clone()),
-            SlotState::Vacant | SlotState::Preparing(_) | SlotState::Attempt(_) => None,
+            SlotState::Vacant | SlotState::Attempt(_) => None,
         })
     }
 
@@ -1221,10 +1122,7 @@ impl PublicationRegistry {
     ) -> Option<LeaseHandle> {
         self.slots.values().find_map(|slot| match &slot.state {
             SlotState::Live(lease) if lease.handle.wire() == *wire => Some(lease.handle.clone()),
-            SlotState::Vacant
-            | SlotState::Preparing(_)
-            | SlotState::Attempt(_)
-            | SlotState::Live(_) => None,
+            SlotState::Vacant | SlotState::Attempt(_) | SlotState::Live(_) => None,
         })
     }
 
@@ -1437,10 +1335,9 @@ impl PublicationRegistry {
                     }
                 }
                 SlotState::Vacant if may_transfer_authority && routing_equivalent => {}
-                SlotState::Vacant
-                | SlotState::Preparing(_)
-                | SlotState::Attempt(_)
-                | SlotState::Live(_) => Self::retire_slot_state(&key, slot, &mut effects),
+                SlotState::Vacant | SlotState::Attempt(_) | SlotState::Live(_) => {
+                    Self::retire_slot_state(&key, slot, &mut effects);
+                }
             }
             slot.declaration = candidate;
             effects.projection_changed.insert(key);
@@ -1514,12 +1411,6 @@ impl PublicationRegistry {
             .filter(|slot| slot.declaration == declaration)
         {
             match &slot.state {
-                SlotState::Preparing(preparation) if preparation.fence.principal != principal => {
-                    return PublicationOutcome::err(
-                        PublicationRegistryError::AcquisitionInProgress,
-                        effects,
-                    );
-                }
                 SlotState::Attempt(attempt) if attempt.principal != principal => {
                     return PublicationOutcome::err(
                         PublicationRegistryError::AcquisitionInProgress,
@@ -1532,7 +1423,7 @@ impl PublicationRegistry {
                         effects,
                     );
                 }
-                SlotState::Vacant | SlotState::Preparing(_) | SlotState::Attempt(_) => {}
+                SlotState::Vacant | SlotState::Attempt(_) => {}
             }
         }
         let fence = CandidatePreparationFence {
@@ -1683,11 +1574,11 @@ impl PublicationRegistry {
         }
     }
 
-    fn begin_preparation(
+    fn begin_acquisition_attempt(
         &mut self,
         key: &ServiceKey,
         principal: PublisherPrincipal,
-    ) -> PublicationOutcome<BeginPreparation> {
+    ) -> PublicationOutcome<BeginAcquisitionAttempt> {
         let (now, effects) = match self.begin_transition() {
             Ok(value) => value,
             Err(outcome) => return outcome,
@@ -1715,51 +1606,34 @@ impl PublicationRegistry {
                         effects,
                     );
                 };
-                let deadline = match now.checked_add(PREPARATION_TTL) {
+                let deadline = match now.checked_add(ACQUISITION_ATTEMPT_TTL) {
                     Ok(deadline) => deadline,
                     Err(error) => return PublicationOutcome::err(error, effects),
                 };
-                let fence = PreparationFence {
+                let handle = AcquisitionAttemptHandle {
                     epoch: self.epoch.clone(),
                     service: key.clone(),
                     generation,
                     token: AuthorityToken::random(),
+                };
+                let origin = slot.declaration.0.origin.clone();
+                slot.last_generation = generation;
+                slot.state = SlotState::Attempt(Box::new(AcquisitionAttempt {
+                    handle: handle.clone(),
                     principal,
+                    origin: origin.clone(),
                     configuration_revision: slot.declaration.0.configuration_revision,
                     deadline,
-                };
-                let (cancellation, cancellation_observer) = OperationCancellationController::pair();
-                slot.last_generation = generation;
-                slot.state = SlotState::Preparing(Preparation {
-                    fence: fence.clone(),
-                    phase: PreparationPhase::InFlight(cancellation),
-                });
-                BeginPreparation::Started(OperationPermit {
-                    fence,
-                    cancellation: cancellation_observer,
-                })
-            }
-            SlotState::Preparing(preparation) if preparation.fence.principal == principal => {
-                match &preparation.phase {
-                    PreparationPhase::InFlight(_) => {
-                        BeginPreparation::Joined(preparation.fence.clone())
-                    }
-                    PreparationPhase::Terminal(failure) => BeginPreparation::Terminal {
-                        fence: preparation.fence.clone(),
-                        failure: *failure,
-                    },
+                }));
+                BeginAcquisitionAttempt::Started {
+                    handle,
+                    origin,
+                    expires_in: ACQUISITION_ATTEMPT_TTL,
                 }
             }
-            SlotState::Preparing(_) => {
-                return PublicationOutcome::err(
-                    PublicationRegistryError::AcquisitionInProgress,
-                    effects,
-                );
-            }
             SlotState::Attempt(attempt) if attempt.principal == principal => {
-                BeginPreparation::ExistingAttempt {
+                BeginAcquisitionAttempt::Existing {
                     handle: attempt.handle.clone(),
-                    state: attempt.state(),
                     origin: attempt.origin.clone(),
                     expires_in: attempt.deadline.duration_since(now).unwrap_or_default(),
                 }
@@ -1780,140 +1654,13 @@ impl PublicationRegistry {
         PublicationOutcome::ok(result, effects)
     }
 
-    fn complete_preparation(
-        &mut self,
-        fence: &PreparationFence,
-    ) -> PublicationOutcome<AcquisitionAttemptHandle> {
-        let (now, mut effects) = match self.begin_transition_except(&fence.service) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let Some(slot) = self.slots.get_mut(&fence.service) else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        let SlotState::Preparing(current) = &slot.state else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        if current.fence.deadline <= now {
-            Self::retire_slot_state(&fence.service, slot, &mut effects);
-            return PublicationOutcome::err(PublicationRegistryError::AttemptExpired, effects);
-        }
-        if current.fence != *fence
-            || current.fence.configuration_revision != slot.declaration.0.configuration_revision
-            || !matches!(current.phase, PreparationPhase::InFlight(_))
-        {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        }
-        let deadline = match now.checked_add(ACQUISITION_ATTEMPT_TTL) {
-            Ok(deadline) => deadline,
-            Err(error) => return PublicationOutcome::err(error, effects),
-        };
-        let handle = AcquisitionAttemptHandle {
-            epoch: self.epoch.clone(),
-            service: fence.service.clone(),
-            generation: fence.generation,
-            token: AuthorityToken::random(),
-        };
-        slot.state = SlotState::Attempt(Box::new(AcquisitionAttempt {
-            handle: handle.clone(),
-            principal: fence.principal.clone(),
-            origin: slot.declaration.0.origin.clone(),
-            configuration_revision: slot.declaration.0.configuration_revision,
-            deadline,
-            phase: AcquisitionPhase::Pending,
-        }));
-        PublicationOutcome::ok(handle, effects)
-    }
-
-    fn fail_preparation(
-        &mut self,
-        fence: &PreparationFence,
-        failure: TerminalAttemptFailure,
-    ) -> PublicationOutcome<()> {
-        let (now, mut effects) = match self.begin_transition_except(&fence.service) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let Some(slot) = self.slots.get_mut(&fence.service) else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        let SlotState::Preparing(current) = &mut slot.state else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        if current.fence.deadline <= now {
-            Self::retire_slot_state(&fence.service, slot, &mut effects);
-            return PublicationOutcome::err(PublicationRegistryError::AttemptExpired, effects);
-        }
-        if current.fence != *fence || !matches!(current.phase, PreparationPhase::InFlight(_)) {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        }
-        current.phase = PreparationPhase::Terminal(failure);
-        PublicationOutcome::ok((), effects)
-    }
-
-    fn replace_terminal_preparation(
-        &mut self,
-        current: &PreparationFence,
-        principal: &PublisherPrincipal,
-    ) -> PublicationOutcome<OperationPermit<PreparationFence>> {
-        let (now, mut effects) = match self.begin_transition_except(&current.service) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let Some(slot) = self.slots.get_mut(&current.service) else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        let SlotState::Preparing(preparation) = &slot.state else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        if preparation.fence.deadline <= now {
-            Self::retire_slot_state(&current.service, slot, &mut effects);
-            return PublicationOutcome::err(PublicationRegistryError::AttemptExpired, effects);
-        }
-        if preparation.fence != *current
-            || preparation.fence.principal != *principal
-            || !matches!(preparation.phase, PreparationPhase::Terminal(_))
-        {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        }
-        let Some(generation) = slot.last_generation.checked_add(1) else {
-            return PublicationOutcome::err(PublicationRegistryError::GenerationOverflow, effects);
-        };
-        let deadline = match now.checked_add(PREPARATION_TTL) {
-            Ok(deadline) => deadline,
-            Err(error) => return PublicationOutcome::err(error, effects),
-        };
-        let replacement = PreparationFence {
-            epoch: self.epoch.clone(),
-            service: current.service.clone(),
-            generation,
-            token: AuthorityToken::random(),
-            principal: principal.clone(),
-            configuration_revision: slot.declaration.0.configuration_revision,
-            deadline,
-        };
-        let (cancellation, cancellation_observer) = OperationCancellationController::pair();
-        slot.last_generation = generation;
-        slot.state = SlotState::Preparing(Preparation {
-            fence: replacement.clone(),
-            phase: PreparationPhase::InFlight(cancellation),
-        });
-        PublicationOutcome::ok(
-            OperationPermit {
-                fence: replacement,
-                cancellation: cancellation_observer,
-            },
-            effects,
-        )
-    }
-
-    fn begin_acquire(
+    fn acquire(
         &mut self,
         handle: &AcquisitionAttemptHandle,
         principal: &PublisherPrincipal,
         acknowledged_origin: &SemanticOrigin,
-        listener: &ListenerIdentity,
-    ) -> PublicationOutcome<BeginAcquire> {
+        capability: RetainedListenerCapability,
+    ) -> PublicationOutcome<LeaseGrant> {
         let (now, mut effects) = match self.begin_transition_except(&handle.service) {
             Ok(value) => value,
             Err(outcome) => return outcome,
@@ -1933,11 +1680,12 @@ impl PublicationRegistry {
             return PublicationOutcome::err(PublicationRegistryError::AttemptExpired, effects);
         }
 
+        let listener = capability.identity().clone();
         if let SlotState::Live(lease) = &slot.state {
             let replay = &lease.acquisition_replay;
             if replay.handle == *handle
                 && lease.principal == *principal
-                && replay.listener == *listener
+                && replay.listener == listener
                 && replay.acknowledged_origin == *acknowledged_origin
             {
                 if lease.binding_revision != 1 {
@@ -1946,15 +1694,12 @@ impl PublicationRegistry {
                         effects,
                     );
                 }
-                return PublicationOutcome::ok(
-                    BeginAcquire::Replay(Self::lease_grant(lease, now)),
-                    effects,
-                );
+                return PublicationOutcome::ok(Self::lease_grant(lease, now), effects);
             }
             return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
         }
 
-        let SlotState::Attempt(attempt) = &mut slot.state else {
+        let SlotState::Attempt(attempt) = &slot.state else {
             return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
         };
         if attempt.deadline <= now {
@@ -1964,71 +1709,7 @@ impl PublicationRegistry {
         if attempt.handle != *handle || attempt.principal != *principal {
             return PublicationOutcome::err(PublicationRegistryError::AttemptMismatch, effects);
         }
-        let fence = AcquisitionFence {
-            handle: handle.clone(),
-            principal: principal.clone(),
-            listener: listener.clone(),
-            acknowledged_origin: acknowledged_origin.clone(),
-            configuration_revision: attempt.configuration_revision,
-            deadline: attempt.deadline,
-        };
-        let result = match &attempt.phase {
-            AcquisitionPhase::Pending => {
-                let (cancellation, cancellation_observer) = OperationCancellationController::pair();
-                attempt.phase = AcquisitionPhase::InFlight {
-                    request: AcquisitionRequest {
-                        fence: fence.clone(),
-                    },
-                    cancellation,
-                };
-                BeginAcquire::Started(OperationPermit {
-                    fence,
-                    cancellation: cancellation_observer,
-                })
-            }
-            AcquisitionPhase::InFlight { request, .. } if request.fence == fence => {
-                BeginAcquire::Joined(request.fence.clone())
-            }
-            AcquisitionPhase::Terminal { request, failure } if request.fence == fence => {
-                BeginAcquire::Terminal(*failure)
-            }
-            AcquisitionPhase::InFlight { .. } | AcquisitionPhase::Terminal { .. } => {
-                return PublicationOutcome::err(PublicationRegistryError::AttemptMismatch, effects);
-            }
-        };
-        PublicationOutcome::ok(result, effects)
-    }
-
-    fn commit_acquire(
-        &mut self,
-        fence: &AcquisitionFence,
-        capability: RetainedListenerCapability,
-    ) -> PublicationOutcome<LeaseGrant> {
-        let (now, mut effects) = match self.begin_transition_except(&fence.handle.service) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        if capability.identity() != &fence.listener {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptMismatch, effects);
-        }
-        let Some(slot) = self.slots.get_mut(&fence.handle.service) else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        let SlotState::Attempt(attempt) = &slot.state else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        if attempt.deadline <= now {
-            Self::retire_slot_state(&fence.handle.service, slot, &mut effects);
-            return PublicationOutcome::err(PublicationRegistryError::AttemptExpired, effects);
-        }
-        if attempt.handle != fence.handle
-            || attempt.principal != fence.principal
-            || attempt.deadline != fence.deadline
-            || attempt.configuration_revision != fence.configuration_revision
-            || slot.declaration.0.configuration_revision != fence.configuration_revision
-            || slot.declaration.0.origin != fence.acknowledged_origin
-            || !matches!(&attempt.phase, AcquisitionPhase::InFlight { request, .. } if request.fence == *fence)
-        {
+        if slot.declaration.0.configuration_revision != attempt.configuration_revision {
             return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
         }
         let deadline = match now.checked_add(LEASE_TTL) {
@@ -2041,23 +1722,23 @@ impl PublicationRegistry {
         };
         let lease_handle = LeaseHandle {
             epoch: self.epoch.clone(),
-            service: fence.handle.service.clone(),
-            generation: fence.handle.generation,
+            service: handle.service.clone(),
+            generation: handle.generation,
             token: AuthorityToken::random(),
         };
         let lease = LiveLease {
             handle: lease_handle,
-            principal: fence.principal.clone(),
+            principal: principal.clone(),
             binding_revision: 1,
             renewal_revision: 0,
             renew_at,
             deadline,
             capability,
-            acknowledged_origin: fence.acknowledged_origin.clone(),
+            acknowledged_origin: acknowledged_origin.clone(),
             acquisition_replay: AcquisitionReplay {
-                handle: fence.handle.clone(),
-                listener: fence.listener.clone(),
-                acknowledged_origin: fence.acknowledged_origin.clone(),
+                handle: handle.clone(),
+                listener,
+                acknowledged_origin: acknowledged_origin.clone(),
             },
             rebind: None,
             health_policy_revision: 1,
@@ -2067,89 +1748,9 @@ impl PublicationRegistry {
         };
         let grant = Self::lease_grant(&lease, now);
         slot.state = SlotState::Live(Box::new(lease));
-        effects
-            .projection_changed
-            .insert(fence.handle.service.clone());
-        effects.probe_required.insert(fence.handle.service.clone());
+        effects.projection_changed.insert(handle.service.clone());
+        effects.probe_required.insert(handle.service.clone());
         PublicationOutcome::ok(grant, effects)
-    }
-
-    fn fail_acquire(
-        &mut self,
-        fence: &AcquisitionFence,
-        failure: TerminalAttemptFailure,
-    ) -> PublicationOutcome<()> {
-        let (now, mut effects) = match self.begin_transition_except(&fence.handle.service) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let Some(slot) = self.slots.get_mut(&fence.handle.service) else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        let SlotState::Attempt(attempt) = &mut slot.state else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        if attempt.deadline <= now {
-            Self::retire_slot_state(&fence.handle.service, slot, &mut effects);
-            return PublicationOutcome::err(PublicationRegistryError::AttemptExpired, effects);
-        }
-        if !matches!(&attempt.phase, AcquisitionPhase::InFlight { request, .. } if request.fence == *fence)
-        {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        }
-        attempt.phase = AcquisitionPhase::Terminal {
-            request: AcquisitionRequest {
-                fence: fence.clone(),
-            },
-            failure,
-        };
-        PublicationOutcome::ok((), effects)
-    }
-
-    fn replace_terminal_acquisition(
-        &mut self,
-        current: &AcquisitionAttemptHandle,
-        principal: &PublisherPrincipal,
-    ) -> PublicationOutcome<AcquisitionAttemptHandle> {
-        let (now, effects) = match self.begin_transition() {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let Some(slot) = self.slots.get_mut(&current.service) else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        let SlotState::Attempt(attempt) = &slot.state else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        if attempt.handle != *current
-            || attempt.principal != *principal
-            || !matches!(attempt.phase, AcquisitionPhase::Terminal { .. })
-        {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        }
-        let Some(generation) = slot.last_generation.checked_add(1) else {
-            return PublicationOutcome::err(PublicationRegistryError::GenerationOverflow, effects);
-        };
-        let deadline = match now.checked_add(ACQUISITION_ATTEMPT_TTL) {
-            Ok(deadline) => deadline,
-            Err(error) => return PublicationOutcome::err(error, effects),
-        };
-        let handle = AcquisitionAttemptHandle {
-            epoch: self.epoch.clone(),
-            service: current.service.clone(),
-            generation,
-            token: AuthorityToken::random(),
-        };
-        slot.last_generation = generation;
-        slot.state = SlotState::Attempt(Box::new(AcquisitionAttempt {
-            handle: handle.clone(),
-            principal: principal.clone(),
-            origin: slot.declaration.0.origin.clone(),
-            configuration_revision: slot.declaration.0.configuration_revision,
-            deadline,
-            phase: AcquisitionPhase::Pending,
-        }));
-        PublicationOutcome::ok(handle, effects)
     }
 
     fn renew(
@@ -2468,36 +2069,6 @@ impl PublicationRegistry {
             }),
             effects,
         )
-    }
-
-    fn expire(&mut self, fence: &ExpiryFence) -> PublicationOutcome<bool> {
-        let (now, mut effects) = match self.begin_transition_except(&fence.lease.service) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let Some(slot) = self.slots.get_mut(&fence.lease.service) else {
-            return PublicationOutcome::ok(false, effects);
-        };
-        let SlotState::Live(lease) = &slot.state else {
-            return PublicationOutcome::ok(false, effects);
-        };
-        if lease.handle != fence.lease {
-            return PublicationOutcome::ok(false, effects);
-        }
-        if lease.deadline <= now {
-            Self::retire_slot_state(&fence.lease.service, slot, &mut effects);
-            return PublicationOutcome::ok(true, effects);
-        }
-        let matches_renewal = lease.renewal_revision == fence.renewal_revision;
-        let matches_deadline = lease.deadline == fence.deadline;
-        if !(matches_renewal && matches_deadline) {
-            return PublicationOutcome::ok(false, effects);
-        }
-        if fence.deadline > now {
-            return PublicationOutcome::err(PublicationRegistryError::DeadlineNotElapsed, effects);
-        }
-        Self::retire_slot_state(&fence.lease.service, slot, &mut effects);
-        PublicationOutcome::ok(true, effects)
     }
 
     fn begin_rebind(
@@ -2985,37 +2556,6 @@ impl PublicationRegistry {
         PublicationOutcome::ok((), effects)
     }
 
-    fn retire_principal(&mut self, principal: &PublisherPrincipal) -> PublicationOutcome<()> {
-        let (_, mut effects) = match self.begin_transition() {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let candidate_keys = self
-            .candidate_preparations
-            .iter()
-            .filter(|(_, preparation)| preparation.fence.principal == *principal)
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in candidate_keys {
-            if let Some(preparation) = self.candidate_preparations.remove(&key) {
-                preparation.cancellation.cancel();
-                effects.retired_preparations.insert(preparation.fence.token);
-            }
-        }
-        for (key, slot) in &mut self.slots {
-            let owned = match &slot.state {
-                SlotState::Preparing(preparation) => preparation.fence.principal == *principal,
-                SlotState::Attempt(attempt) => attempt.principal == *principal,
-                SlotState::Live(lease) => lease.principal == *principal,
-                SlotState::Vacant => false,
-            };
-            if owned {
-                Self::retire_slot_state(key, slot, &mut effects);
-            }
-        }
-        PublicationOutcome::ok((), effects)
-    }
-
     fn wake_barrier(&mut self, trustworthy: bool) -> PublicationOutcome<()> {
         if !trustworthy {
             let effects = self.retire_all_authority();
@@ -3043,22 +2583,6 @@ impl PublicationRegistry {
             }
         }
         for (key, slot) in &mut self.slots {
-            let preparation_in_flight = matches!(
-                &slot.state,
-                SlotState::Preparing(Preparation {
-                    phase: PreparationPhase::InFlight(_),
-                    ..
-                })
-            );
-            let acquisition_in_flight = matches!(
-                &slot.state,
-                SlotState::Attempt(attempt)
-                    if matches!(attempt.phase, AcquisitionPhase::InFlight { .. })
-            );
-            if preparation_in_flight || acquisition_in_flight {
-                Self::retire_slot_state(key, slot, &mut effects);
-                continue;
-            }
             match &mut slot.state {
                 SlotState::Live(lease) => {
                     Self::retire_nonreplayable_rebind(lease);
@@ -3071,7 +2595,7 @@ impl PublicationRegistry {
                     lease.probe_in_flight = false;
                     effects.probe_required.insert(key.clone());
                 }
-                SlotState::Vacant | SlotState::Preparing(_) | SlotState::Attempt(_) => {}
+                SlotState::Vacant | SlotState::Attempt(_) => {}
             }
         }
         PublicationOutcome::ok((), effects)
@@ -3079,21 +2603,6 @@ impl PublicationRegistry {
 
     fn shutdown(&mut self) -> PublicationEffects {
         self.retire_all_authority()
-    }
-
-    fn preparation_tokens(&self) -> BTreeSet<AuthorityToken> {
-        self.slots
-            .values()
-            .filter_map(|slot| match &slot.state {
-                SlotState::Preparing(preparation) => Some(preparation.fence.token.clone()),
-                SlotState::Vacant | SlotState::Attempt(_) | SlotState::Live(_) => None,
-            })
-            .chain(
-                self.candidate_preparations
-                    .values()
-                    .map(|preparation| preparation.fence.token.clone()),
-            )
-            .collect()
     }
 
     fn next_deadline(&mut self) -> PublicationOutcome<Option<Duration>> {
@@ -3109,7 +2618,6 @@ impl PublicationRegistry {
             .values()
             .filter_map(|slot| match &slot.state {
                 SlotState::Vacant => None,
-                SlotState::Preparing(preparation) => Some(preparation.fence.deadline),
                 SlotState::Attempt(attempt) => Some(attempt.deadline),
                 SlotState::Live(lease) => {
                     Some(lease.rebind.as_ref().map_or(lease.deadline, |attempt| {
@@ -3153,26 +2661,6 @@ impl PublicationRegistry {
         PublicationOutcome::ok(true, effects)
     }
 
-    fn vacate_terminal_preparation(&mut self, fence: &PreparationFence) -> PublicationOutcome<()> {
-        let (_, effects) = match self.begin_transition_except(&fence.service) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let Some(slot) = self.slots.get_mut(&fence.service) else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        let SlotState::Preparing(preparation) = &slot.state else {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        };
-        if preparation.fence != *fence
-            || !matches!(preparation.phase, PreparationPhase::Terminal(_))
-        {
-            return PublicationOutcome::err(PublicationRegistryError::AttemptStale, effects);
-        }
-        slot.state = SlotState::Vacant;
-        PublicationOutcome::ok((), effects)
-    }
-
     fn lease_grant(lease: &LiveLease, now: PublicationInstant) -> LeaseGrant {
         let expires_in = lease.deadline.duration_since(now).unwrap_or_default();
         LeaseGrant {
@@ -3186,11 +2674,6 @@ impl PublicationRegistry {
                     .unwrap_or_default()
                     .min(expires_in),
                 expires_in,
-            },
-            expiry_fence: ExpiryFence {
-                lease: lease.handle.clone(),
-                renewal_revision: lease.renewal_revision,
-                deadline: lease.deadline,
             },
         }
     }
@@ -3274,21 +2757,12 @@ impl PublicationRegistry {
                 continue;
             }
             let elapsed = match &slot.state {
-                SlotState::Preparing(preparation) => preparation.fence.deadline <= now,
                 SlotState::Attempt(attempt) => attempt.deadline <= now,
                 SlotState::Live(lease) => lease.deadline <= now,
                 SlotState::Vacant => false,
             };
             if elapsed {
-                let timed_out_preparation = match &slot.state {
-                    SlotState::Preparing(preparation) => Some(preparation.fence.token.clone()),
-                    SlotState::Vacant | SlotState::Attempt(_) | SlotState::Live(_) => None,
-                };
                 Self::retire_slot_state(key, slot, &mut effects);
-                if let Some(token) = timed_out_preparation {
-                    effects.retired_preparations.remove(&token);
-                    effects.timed_out_preparations.insert(token);
-                }
             } else if let SlotState::Live(lease) = &mut slot.state {
                 if lease
                     .rebind
@@ -3309,15 +2783,6 @@ impl PublicationRegistry {
     ) {
         let previous = std::mem::replace(&mut slot.state, SlotState::Vacant);
         match previous {
-            SlotState::Preparing(preparation) => {
-                effects
-                    .retired_preparations
-                    .insert(preparation.fence.token.clone());
-                Self::cancel_preparation_if_in_flight(&preparation);
-            }
-            SlotState::Attempt(attempt) => {
-                Self::cancel_acquisition_if_in_flight(&attempt);
-            }
             SlotState::Live(lease) => {
                 let mut lease = *lease;
                 lease.traffic_scope.cancel();
@@ -3325,19 +2790,7 @@ impl PublicationRegistry {
                 effects.retired_capabilities.push(lease.capability);
                 effects.projection_changed.insert(key.clone());
             }
-            SlotState::Vacant => {}
-        }
-    }
-
-    fn cancel_preparation_if_in_flight(preparation: &Preparation) {
-        if let PreparationPhase::InFlight(cancellation) = &preparation.phase {
-            cancellation.cancel();
-        }
-    }
-
-    fn cancel_acquisition_if_in_flight(attempt: &AcquisitionAttempt) {
-        if let AcquisitionPhase::InFlight { cancellation, .. } = &attempt.phase {
-            cancellation.cancel();
+            SlotState::Vacant | SlotState::Attempt(_) => {}
         }
     }
 
@@ -3646,15 +3099,6 @@ pub(crate) type PreparationCompletion =
     Result<protocol::BeginAcquisitionResult, protocol::ProtocolError>;
 type PreparationSender = watch::Sender<Option<PreparationCompletion>>;
 
-/// Outcome of reserving one acquisition preparation slot.
-#[derive(Debug)]
-pub(crate) enum PublisherAcquisitionPreparation {
-    /// The caller owns host convergence for this exact reservation.
-    Required(PublisherPreparationPermit),
-    /// Preparation already completed for this principal and attempt.
-    Ready(protocol::BeginAcquisitionResult),
-}
-
 /// Outcome of reserving authority for an exact validated catalog candidate.
 #[derive(Debug)]
 pub(crate) enum PublisherCandidateAcquisitionPreparation {
@@ -3692,26 +3136,6 @@ impl PublisherCandidatePreparationPermit {
 
     /// Wait until this exact candidate generation is no longer authorized to
     /// continue cold convergence.
-    pub(crate) async fn cancelled(&mut self) {
-        self.permit.cancellation.cancelled().await;
-    }
-}
-
-/// Single-use authority to complete or fail one acquisition preparation.
-#[derive(Debug)]
-pub(crate) struct PublisherPreparationPermit {
-    permit: OperationPermit<PreparationFence>,
-}
-
-impl PublisherPreparationPermit {
-    /// Whether catalog reconciliation, expiry, wake, or shutdown canceled this
-    /// preparation while the manager was converging hosts.
-    #[must_use]
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.permit.cancellation.is_cancelled()
-    }
-
-    /// Wait until this exact preparation is canceled.
     pub(crate) async fn cancelled(&mut self) {
         self.permit.cancellation.cancelled().await;
     }
@@ -3924,11 +3348,10 @@ impl PublisherAuthority {
         self.notify_change();
     }
 
-    pub(crate) async fn reconcile_catalog(
+    async fn with_registry_transition<T>(
         &self,
-        catalog: &Registry,
-    ) -> Result<(), protocol::ProtocolError> {
-        self.ensure_deadline_driver();
+        f: impl FnOnce(&mut PublicationRegistry) -> Result<T, protocol::ProtocolError>,
+    ) -> Result<T, protocol::ProtocolError> {
         let mut changes = self.subscribe_changes();
         loop {
             let mut registry = self.inner.registry.lock().await;
@@ -3941,18 +3364,28 @@ impl PublisherAuthority {
                     .map_err(|_| Self::inactive_error())?;
                 continue;
             };
-            let before = registry.preparation_tokens();
-            let result = self.outcome_with_preparation_error(
-                Self::reconcile_catalog_locked(&mut registry, catalog),
-                &Self::operation_canceled(),
-            );
-            let after = registry.preparation_tokens();
+            let result = f(&mut registry);
             drop(registry);
             drop(wake_barrier);
-            self.finish_removed_preparations(&before, &after, &Self::operation_canceled());
-            self.notify_change();
             return result;
         }
+    }
+
+    pub(crate) async fn reconcile_catalog(
+        &self,
+        catalog: &Registry,
+    ) -> Result<(), protocol::ProtocolError> {
+        self.ensure_deadline_driver();
+        let result = self
+            .with_registry_transition(|registry| {
+                self.outcome_with_preparation_error(
+                    Self::reconcile_catalog_locked(registry, catalog),
+                    &Self::operation_canceled(),
+                )
+            })
+            .await;
+        self.notify_change();
+        result
     }
 
     /// Close only this instance's publication gate while its startup checks run.
@@ -3961,30 +3394,16 @@ impl PublisherAuthority {
         &self,
         instance: ProjectInstanceId,
     ) -> Result<(), protocol::ProtocolError> {
-        let mut changes = self.subscribe_changes();
-        loop {
-            let mut registry = self.inner.registry.lock().await;
-            self.ensure_active()?;
-            let Some(wake_barrier) = self.try_enter_registry_transition() else {
-                drop(registry);
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| Self::inactive_error())?;
-                continue;
-            };
-            let before = registry.preparation_tokens();
-            let result = self.outcome_with_preparation_error(
-                registry.set_verification_pending(instance),
-                &Self::operation_canceled(),
-            );
-            let after = registry.preparation_tokens();
-            drop(registry);
-            drop(wake_barrier);
-            self.finish_removed_preparations(&before, &after, &Self::operation_canceled());
-            self.notify_change();
-            return result;
-        }
+        let result = self
+            .with_registry_transition(|registry| {
+                self.outcome_with_preparation_error(
+                    registry.set_verification_pending(instance),
+                    &Self::operation_canceled(),
+                )
+            })
+            .await;
+        self.notify_change();
+        result
     }
 
     pub(crate) async fn project_policy_revision(&self, instance: ProjectInstanceId) -> u64 {
@@ -4006,18 +3425,7 @@ impl PublisherAuthority {
         captured_revision: u64,
         paused: bool,
     ) -> Result<(), protocol::ProtocolError> {
-        let mut changes = self.subscribe_changes();
-        loop {
-            let mut registry = self.inner.registry.lock().await;
-            self.ensure_active()?;
-            let Some(wake_barrier) = self.try_enter_registry_transition() else {
-                drop(registry);
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| Self::inactive_error())?;
-                continue;
-            };
+        self.with_registry_transition(|registry| {
             if registry
                 .policy_revisions
                 .get(&instance)
@@ -4027,11 +3435,11 @@ impl PublisherAuthority {
             {
                 self.outcome(registry.set_paused(instance, paused))?;
             }
-            drop(registry);
-            drop(wake_barrier);
-            self.notify_change();
-            return Ok(());
-        }
+            Ok(())
+        })
+        .await?;
+        self.notify_change();
+        Ok(())
     }
 
     /// Open admission only after the manager commits the verified catalog and
@@ -4040,27 +3448,16 @@ impl PublisherAuthority {
         &self,
         instance: ProjectInstanceId,
     ) -> Result<(), protocol::ProtocolError> {
-        let mut changes = self.subscribe_changes();
-        loop {
-            let mut registry = self.inner.registry.lock().await;
-            self.ensure_active()?;
-            let Some(wake_barrier) = self.try_enter_registry_transition() else {
-                drop(registry);
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| Self::inactive_error())?;
-                continue;
-            };
+        self.with_registry_transition(|registry| {
             if !registry.policy_revisions.contains_key(&instance) {
                 return Err(Self::internal("project policy has not been verified"));
             }
             registry.verification_pending_instances.remove(&instance);
-            drop(registry);
-            drop(wake_barrier);
-            self.notify_change();
-            return Ok(());
-        }
+            Ok(())
+        })
+        .await?;
+        self.notify_change();
+        Ok(())
     }
 
     /// Publish one project's durable availability pause policy into the
@@ -4075,23 +3472,10 @@ impl PublisherAuthority {
         instance: ProjectInstanceId,
         paused: bool,
     ) -> Result<(), protocol::ProtocolError> {
-        let mut changes = self.subscribe_changes();
-        loop {
-            let mut registry = self.inner.registry.lock().await;
-            self.ensure_active()?;
-            let Some(wake_barrier) = self.try_enter_registry_transition() else {
-                drop(registry);
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| Self::inactive_error())?;
-                continue;
-            };
-            let result = self.outcome(registry.set_paused(instance, paused));
-            drop(registry);
-            drop(wake_barrier);
-            return result;
-        }
+        self.with_registry_transition(|registry| {
+            self.outcome(registry.set_paused(instance, paused))
+        })
+        .await
     }
 
     fn reconcile_catalog_locked(
@@ -4342,86 +3726,35 @@ impl PublisherAuthority {
             return Err(error);
         }
 
-        if let Some(replacement) = &fence.replacement {
-            let current = match registry.acquisition_handle_for_wire(replacement) {
-                Some(current) if current.service == fence.service => current,
-                Some(_) | None => {
-                    let error = Self::error(&PublicationRegistryError::AttemptStale);
-                    drop(registry);
-                    drop(wake_barrier);
-                    self.finish_preparation(&token, Err(error.clone()));
-                    return Err(error);
-                }
-            };
-            if let Err(error) =
-                self.outcome(registry.replace_terminal_acquisition(&current, &fence.principal))
-            {
-                drop(registry);
-                drop(wake_barrier);
-                self.finish_preparation(&token, Err(error.clone()));
-                return Err(error);
-            }
+        if fence.replacement.is_some() {
+            // Acquisition commits synchronously without a terminal failure phase,
+            // so no acquisition attempt can ever be replaced as terminal.
+            let error = Self::error(&PublicationRegistryError::AttemptStale);
+            drop(registry);
+            drop(wake_barrier);
+            self.finish_preparation(&token, Err(error.clone()));
+            return Err(error);
         }
 
-        let begun = match self
-            .outcome(registry.begin_preparation(&fence.service, fence.principal.clone()))
-        {
-            Ok(begun) => begun,
-            Err(error) => {
-                drop(registry);
-                drop(wake_barrier);
-                self.finish_preparation(&token, Err(error.clone()));
-                return Err(error);
-            }
-        };
-        let result = match begun {
-            BeginPreparation::Started(preparation) => {
-                let handle = match self.outcome(registry.complete_preparation(&preparation.fence)) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        drop(registry);
-                        drop(wake_barrier);
-                        self.finish_preparation(&token, Err(error.clone()));
-                        return Err(error);
-                    }
-                };
-                Self::origin_for(&registry, &handle.service).and_then(|origin| {
-                    Self::begin_acquisition_result(
-                        &handle,
-                        AttemptState::Pending,
-                        &origin,
-                        ACQUISITION_ATTEMPT_TTL,
-                    )
-                })
-            }
-            BeginPreparation::ExistingAttempt {
-                handle,
-                state,
-                origin,
-                expires_in,
-            } => Self::begin_acquisition_result(&handle, state, &origin, expires_in),
-            BeginPreparation::Joined(joined) => {
-                let receiver = self
-                    .inner
-                    .preparation_waiters
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&joined.token)
-                    .map(watch::Sender::subscribe)
-                    .ok_or_else(|| {
-                        Self::internal("joined publisher preparation has no completion channel")
-                    });
-                drop(registry);
-                drop(wake_barrier);
-                let result = match receiver {
-                    Ok(receiver) => self.wait_for_preparation(receiver).await,
-                    Err(error) => Err(error),
-                };
-                self.finish_preparation(&token, result.clone());
-                return result;
-            }
-            BeginPreparation::Terminal { failure, .. } => Err(Self::terminal_error(failure)),
-        };
+        let result = self
+            .outcome(registry.begin_acquisition_attempt(&fence.service, fence.principal.clone()))
+            .and_then(|begun| match begun {
+                BeginAcquisitionAttempt::Started {
+                    handle,
+                    origin,
+                    expires_in,
+                }
+                | BeginAcquisitionAttempt::Existing {
+                    handle,
+                    origin,
+                    expires_in,
+                } => Self::begin_acquisition_result(
+                    &handle,
+                    AttemptState::Pending,
+                    &origin,
+                    expires_in,
+                ),
+            });
         drop(registry);
         drop(wake_barrier);
         self.finish_preparation(&token, result.clone());
@@ -4462,167 +3795,31 @@ impl PublisherAuthority {
         self.wait_for_preparation(waiter.receiver).await
     }
 
-    pub(crate) async fn reserve_acquisition(
+    #[cfg(test)]
+    pub(crate) async fn begin_acquisition_for_test(
         &self,
         key: ServiceKey,
         principal: PublisherPrincipal,
-        replacement: Option<&protocol::AcquisitionAttemptHandle>,
-    ) -> Result<PublisherAcquisitionPreparation, protocol::ProtocolError> {
+    ) -> Result<protocol::BeginAcquisitionResult, protocol::ProtocolError> {
         self.ensure_deadline_driver();
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
-        let wake_barrier = self.enter_publisher_transition()?;
-        let before = registry.preparation_tokens();
-        if let Some(replacement) = replacement {
-            let current = registry
-                .acquisition_handle_for_wire(replacement)
-                .ok_or_else(|| Self::error(&PublicationRegistryError::AttemptStale))?;
-            if current.service != key {
-                return Err(Self::error(&PublicationRegistryError::AttemptStale));
-            }
-            self.outcome(registry.replace_terminal_acquisition(&current, &principal))?;
-        }
-
-        let preparation = self.outcome(registry.begin_preparation(&key, principal.clone()))?;
-        let result = match preparation {
-            BeginPreparation::Started(permit) => {
-                let (sender, _) = watch::channel(None);
-                let previous = self
-                    .inner
-                    .preparation_waiters
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(permit.fence.token.clone(), sender);
-                if previous.is_some() {
-                    return Err(Self::internal(
-                        "publisher preparation authority unexpectedly collided",
-                    ));
-                }
-                PublisherAcquisitionPreparation::Required(PublisherPreparationPermit { permit })
-            }
-            BeginPreparation::Joined(fence) => {
-                let receiver = self
-                    .inner
-                    .preparation_waiters
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&fence.token)
-                    .map(watch::Sender::subscribe)
-                    .ok_or_else(|| {
-                        Self::internal("joined publisher preparation has no completion channel")
-                    })?;
-                let after = registry.preparation_tokens();
-                drop(registry);
-                drop(wake_barrier);
-                self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
-                return self
-                    .wait_for_preparation(receiver)
-                    .await
-                    .map(PublisherAcquisitionPreparation::Ready);
-            }
-            BeginPreparation::ExistingAttempt {
+        let _wake_barrier = self.enter_publisher_transition()?;
+        let result = match self.outcome(registry.begin_acquisition_attempt(&key, principal))? {
+            BeginAcquisitionAttempt::Started {
                 handle,
-                state,
                 origin,
                 expires_in,
-            } => PublisherAcquisitionPreparation::Ready(Self::begin_acquisition_result(
-                &handle, state, &origin, expires_in,
-            )?),
-            BeginPreparation::Terminal { failure, .. } => {
-                return Err(Self::terminal_error(failure));
             }
-        };
-        let after = registry.preparation_tokens();
-        drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
-        self.notify_change();
-        Ok(result)
-    }
-
-    pub(crate) async fn complete_acquisition_preparation(
-        &self,
-        permit: PublisherPreparationPermit,
-    ) -> Result<protocol::BeginAcquisitionResult, protocol::ProtocolError> {
-        let token = permit.permit.fence.token.clone();
-        let mut registry = self.inner.registry.lock().await;
-        if let Err(error) = self.ensure_active() {
-            drop(registry);
-            self.finish_preparation(&token, Err(error.clone()));
-            return Err(error);
-        }
-        let _wake_barrier = match self.enter_publisher_transition() {
-            Ok(barrier) => barrier,
-            Err(error) => {
-                drop(registry);
-                self.finish_preparation(&token, Err(error.clone()));
-                return Err(error);
+            | BeginAcquisitionAttempt::Existing {
+                handle,
+                origin,
+                expires_in,
+            } => {
+                Self::begin_acquisition_result(&handle, AttemptState::Pending, &origin, expires_in)
             }
-        };
-        let handle = match self.outcome(registry.complete_preparation(&permit.permit.fence)) {
-            Ok(handle) => handle,
-            Err(error) => {
-                drop(registry);
-                self.finish_preparation(&token, Err(error.clone()));
-                return Err(error);
-            }
-        };
-        let result = Self::begin_acquisition_result(
-            &handle,
-            AttemptState::Pending,
-            &Self::origin_for(&registry, &handle.service)?,
-            ACQUISITION_ATTEMPT_TTL,
-        );
-        drop(registry);
-        match result {
-            Ok(result) => {
-                self.finish_preparation(&token, Ok(result.clone()));
-                self.notify_change();
-                Ok(result)
-            }
-            Err(error) => {
-                self.finish_preparation(&token, Err(error.clone()));
-                self.notify_change();
-                Err(error)
-            }
-        }
-    }
-
-    pub(crate) async fn fail_acquisition_preparation(
-        &self,
-        permit: PublisherPreparationPermit,
-        error: protocol::ProtocolError,
-    ) -> Result<(), protocol::ProtocolError> {
-        let token = permit.permit.fence.token.clone();
-        let mut registry = self.inner.registry.lock().await;
-        if let Err(registry_error) = self.ensure_active() {
-            drop(registry);
-            self.finish_preparation(&token, Err(registry_error.clone()));
-            return Err(registry_error);
-        }
-        let _wake_barrier = match self.enter_publisher_transition() {
-            Ok(barrier) => barrier,
-            Err(registry_error) => {
-                drop(registry);
-                self.finish_preparation(&token, Err(registry_error.clone()));
-                return Err(registry_error);
-            }
-        };
-        let failure = if error.code() == protocol::StableErrorCode::OperationCanceled {
-            TerminalAttemptFailure::OperationCanceled
-        } else {
-            TerminalAttemptFailure::Internal
-        };
-        let failed = self.outcome(registry.fail_preparation(&permit.permit.fence, failure));
-        let result = match failed {
-            Ok(()) => self.outcome(registry.vacate_terminal_preparation(&permit.permit.fence)),
-            Err(registry_error) => Err(registry_error),
         };
         drop(registry);
-        let completion = match &result {
-            Ok(()) => error,
-            Err(registry_error) => registry_error.clone(),
-        };
-        self.finish_preparation(&token, Err(completion));
         self.notify_change();
         result
     }
@@ -4638,26 +3835,12 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_publisher_transition()?;
-        let before = registry.preparation_tokens();
         let handle = registry
             .acquisition_handle_for_wire(handle)
             .ok_or_else(|| Self::error(&PublicationRegistryError::AttemptStale))?;
         let origin = SemanticOrigin::parse(acknowledged_origin.as_str())
             .map_err(|error| Self::internal(error.to_string()))?;
-        let listener = capability.identity().clone();
-        let grant =
-            match self.outcome(registry.begin_acquire(&handle, principal, &origin, &listener))? {
-                BeginAcquire::Started(permit) => {
-                    self.outcome(registry.commit_acquire(&permit.fence, capability))?
-                }
-                BeginAcquire::Replay(grant) => grant,
-                BeginAcquire::Terminal(failure) => return Err(Self::terminal_error(failure)),
-                BeginAcquire::Joined(_) => {
-                    return Err(Self::error(
-                        &PublicationRegistryError::AcquisitionInProgress,
-                    ));
-                }
-            };
+        let grant = self.outcome(registry.acquire(&handle, principal, &origin, capability))?;
         let state = Self::state_for(&registry, &grant.lease.service)?;
         let result = protocol::AcquireResult::new(
             grant.lease.wire(),
@@ -4669,9 +3852,7 @@ impl PublisherAuthority {
             Self::wire_publication_state(state),
         )
         .map_err(|error| Self::internal(error.to_string()))?;
-        let after = registry.preparation_tokens();
         drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
         self.notify_change();
         Ok(result)
     }
@@ -4685,7 +3866,6 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_publisher_transition()?;
-        let before = registry.preparation_tokens();
         let handle = registry
             .lease_handle_for_wire(handle)
             .ok_or_else(|| Self::error(&PublicationRegistryError::LeaseLost))?;
@@ -4699,9 +3879,7 @@ impl PublisherAuthority {
             Self::wire_publication_state(state),
         )
         .map_err(|error| Self::internal(error.to_string()))?;
-        let after = registry.preparation_tokens();
         drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
         self.notify_change();
         Ok(result)
     }
@@ -4717,7 +3895,6 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_publisher_transition()?;
-        let before = registry.preparation_tokens();
         let lease = registry
             .lease_handle_for_wire(lease)
             .ok_or_else(|| Self::error(&PublicationRegistryError::LeaseLost))?;
@@ -4757,9 +3934,7 @@ impl PublisherAuthority {
             Self::wire_attempt_state(state),
         )
         .map_err(|error| Self::internal(error.to_string()))?;
-        let after = registry.preparation_tokens();
         drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
         self.notify_change();
         Ok(result)
     }
@@ -4986,14 +4161,11 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_publisher_transition()?;
-        let before = registry.preparation_tokens();
         let handle = registry
             .lease_handle_for_wire(handle)
             .ok_or_else(|| Self::error(&PublicationRegistryError::LeaseLost))?;
         self.outcome(registry.release(&handle, principal))?;
-        let after = registry.preparation_tokens();
         drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
         self.notify_change();
         Ok(protocol::ReleaseResult::released())
     }
@@ -5006,25 +4178,9 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_registry_transition()?;
-        let before = registry.preparation_tokens();
         let projection = self.outcome(registry.snapshot(key))?;
-        let after = registry.preparation_tokens();
         drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
         Ok(projection.map(|projection| (projection.state, projection.origin)))
-    }
-
-    pub(crate) async fn route(
-        &self,
-        key: &ServiceKey,
-    ) -> Result<Option<locald_core::resolver::PublishedRoute>, protocol::ProtocolError> {
-        self.ensure_deadline_driver();
-        let mut registry = self.inner.registry.lock().await;
-        self.ensure_active()?;
-        let _wake_barrier = self.enter_registry_transition()?;
-        let selection = self.outcome(registry.select_route(key))?;
-        drop(registry);
-        Ok(selection.map(|route| self.public_route(route)))
     }
 
     pub(crate) async fn projection_and_route(
@@ -5207,14 +4363,11 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_registry_transition()?;
-        let before = registry.preparation_tokens();
         let result = self.outcome_with_preparation_error(
             registry.sweep_deadlines(),
             &Self::preparation_timed_out(),
         );
-        let after = registry.preparation_tokens();
         drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::preparation_timed_out());
         self.notify_change();
         result
     }
@@ -5442,12 +4595,10 @@ impl PublisherAuthority {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
                 PublisherWakeObservation::BarrierPending(_)
             );
-        let before = registry.preparation_tokens();
         let result = self.outcome_with_preparation_error(
             registry.wake_barrier(effective_trustworthy),
             &Self::operation_canceled(),
         );
-        let after = registry.preparation_tokens();
         let mut retired_registration = None;
         if effective_trustworthy {
             let mut observation = self
@@ -5472,7 +4623,6 @@ impl PublisherAuthority {
         drop(registry);
         drop(wake_barrier);
         drop(retired_registration);
-        self.finish_removed_preparations(&before, &after, &Self::operation_canceled());
         // The synchronous wake callback already nudged observers so an exact
         // wait can enforce its suspend-clock deadline even if it wins the
         // registry race. This second edge publishes the completed barrier.
@@ -5484,11 +4634,8 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_registry_transition()?;
-        let before = registry.preparation_tokens();
         let result = self.outcome(registry.next_deadline());
-        let after = registry.preparation_tokens();
         drop(registry);
-        self.finish_removed_preparations(&before, &after, &Self::operation_canceled());
         result
     }
 
@@ -5516,17 +4663,6 @@ impl PublisherAuthority {
             .remove(token);
         if let Some(sender) = sender {
             sender.send_replace(Some(completion));
-        }
-    }
-
-    fn finish_removed_preparations(
-        &self,
-        before: &BTreeSet<AuthorityToken>,
-        after: &BTreeSet<AuthorityToken>,
-        error: &protocol::ProtocolError,
-    ) {
-        for token in before.difference(after) {
-            self.finish_preparation(token, Err(error.clone()));
         }
     }
 
@@ -5559,16 +4695,6 @@ impl PublisherAuthority {
             Self::wire_attempt_state(state),
         )
         .map_err(|error| Self::internal(error.to_string()))
-    }
-
-    fn origin_for(
-        registry: &PublicationRegistry,
-        key: &ServiceKey,
-    ) -> Result<SemanticOrigin, protocol::ProtocolError> {
-        registry
-            .projection(key)
-            .map(|projection| projection.origin)
-            .ok_or_else(|| Self::error(&PublicationRegistryError::ServiceNotDeclared))
     }
 
     fn state_for(
@@ -5669,12 +4795,6 @@ impl PublisherAuthority {
                 "the candidate endpoint did not satisfy its health policy",
                 None,
             ),
-            TerminalAttemptFailure::OperationCanceled => protocol::ProtocolError::new(
-                protocol::StableErrorCode::OperationCanceled,
-                "the publication operation was canceled",
-                None,
-            ),
-            TerminalAttemptFailure::Internal => Self::internal("publication operation failed"),
         }
     }
 
@@ -5750,8 +4870,7 @@ impl PublisherAuthority {
             | PublicationRegistryError::ClockRegressed
             | PublicationRegistryError::ClockOverflow
             | PublicationRegistryError::DeclarationConflict
-            | PublicationRegistryError::GenerationOverflow
-            | PublicationRegistryError::DeadlineNotElapsed => protocol::StableErrorCode::Internal,
+            | PublicationRegistryError::GenerationOverflow => protocol::StableErrorCode::Internal,
             PublicationRegistryError::WaitDeadlineElapsed => {
                 protocol::StableErrorCode::WaitTimedOut
             }
@@ -5846,6 +4965,7 @@ mod tests {
                 .failed(error);
         }
 
+        #[cfg(target_os = "linux")]
         fn fail_registration_with(&self, error: WakeError) {
             *self
                 .registration_error
@@ -5853,6 +4973,7 @@ mod tests {
                 .expect("fake wake registration error lock") = Some(error);
         }
 
+        #[cfg(target_os = "linux")]
         fn registration_attempts(&self) -> usize {
             self.registration_attempts.load(Ordering::SeqCst)
         }
@@ -5961,17 +5082,14 @@ mod tests {
         key: &ServiceKey,
         principal: &PublisherPrincipal,
     ) -> AcquisitionAttemptHandle {
-        let BeginPreparation::Started(preparation) = registry
-            .begin_preparation(key, principal.clone())
+        let BeginAcquisitionAttempt::Started { handle, .. } = registry
+            .begin_acquisition_attempt(key, principal.clone())
             .result
-            .expect("begin preparation")
+            .expect("begin acquisition attempt")
         else {
-            panic!("expected fresh preparation");
+            panic!("expected fresh acquisition attempt");
         };
-        registry
-            .complete_preparation(&preparation)
-            .result
-            .expect("complete preparation")
+        handle
     }
 
     fn capability(identity: u64, drops: &Arc<AtomicUsize>) -> RetainedListenerCapability {
@@ -5993,20 +5111,8 @@ mod tests {
             .projection(key)
             .expect("published projection")
             .origin;
-        let BeginAcquire::Started(fence) = registry
-            .begin_acquire(
-                &attempt,
-                principal,
-                &origin,
-                &ListenerIdentity::Test(identity),
-            )
-            .result
-            .expect("begin acquisition")
-        else {
-            panic!("expected fresh acquisition");
-        };
         let grant = registry
-            .commit_acquire(&fence, capability(identity, drops))
+            .acquire(&attempt, principal, &origin, capability(identity, drops))
             .result
             .expect("commit acquisition");
         (attempt, grant)
@@ -6051,7 +5157,10 @@ mod tests {
         assert!(registry.renew(&unaffected.lease, &owner).result.is_ok());
         assert!(registry.select_route(&key).result.unwrap().is_none());
         assert_eq!(
-            registry.begin_preparation(&key, owner).result.unwrap_err(),
+            registry
+                .begin_acquisition_attempt(&key, owner)
+                .result
+                .unwrap_err(),
             PublicationRegistryError::InstanceVerificationPending
         );
     }
@@ -6101,24 +5210,27 @@ mod tests {
 
     #[test]
     fn verification_invalidation_rejects_a_late_preparation_result() {
-        let (mut registry, _clock, key) = registry(
-            Duration::ZERO,
-            declaration(instance(93), 1, "late-preparation.localhost"),
-        );
-        let BeginPreparation::Started(preparation) = registry
-            .begin_preparation(&key, principal(1))
+        let declaration = declaration(instance(93), 1, "late-preparation.localhost");
+        let (mut registry, _clock, key) = registry(Duration::ZERO, declaration.clone());
+        let deadline = registry
+            .begin_candidate_preparation_deadline()
+            .result
+            .unwrap();
+        let BeginCandidatePreparation::Started(preparation) = registry
+            .begin_candidate_preparation(&deadline, declaration, principal(1), None)
             .result
             .unwrap()
         else {
-            panic!("fresh preparation");
+            panic!("fresh candidate preparation");
         };
         registry
             .set_verification_pending(key.instance())
             .result
             .unwrap();
+        assert!(preparation.cancellation.is_cancelled());
         assert_eq!(
             registry
-                .complete_preparation(&preparation)
+                .take_candidate_preparation(&preparation.fence)
                 .result
                 .unwrap_err(),
             PublicationRegistryError::AttemptStale
@@ -6138,16 +5250,11 @@ mod tests {
             .projection(key)
             .expect("published projection")
             .origin;
-        let BeginAcquire::Started(fence) = registry
-            .begin_acquire(&attempt, principal, &origin, &listener)
-            .result
-            .expect("begin acquisition")
-        else {
-            panic!("expected fresh acquisition");
-        };
         registry
-            .commit_acquire(
-                &fence,
+            .acquire(
+                &attempt,
+                principal,
+                &origin,
                 RetainedListenerCapability::new(listener, Arc::new(DropCounter(drops.clone()))),
             )
             .result
@@ -6822,40 +5929,46 @@ mod tests {
     #[tokio::test]
     async fn authority_preparation_join_waits_for_the_owner_completion() {
         let declaration = declaration(instance(22), 1, "twenty-two.localhost");
-        let (registry, _clock, key) = registry(Duration::ZERO, declaration);
+        let (registry, _clock, _key) = registry(Duration::ZERO, declaration.clone());
         let authority = authority(registry);
         let owner = principal(1);
+        let deadline = authority
+            .begin_candidate_preparation_deadline()
+            .await
+            .expect("begin candidate preparation deadline");
 
-        let PublisherAcquisitionPreparation::Required(owner_permit) = authority
-            .reserve_acquisition(key.clone(), owner.clone(), None)
+        let PublisherCandidateAcquisitionPreparation::Required(owner_permit) = authority
+            .reserve_candidate_acquisition(&deadline, declaration.clone(), owner.clone(), None)
             .await
             .expect("reserve owner preparation")
         else {
             panic!("expected preparation owner");
         };
 
+        let PublisherCandidateAcquisitionPreparation::Joined(waiter) = authority
+            .reserve_candidate_acquisition(&deadline, declaration, owner, None)
+            .await
+            .expect("join owner preparation")
+        else {
+            panic!("expected joined candidate preparation");
+        };
         let joined_authority = authority.clone();
-        let joined_key = key.clone();
-        let joined_owner = owner.clone();
         let joined = tokio::spawn(async move {
             joined_authority
-                .reserve_acquisition(joined_key, joined_owner, None)
+                .wait_for_candidate_preparation(waiter)
                 .await
         });
         tokio::task::yield_now().await;
         assert!(!joined.is_finished());
 
         let completed = authority
-            .complete_acquisition_preparation(owner_permit)
+            .complete_candidate_acquisition_preparation(*owner_permit)
             .await
             .expect("complete owner preparation");
-        let PublisherAcquisitionPreparation::Ready(joined_result) = joined
+        let joined_result = joined
             .await
             .expect("joined task")
-            .expect("joined preparation")
-        else {
-            panic!("joined caller must observe the owner's result");
-        };
+            .expect("joined preparation");
         assert_eq!(
             joined_result.acquisition_attempt_handle(),
             completed.acquisition_attempt_handle()
@@ -7104,11 +6217,15 @@ mod tests {
     #[tokio::test]
     async fn authority_shutdown_cancels_preparation_and_rejects_successors() {
         let declaration = declaration(instance(23), 1, "twenty-three.localhost");
-        let (registry, _clock, key) = registry(Duration::ZERO, declaration);
+        let (registry, _clock, _key) = registry(Duration::ZERO, declaration.clone());
         let authority = authority(registry);
         let owner = principal(1);
-        let PublisherAcquisitionPreparation::Required(permit) = authority
-            .reserve_acquisition(key.clone(), owner.clone(), None)
+        let deadline = authority
+            .begin_candidate_preparation_deadline()
+            .await
+            .expect("begin candidate preparation deadline");
+        let PublisherCandidateAcquisitionPreparation::Required(permit) = authority
+            .reserve_candidate_acquisition(&deadline, declaration.clone(), owner.clone(), None)
             .await
             .expect("reserve preparation")
         else {
@@ -7119,7 +6236,7 @@ mod tests {
         assert!(permit.is_cancelled());
         assert_eq!(
             authority
-                .reserve_acquisition(key, owner, None)
+                .reserve_candidate_acquisition(&deadline, declaration, owner, None)
                 .await
                 .expect_err("shutdown authority rejects successors")
                 .code(),
@@ -7259,7 +6376,12 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let (_attempt, grant) = publish(&mut registry, &key, &owner, 37, &drops);
         let lease_handle = grant.lease.wire();
-        let original_expiry = grant.expiry_fence.clone();
+        let (original_renewal_revision, original_deadline) = {
+            let SlotState::Live(lease) = &registry.slots.get(&key).expect("live slot").state else {
+                panic!("expected live lease");
+            };
+            (lease.renewal_revision, lease.deadline)
+        };
         let authority = authority(registry);
         let monitor = FakeWakeMonitor::default();
         authority
@@ -7280,8 +6402,8 @@ mod tests {
             let SlotState::Live(lease) = &registry.slots.get(&key).expect("live slot").state else {
                 panic!("expected live lease");
             };
-            assert_eq!(lease.renewal_revision, original_expiry.renewal_revision);
-            assert_eq!(lease.deadline, original_expiry.deadline);
+            assert_eq!(lease.renewal_revision, original_renewal_revision);
+            assert_eq!(lease.deadline, original_deadline);
         }
 
         // Hold the intermediate state deterministically so the async barrier
@@ -7311,8 +6433,8 @@ mod tests {
             let SlotState::Live(lease) = &registry.slots.get(&key).expect("live slot").state else {
                 panic!("expected live lease");
             };
-            assert_eq!(lease.renewal_revision, original_expiry.renewal_revision);
-            assert_eq!(lease.deadline, original_expiry.deadline);
+            assert_eq!(lease.renewal_revision, original_renewal_revision);
+            assert_eq!(lease.deadline, original_deadline);
         }
 
         authority
@@ -7327,7 +6449,7 @@ mod tests {
         let SlotState::Live(lease) = &registry.slots.get(&key).expect("live slot").state else {
             panic!("expected live lease");
         };
-        assert_eq!(lease.renewal_revision, original_expiry.renewal_revision + 1);
+        assert_eq!(lease.renewal_revision, original_renewal_revision + 1);
     }
 
     #[tokio::test]
@@ -7627,21 +6749,31 @@ mod tests {
     #[tokio::test]
     async fn elapsed_preparation_reports_timeout_during_an_unrelated_transition() {
         let declaration = declaration(instance(34), 1, "thirty-four.localhost");
-        let (registry, clock, key) = registry(Duration::ZERO, declaration);
+        let (registry, clock, key) = registry(Duration::ZERO, declaration.clone());
         let authority = authority(registry);
         let owner = principal(1);
-        let PublisherAcquisitionPreparation::Required(_permit) = authority
-            .reserve_acquisition(key.clone(), owner.clone(), None)
+        let deadline = authority
+            .begin_candidate_preparation_deadline()
+            .await
+            .expect("begin candidate preparation deadline");
+        let PublisherCandidateAcquisitionPreparation::Required(_permit) = authority
+            .reserve_candidate_acquisition(&deadline, declaration.clone(), owner.clone(), None)
             .await
             .expect("reserve preparation")
         else {
             panic!("expected preparation owner");
         };
+        let PublisherCandidateAcquisitionPreparation::Joined(waiter) = authority
+            .reserve_candidate_acquisition(&deadline, declaration, owner, None)
+            .await
+            .expect("join preparation")
+        else {
+            panic!("expected joined preparation");
+        };
         let joined_authority = authority.clone();
-        let joined_key = key.clone();
         let joined = tokio::spawn(async move {
             joined_authority
-                .reserve_acquisition(joined_key, owner, None)
+                .wait_for_candidate_preparation(waiter)
                 .await
         });
         tokio::task::yield_now().await;
@@ -7669,218 +6801,7 @@ mod tests {
     }
 
     #[test]
-    fn preparation_joins_by_exact_principal_and_expires_at_the_boundary() {
-        let declaration = declaration(instance(1), 1, "one.localhost");
-        let (mut registry, clock, key) = registry(Duration::ZERO, declaration);
-        let owner = principal(1);
-
-        let BeginPreparation::Started(first) = registry
-            .begin_preparation(&key, owner.clone())
-            .result
-            .expect("first preparation")
-        else {
-            panic!("expected started preparation");
-        };
-        assert_eq!(
-            registry
-                .begin_preparation(&key, owner.clone())
-                .result
-                .expect("joined preparation"),
-            BeginPreparation::Joined(first.fence.clone())
-        );
-        assert_eq!(
-            registry
-                .begin_preparation(&key, principal(2))
-                .result
-                .expect_err("competing principal must fail"),
-            PublicationRegistryError::AcquisitionInProgress
-        );
-        assert!(!first.cancellation.is_cancelled());
-
-        clock.advance(PREPARATION_TTL);
-        let BeginPreparation::Started(successor) = registry
-            .begin_preparation(&key, owner)
-            .result
-            .expect("expired preparation vacates")
-        else {
-            panic!("expected successor preparation");
-        };
-        assert!(first.cancellation.is_cancelled());
-        assert!(!successor.cancellation.is_cancelled());
-        assert_eq!(successor.generation, first.generation + 1);
-    }
-
-    #[test]
-    fn preparation_failure_replays_until_exact_compare_and_swap_replacement() {
-        let declaration = declaration(instance(18), 1, "eighteen.localhost");
-        let (mut registry, _clock, key) = registry(Duration::ZERO, declaration);
-        let owner = principal(1);
-
-        let BeginPreparation::Started(first) = registry
-            .begin_preparation(&key, owner.clone())
-            .result
-            .expect("begin preparation")
-        else {
-            panic!("expected started preparation");
-        };
-        registry
-            .fail_preparation(&first, TerminalAttemptFailure::Internal)
-            .result
-            .expect("record terminal preparation failure");
-        assert_eq!(
-            registry
-                .begin_preparation(&key, owner.clone())
-                .result
-                .expect("replay terminal preparation failure"),
-            BeginPreparation::Terminal {
-                fence: first.fence.clone(),
-                failure: TerminalAttemptFailure::Internal,
-            }
-        );
-        assert_eq!(
-            registry
-                .begin_preparation(&key, principal(2))
-                .result
-                .expect_err("terminal slot remains owned by its exact principal"),
-            PublicationRegistryError::AcquisitionInProgress
-        );
-
-        let replacement = registry
-            .replace_terminal_preparation(&first, &owner)
-            .result
-            .expect("replace exact terminal preparation");
-        assert_eq!(replacement.generation, first.generation + 1);
-        assert_eq!(
-            registry
-                .replace_terminal_preparation(&first, &owner)
-                .result
-                .expect_err("stale replacement cannot replace its successor"),
-            PublicationRegistryError::AttemptStale
-        );
-        registry
-            .complete_preparation(&replacement)
-            .result
-            .expect("replacement preparation can complete");
-    }
-
-    #[test]
-    fn terminal_preparation_failure_keeps_its_original_deadline() {
-        let declaration = declaration(instance(21), 1, "twenty-one.localhost");
-        let (mut registry, clock, key) = registry(Duration::ZERO, declaration);
-        let owner = principal(1);
-
-        let BeginPreparation::Started(first) = registry
-            .begin_preparation(&key, owner.clone())
-            .result
-            .expect("begin preparation")
-        else {
-            panic!("expected started preparation");
-        };
-        registry
-            .fail_preparation(&first, TerminalAttemptFailure::Internal)
-            .result
-            .expect("record terminal preparation failure");
-        clock.advance(PREPARATION_TTL - Duration::from_secs(1));
-        assert_eq!(
-            registry
-                .begin_preparation(&key, owner.clone())
-                .result
-                .expect("replay before original deadline"),
-            BeginPreparation::Terminal {
-                fence: first.fence.clone(),
-                failure: TerminalAttemptFailure::Internal,
-            }
-        );
-
-        clock.advance(Duration::from_secs(1));
-        let BeginPreparation::Started(successor) = registry
-            .begin_preparation(&key, owner)
-            .result
-            .expect("original terminal deadline vacates the bounded slot")
-        else {
-            panic!("expected successor preparation");
-        };
-        assert_eq!(successor.generation, first.generation + 1);
-    }
-
-    #[test]
-    fn terminal_acquisition_replays_and_replacement_is_compare_and_swap() {
-        let declaration = declaration(instance(2), 1, "two.localhost");
-        let (mut registry, _clock, key) = registry(Duration::ZERO, declaration);
-        let owner = principal(1);
-        let attempt = begin_attempt(&mut registry, &key, &owner);
-        let origin = registry.projection(&key).expect("projection").origin;
-        let BeginAcquire::Started(fence) = registry
-            .begin_acquire(&attempt, &owner, &origin, &ListenerIdentity::Test(1))
-            .result
-            .expect("begin acquisition")
-        else {
-            panic!("expected started acquisition");
-        };
-        registry
-            .fail_acquire(&fence, TerminalAttemptFailure::EndpointUnhealthy)
-            .result
-            .expect("record terminal result");
-        assert_eq!(
-            registry
-                .begin_acquire(&attempt, &owner, &origin, &ListenerIdentity::Test(1),)
-                .result
-                .expect("terminal replay"),
-            BeginAcquire::Terminal(TerminalAttemptFailure::EndpointUnhealthy)
-        );
-
-        let replacement = registry
-            .replace_terminal_acquisition(&attempt, &owner)
-            .result
-            .expect("replace terminal attempt");
-        assert_ne!(replacement, attempt);
-        assert_eq!(
-            registry
-                .replace_terminal_acquisition(&attempt, &owner)
-                .result
-                .expect_err("stale replacement must fail"),
-            PublicationRegistryError::AttemptStale
-        );
-    }
-
-    #[test]
-    fn terminal_acquisition_replay_rejects_a_replacement_macos_listener() {
-        let declaration = declaration(instance(31), 1, "thirty-one.localhost");
-        let (mut registry, _clock, key) = registry(Duration::ZERO, declaration);
-        let owner = principal(1);
-        let attempt = begin_attempt(&mut registry, &key, &owner);
-        let origin = registry.projection(&key).expect("projection").origin;
-        let original_listener = macos_listener(1);
-        let BeginAcquire::Started(fence) = registry
-            .begin_acquire(&attempt, &owner, &origin, &original_listener)
-            .result
-            .expect("begin acquisition")
-        else {
-            panic!("expected started acquisition");
-        };
-        registry
-            .fail_acquire(&fence, TerminalAttemptFailure::EndpointUnhealthy)
-            .result
-            .expect("record terminal result");
-
-        assert_eq!(
-            registry
-                .begin_acquire(&attempt, &owner, &origin, &original_listener)
-                .result
-                .expect("exact listener replays terminal result"),
-            BeginAcquire::Terminal(TerminalAttemptFailure::EndpointUnhealthy)
-        );
-        assert_eq!(
-            registry
-                .begin_acquire(&attempt, &owner, &origin, &macos_listener(2))
-                .result
-                .expect_err("replacement listener must not inherit terminal replay"),
-            PublicationRegistryError::AttemptMismatch
-        );
-    }
-
-    #[test]
-    fn renewal_uses_commit_time_and_stale_expiry_enforces_the_current_deadline() {
+    fn renewal_uses_commit_time_and_sweep_enforces_the_current_deadline() {
         let declaration = declaration(instance(3), 1, "three.localhost");
         let (mut registry, clock, key) = registry(Duration::ZERO, declaration);
         let owner = principal(1);
@@ -7896,25 +6817,21 @@ mod tests {
         assert_eq!(renewed.schedule.expires_in, LEASE_TTL);
 
         clock.advance(Duration::from_secs(10));
-        assert!(
-            !registry
-                .expire(&first.expiry_fence)
-                .result
-                .expect("stale expiry is harmless")
-        );
+        registry
+            .sweep_deadlines()
+            .result
+            .expect("sweep before renewed deadline keeps lease live");
         assert_eq!(
             registry.projection(&key).expect("projection").state,
             PublicationState::CheckingEndpoint
         );
 
         clock.advance(Duration::from_secs(20));
-        let expired = registry.expire(&first.expiry_fence);
-        assert!(
-            expired
-                .result
-                .expect("late stale expiry retires elapsed current lease")
-        );
-        drop(expired.effects);
+        let swept = registry.sweep_deadlines();
+        swept
+            .result
+            .expect("sweep at renewed deadline retires elapsed current lease");
+        drop(swept.effects);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(
             registry.projection(&key).expect("projection").state,
@@ -7931,38 +6848,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_expiry_from_retired_lease_cannot_retire_a_successor_generation() {
-        let declaration = declaration(instance(20), 1, "twenty.localhost");
-        let (mut registry, clock, key) = registry(Duration::ZERO, declaration);
-        let owner = principal(1);
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (_first_attempt, first) = publish(&mut registry, &key, &owner, 20, &drops);
-        let released = registry.release(&first.lease, &owner);
-        released.result.expect("release first lease");
-        drop(released.effects);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-
-        let (_second_attempt, second) = publish(&mut registry, &key, &owner, 21, &drops);
-        clock.advance(LEASE_TTL);
-        assert!(
-            !registry
-                .expire(&first.expiry_fence)
-                .result
-                .expect("old lease callback is fenced from successor")
-        );
-        assert_eq!(
-            registry.projection(&key).expect("projection").state,
-            PublicationState::CheckingEndpoint
-        );
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-
-        let expired = registry.expire(&second.expiry_fence);
-        assert!(expired.result.expect("successor expiry is authoritative"));
-        drop(expired.effects);
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
     fn acquisition_replay_does_not_extend_the_deadline() {
         let declaration = declaration(instance(4), 1, "four.localhost");
         let (mut registry, clock, key) = registry(Duration::ZERO, declaration);
@@ -7971,19 +6856,16 @@ mod tests {
         let (attempt, grant) = publish(&mut registry, &key, &owner, 4, &drops);
         clock.advance(Duration::from_secs(25));
         let origin = registry.projection(&key).expect("projection").origin;
-        let BeginAcquire::Replay(replay) = registry
-            .begin_acquire(&attempt, &owner, &origin, &ListenerIdentity::Test(4))
+        let replay = registry
+            .acquire(&attempt, &owner, &origin, capability(4, &drops))
             .result
-            .expect("replay acquisition")
-        else {
-            panic!("expected acquisition replay");
-        };
+            .expect("replay acquisition");
+        assert_eq!(replay.lease, grant.lease);
         assert_eq!(replay.schedule.expires_in, Duration::from_secs(5));
         assert_eq!(replay.schedule.renew_after, Duration::ZERO);
-        assert_eq!(replay.expiry_fence, grant.expiry_fence);
 
         clock.advance(Duration::from_secs(5));
-        let expired = registry.begin_acquire(&attempt, &owner, &origin, &ListenerIdentity::Test(4));
+        let expired = registry.acquire(&attempt, &owner, &origin, capability(4, &drops));
         assert_eq!(
             expired
                 .result
@@ -7991,7 +6873,7 @@ mod tests {
             PublicationRegistryError::AttemptExpired
         );
         drop(expired.effects);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -8010,10 +6892,6 @@ mod tests {
                 .expect_err("reused pid lacks authority"),
             PublicationRegistryError::LeaseLost
         );
-        registry
-            .retire_principal(&reused_pid)
-            .result
-            .expect("stale reaper is harmless");
         assert!(registry.renew(&grant.lease, &owner).result.is_ok());
         assert_eq!(drops.load(Ordering::SeqCst), 0);
     }
@@ -8130,9 +7008,9 @@ mod tests {
         );
         assert_eq!(
             registry
-                .begin_preparation(&first_key, principal(1))
+                .begin_acquisition_attempt(&first_key, principal(1))
                 .result
-                .expect_err("missing instance cannot prepare publication"),
+                .expect_err("missing instance cannot begin publication"),
             PublicationRegistryError::InstanceMissing
         );
 
@@ -8154,7 +7032,7 @@ mod tests {
         );
         assert_eq!(
             registry
-                .begin_preparation(&added_key, principal(1))
+                .begin_acquisition_attempt(&added_key, principal(1))
                 .result
                 .expect_err("later declaration inherits missing policy"),
             PublicationRegistryError::InstanceMissing
@@ -8179,107 +7057,89 @@ mod tests {
     }
 
     #[test]
-    fn wake_retires_in_flight_attempt_and_fences_its_work_against_a_successor() {
+    fn wake_retires_in_flight_candidate_preparation_and_fences_it_against_a_successor() {
         let declaration = declaration(instance(14), 1, "fourteen.localhost");
-        let (mut registry, _clock, key) = registry(Duration::ZERO, declaration);
+        let (mut registry, _clock, _key) = registry(Duration::ZERO, declaration.clone());
         let owner = principal(1);
-        let drops = Arc::new(AtomicUsize::new(0));
-        let attempt = begin_attempt(&mut registry, &key, &owner);
-        let origin = registry.projection(&key).expect("projection").origin;
-        let BeginAcquire::Started(stale_fence) = registry
-            .begin_acquire(&attempt, &owner, &origin, &ListenerIdentity::Test(14))
+        let deadline = registry
+            .begin_candidate_preparation_deadline()
+            .result
+            .expect("begin candidate deadline");
+        let BeginCandidatePreparation::Started(stale) = registry
+            .begin_candidate_preparation(&deadline, declaration.clone(), owner.clone(), None)
             .result
             .expect("begin candidate before wake")
         else {
-            panic!("expected in-flight acquisition");
+            panic!("expected in-flight candidate preparation");
         };
 
         registry
             .wake_barrier(true)
             .result
             .expect("trustworthy wake barrier");
-        assert!(stale_fence.cancellation.is_cancelled());
+        assert!(stale.cancellation.is_cancelled());
         assert_eq!(
             registry
-                .begin_acquire(&attempt, &owner, &origin, &ListenerIdentity::Test(15),)
+                .take_candidate_preparation(&stale.fence)
                 .result
-                .expect_err("pre-wake handle must be retired"),
+                .expect_err("pre-wake candidate preparation must be retired"),
             PublicationRegistryError::AttemptStale
         );
 
-        let successor = begin_attempt(&mut registry, &key, &owner);
-        let BeginAcquire::Started(successor_fence) = registry
-            .begin_acquire(&successor, &owner, &origin, &ListenerIdentity::Test(15))
+        let BeginCandidatePreparation::Started(successor) = registry
+            .begin_candidate_preparation(&deadline, declaration, owner, None)
             .result
-            .expect("fresh attempt begins successor work")
+            .expect("fresh candidate preparation succeeds after wake")
         else {
-            panic!("expected successor acquisition");
+            panic!("expected successor candidate preparation");
         };
-        assert!(!successor_fence.cancellation.is_cancelled());
+        assert!(!successor.cancellation.is_cancelled());
         assert_eq!(
             registry
-                .commit_acquire(&stale_fence, capability(14, &drops))
+                .take_candidate_preparation(&stale.fence)
                 .result
                 .expect_err("pre-wake fence cannot become current again"),
             PublicationRegistryError::AttemptStale
         );
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(!successor_fence.cancellation.is_cancelled());
+        assert!(!successor.cancellation.is_cancelled());
         assert!(
             registry
-                .commit_acquire(&successor_fence, capability(15, &drops))
+                .take_candidate_preparation(&successor.fence)
                 .result
                 .is_ok()
         );
     }
 
     #[test]
-    fn acquisition_deadline_cancels_in_flight_work_without_touching_a_successor() {
+    fn expired_acquisition_attempt_cannot_interfere_with_a_successor() {
         let declaration = declaration(instance(23), 1, "twenty-three.localhost");
         let (mut registry, clock, key) = registry(Duration::ZERO, declaration);
         let owner = principal(1);
         let drops = Arc::new(AtomicUsize::new(0));
-        let attempt = begin_attempt(&mut registry, &key, &owner);
+        let stale_attempt = begin_attempt(&mut registry, &key, &owner);
         let origin = registry.projection(&key).expect("projection").origin;
-        let BeginAcquire::Started(stale) = registry
-            .begin_acquire(&attempt, &owner, &origin, &ListenerIdentity::Test(23))
-            .result
-            .expect("begin acquisition work")
-        else {
-            panic!("expected in-flight acquisition");
-        };
-        assert!(!stale.cancellation.is_cancelled());
 
         clock.advance(ACQUISITION_ATTEMPT_TTL);
         registry
             .snapshot(&key)
             .result
             .expect("sweep exact deadline");
-        assert!(stale.cancellation.is_cancelled());
 
         let successor_attempt = begin_attempt(&mut registry, &key, &owner);
-        let BeginAcquire::Started(successor) = registry
-            .begin_acquire(
-                &successor_attempt,
-                &owner,
-                &origin,
-                &ListenerIdentity::Test(24),
-            )
-            .result
-            .expect("begin successor acquisition")
-        else {
-            panic!("expected successor acquisition");
-        };
-        assert!(!successor.cancellation.is_cancelled());
         assert_eq!(
             registry
-                .commit_acquire(&stale, capability(23, &drops))
+                .acquire(&stale_attempt, &owner, &origin, capability(23, &drops))
                 .result
-                .expect_err("expired work cannot commit"),
-            PublicationRegistryError::AttemptStale
+                .expect_err("expired attempt cannot commit against successor"),
+            PublicationRegistryError::AttemptMismatch
         );
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(!successor.cancellation.is_cancelled());
+        assert!(
+            registry
+                .acquire(&successor_attempt, &owner, &origin, capability(24, &drops))
+                .result
+                .is_ok()
+        );
     }
 
     #[test]
@@ -8306,7 +7166,7 @@ mod tests {
         clock.fail();
         assert_eq!(
             registry
-                .begin_preparation(&key, owner)
+                .begin_acquisition_attempt(&key, owner)
                 .result
                 .expect_err("clock failure fails closed"),
             PublicationRegistryError::ClockUnavailable
@@ -8662,7 +7522,7 @@ mod tests {
 
         assert_eq!(
             registry
-                .begin_acquire(&acquisition, &owner, &origin, &ListenerIdentity::Test(1),)
+                .acquire(&acquisition, &owner, &origin, capability(1, &drops))
                 .result
                 .expect_err("acquisition replay is superseded"),
             PublicationRegistryError::BindingReplaced

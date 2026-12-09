@@ -4661,7 +4661,7 @@ async fn shutdown_retains_failed_controllers_and_listener_ownership_until_retry(
         service.runtime_state = ServiceRuntime::Controller(controller.clone());
         let key = ServiceKey::new(instance_id, name);
         manager.services.lock().await.insert(key.clone(), service);
-        manager.publisher.listener_runtimes().lock().await.insert(
+        manager.services.listener_runtimes().lock().await.insert(
             key,
             ServiceListenerRuntime {
                 bindings: ServiceRuntimeBindings::default(),
@@ -4709,7 +4709,7 @@ async fn shutdown_retains_failed_controllers_and_listener_ownership_until_retry(
         assert!(Arc::ptr_eq(controller, &retained));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
-    assert_eq!(manager.publisher.listener_runtimes().lock().await.len(), 2);
+    assert_eq!(manager.services.listener_runtimes().lock().await.len(), 2);
     assert!(
         manager
             .get_service_controller("shutdown-retry:completed")
@@ -4722,14 +4722,7 @@ async fn shutdown_retains_failed_controllers_and_listener_ownership_until_retry(
         assert!(manager.get_service_controller(display).await.is_none());
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
-    assert!(
-        manager
-            .publisher
-            .listener_runtimes()
-            .lock()
-            .await
-            .is_empty()
-    );
+    assert!(manager.services.listener_runtimes().lock().await.is_empty());
 }
 
 #[tokio::test]

@@ -4,25 +4,21 @@ use super::lifecycle_transactions::LifecycleTargetResolution;
 use super::publication_store::CompleteHostSetSyncFailure;
 #[cfg(test)]
 use super::test_hooks::{HookPoint, TestCounter};
-use crate::port_allocator::PortGuard;
 use crate::publication::{
     PublisherAuthority, PublisherCandidateAcquisitionPreparation, PublisherPreparationDeadline,
     PublisherPreparationWaiter, PublisherPrincipal, RetainedListenerCapability,
 };
 use anyhow::{Context, Result};
 use locald_core::config::LocaldConfig;
-use locald_core::config::ServiceConfig;
 use locald_core::ipc::Event;
 use locald_core::ipc::PublicationState;
 use locald_core::registry::Registry;
-use locald_core::service::ListenerName;
-use locald_core::service::{ServiceKey, ServiceName, ServiceRuntimeBindings};
+use locald_core::service::{ServiceKey, ServiceName};
 use locald_core::{
     DomainClaim, DomainError, DomainPattern, DomainTarget, ProjectInstanceId,
     PublishedHttpHealthPolicy, PublishedServiceAdmission, SemanticOrigin,
 };
 use locald_publisher_protocol as publisher_protocol;
-use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
@@ -31,15 +27,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, watch};
-use tracing::{info, warn};
 
 pub(super) const MAX_PUBLISHER_BEGIN_OPERATIONS: usize = 256;
-
-#[derive(Debug)]
-pub(super) struct ServiceListenerRuntime {
-    pub(super) bindings: ServiceRuntimeBindings,
-    pub(super) guards: Vec<PortGuard>,
-}
 
 pub(super) type PublisherBeginCompletion =
     Result<publisher_protocol::BeginAcquisitionResult, publisher_protocol::ProtocolError>;
@@ -303,14 +292,12 @@ pub(super) struct PublisherAcquisitionOperation {
 }
 
 /// Owns daemon-lifetime publisher endpoint authority, in-flight acquisition
-/// coordination, publisher transition locking, and per-service sticky listener
-/// port bindings.
+/// coordination, and publisher transition locking.
 #[derive(Clone, Debug)]
 pub(super) struct PublisherRuntime {
     authority: PublisherAuthority,
     begin_operations: PublisherBeginOperations,
     transition_lock: Arc<Mutex<()>>,
-    listener_runtimes: Arc<Mutex<HashMap<ServiceKey, ServiceListenerRuntime>>>,
 }
 
 impl PublisherRuntime {
@@ -319,7 +306,6 @@ impl PublisherRuntime {
             authority,
             begin_operations: PublisherBeginOperations::new(),
             transition_lock: Arc::new(Mutex::new(())),
-            listener_runtimes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -337,22 +323,6 @@ impl PublisherRuntime {
 
     pub(super) const fn transition_lock(&self) -> &Arc<Mutex<()>> {
         &self.transition_lock
-    }
-
-    pub(super) const fn listener_runtimes(
-        &self,
-    ) -> &Arc<Mutex<HashMap<ServiceKey, ServiceListenerRuntime>>> {
-        &self.listener_runtimes
-    }
-
-    pub(super) async fn release_listener_guards(&self, key: &ServiceKey) {
-        if let Some(runtime) = self.listener_runtimes.lock().await.get_mut(key) {
-            runtime.guards.clear();
-        }
-    }
-
-    pub(super) async fn remove_listener_runtime(&self, key: &ServiceKey) {
-        self.listener_runtimes.lock().await.remove(key);
     }
 
     pub(super) async fn wait_for_begin(
@@ -810,65 +780,6 @@ impl PublisherRuntime {
 }
 
 impl ProcessManager {
-    pub(super) async fn allocate_listener_runtime(
-        &self,
-        key: &ServiceKey,
-        service_config: &ServiceConfig,
-        primary_port: Option<u16>,
-        display_name: &str,
-    ) -> Result<ServiceListenerRuntime> {
-        let previous = self
-            .publisher
-            .listener_runtimes()
-            .lock()
-            .await
-            .get(key)
-            .map_or_else(BTreeMap::new, |runtime| {
-                runtime.bindings.listeners().clone()
-            });
-        let mut listeners = BTreeMap::new();
-        let mut guards = Vec::with_capacity(service_config.listeners().len());
-
-        for configured_name in service_config.listeners() {
-            let name = ListenerName::new(configured_name.clone());
-            let guard = if let Some(sticky_port) = previous.get(&name) {
-                if let Some(guard) = self.port_allocator.try_allocate_specific(*sticky_port) {
-                    info!(
-                        "Reusing listener {configured_name} port {sticky_port} for service {display_name}"
-                    );
-                    guard
-                } else {
-                    warn!(
-                        "Listener {configured_name} sticky port {sticky_port} for service {display_name} is taken, assigning a new port"
-                    );
-                    self.port_allocator.allocate()?
-                }
-            } else {
-                self.port_allocator.allocate()?
-            };
-            anyhow::ensure!(
-                Some(guard.port()) != primary_port,
-                "listener `{configured_name}` for service `{display_name}` collided with its primary port"
-            );
-            let port = guard.port();
-            listeners.insert(name, port);
-            guards.push(guard);
-        }
-
-        Ok(ServiceListenerRuntime {
-            bindings: ServiceRuntimeBindings::new(primary_port, listeners),
-            guards,
-        })
-    }
-
-    pub(super) async fn release_listener_guards(&self, key: &ServiceKey) {
-        self.publisher.release_listener_guards(key).await;
-    }
-
-    pub(super) async fn remove_listener_runtime(&self, key: &ServiceKey) {
-        self.publisher.remove_listener_runtime(key).await;
-    }
-
     pub(super) async fn publish_publisher_pause_transition(
         &self,
         instance_id: ProjectInstanceId,

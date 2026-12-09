@@ -4,12 +4,9 @@
 #![allow(clippy::redundant_pub_crate)] // This sibling-only adapter is intentionally crate-internal.
 
 use crate::manager::ProcessManager;
-use crate::publication::{
-    ListenerIdentity, PublisherPrincipal, PublisherProcessBirth, RetainedListenerCapability,
-};
+use crate::publication::{PublisherPrincipal, RetainedListenerCapability};
 use crate::publisher_transport::{
-    PublisherListenerIdentity, PublisherProcessBirthEvidence, PublisherRequestContext,
-    PublisherRequestHandler, PublisherSocketError,
+    PublisherRequestContext, PublisherRequestHandler, PublisherSocketError,
 };
 use async_trait::async_trait;
 use locald_publisher_protocol as protocol;
@@ -26,62 +23,19 @@ impl PublisherDispatcher {
     }
 
     fn principal(context: &PublisherRequestContext) -> PublisherPrincipal {
-        let observed = context.principal();
-        let birth = match observed.birth() {
-            #[cfg(target_os = "macos")]
-            PublisherProcessBirthEvidence::MacOs { process_id_version } => {
-                PublisherProcessBirth::MacOs {
-                    process_id_version: *process_id_version,
-                }
-            }
-            #[cfg(target_os = "linux")]
-            PublisherProcessBirthEvidence::Linux {
-                boot_id,
-                start_ticks,
-            } => PublisherProcessBirth::Linux {
-                boot_id: boot_id.clone(),
-                start_ticks: *start_ticks,
-            },
-        };
-        PublisherPrincipal::new(observed.uid(), observed.pid(), birth)
+        context.principal().clone()
     }
 
     fn take_listener(
         context: &mut PublisherRequestContext,
     ) -> Result<RetainedListenerCapability, protocol::ProtocolError> {
-        let listener = context.take_listener().ok_or_else(|| {
+        context.take_listener().ok_or_else(|| {
             protocol::ProtocolError::new(
                 protocol::StableErrorCode::ListenerMissing,
                 "this publication operation requires exactly one listener capability",
                 None,
             )
-        })?;
-        let (identity, guard) = listener.into_parts();
-        let identity = match identity {
-            #[cfg(target_os = "macos")]
-            PublisherListenerIdentity::MacOsIpv4 {
-                address,
-                port,
-                pcb_generation,
-            } => ListenerIdentity::MacOsIpv4 {
-                address,
-                port,
-                pcb_generation,
-            },
-            #[cfg(target_os = "linux")]
-            PublisherListenerIdentity::LinuxIpv4 {
-                address,
-                port,
-                socket_cookie,
-                network_namespace_cookie,
-            } => ListenerIdentity::LinuxIpv4 {
-                address,
-                port,
-                socket_cookie,
-                network_namespace_cookie,
-            },
-        };
-        Ok(RetainedListenerCapability::new(identity, guard))
+        })
     }
 
     fn success<T: serde::Serialize>(

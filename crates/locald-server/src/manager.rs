@@ -42,11 +42,13 @@ use publisher_runtime::PublisherRuntime;
 #[cfg(test)]
 use publisher_runtime::{
     PublisherBeginAdmission, PublisherBeginCompletion, PublisherBeginOperations,
-    PublisherBeginRequest, ServiceListenerRuntime,
+    PublisherBeginRequest,
 };
 use service_projection::{ServiceStatusListSnapshot, domain_target_remains_compatible};
 #[cfg(test)]
 use service_reconcile::{ConfigTransitionPlan, PrepublicationStopOptions};
+#[cfg(test)]
+use service_runtime::ServiceListenerRuntime;
 use service_runtime::ServiceTable;
 #[cfg(test)]
 use test_hooks::{ConfigPublicationHook, HookPoint, TestCounter, TestHooks};
@@ -78,9 +80,7 @@ use crate::lifecycle_transaction::{
 };
 use crate::port_allocator::PortAllocator;
 #[cfg(test)]
-use crate::publication::{
-    PublisherAcquisitionPreparation, PublisherPrincipal, RetainedListenerCapability,
-};
+use crate::publication::{PublisherPrincipal, RetainedListenerCapability};
 use crate::runtime::Runtime;
 use crate::state::StateManager;
 use anyhow::{Context, Result};

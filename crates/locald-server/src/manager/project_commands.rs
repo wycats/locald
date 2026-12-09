@@ -990,7 +990,7 @@ impl ProcessManager {
             services.retain(|_, service| service.instance_id != instance_id);
             self.retire_log_buffers_for_instance(instance_id);
             drop(services);
-            self.publisher
+            self.services
                 .listener_runtimes()
                 .lock()
                 .await
@@ -1022,7 +1022,7 @@ impl ProcessManager {
             };
             self.retire_config_reload_paths(retired_paths, retired_instances)
                 .await;
-            self.publisher
+            self.services
                 .listener_runtimes()
                 .lock()
                 .await
