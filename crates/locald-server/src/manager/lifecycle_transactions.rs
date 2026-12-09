@@ -1,4 +1,4 @@
-use super::availability_runtime::{AvailabilityManagementState, AvailabilityRetryMode};
+use super::availability_runtime::AvailabilityManagementState;
 use super::config_apply::ConfigPhysicalIdentity;
 use super::publication_store::{
     CatalogPublicationOutcome, PublicationGuard, catalog_publication_outcome,
@@ -19,8 +19,8 @@ use locald_core::attachments::{
 use locald_core::ipc::{BootEvent, EnsureProjectResult};
 use locald_core::registry::Registry;
 use locald_core::{
-    AvailabilityBatch, AvailabilityBatchOperation, AvailabilityError, ConvergenceDecision,
-    DemandKey, ProjectAvailability, ProjectDiscovery, ProjectInstanceId, availability_path,
+    AvailabilityBatch, AvailabilityBatchOperation, AvailabilityError, DemandKey,
+    ProjectAvailability, ProjectDiscovery, ProjectInstanceId, availability_path,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -134,12 +134,6 @@ pub(super) struct CataloguedStartRequest {
     pub(super) trusted_launch_path: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum AttachmentDemandActivity {
-    Compatibility,
-    SemanticEnsure,
-}
-
 impl ProcessManager {
     /// Stop an unresolved legacy project before retiring its last durable
     /// compatibility owner.
@@ -186,8 +180,11 @@ impl ProcessManager {
                 && transaction.availability().is_empty(),
             "unresolved owner cleanup requires an attachment-only lifecycle mutation"
         );
-        let intended_project = transaction.attachments().target().project(&project_path);
-        let mut intended_only = transaction.attachments().base().clone();
+        let attachments = transaction
+            .attachments()
+            .context("unresolved owner cleanup requires attachment images")?;
+        let intended_project = attachments.target().project(&project_path);
+        let mut intended_only = attachments.base().clone();
         intended_only.replace_project(
             &project_path,
             intended_project.attachments.clone(),
@@ -199,7 +196,7 @@ impl ProcessManager {
             intended_only.clear_instance_owner(&project_path);
         }
         anyhow::ensure!(
-            intended_only == *transaction.attachments().target(),
+            intended_only == *attachments.target(),
             "unresolved owner cleanup may mutate only its exact project compatibility projection"
         );
 
@@ -221,7 +218,10 @@ impl ProcessManager {
             transaction.effective_at(),
             Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
             Vec::new(),
-            AttachmentTransactionImages::new(attachment_base, attachment_target),
+            Some(AttachmentTransactionImages::new(
+                attachment_base,
+                attachment_target,
+            )),
         )?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &rebased)
             .await
@@ -583,8 +583,7 @@ impl ProcessManager {
         &self,
         mut target: CataloguedLifecycleTarget,
         availability_batch: &AvailabilityBatch,
-        attachment_base: AttachmentStoreSnapshot,
-        mut attachment_target: AttachmentStoreSnapshot,
+        attachments: Option<AttachmentTransactionImages>,
     ) -> Result<LifecycleTransaction> {
         let retires = availability_batch
             .operations()
@@ -598,12 +597,12 @@ impl ProcessManager {
                     .await?,
             )
         };
-        let effective_batch = if retires
+        let (effective_batch, transaction_attachments) = if retires
             || matches!(
                 availability_state,
                 Some(AvailabilityManagementState::Managed)
             ) {
-            availability_batch.clone()
+            (availability_batch.clone(), attachments)
         } else {
             debug_assert!(matches!(
                 availability_state,
@@ -622,6 +621,14 @@ impl ProcessManager {
                     .instances
                     .get(&target.instance_id)
                     .is_some_and(|record| record.pinned);
+            let explicit_attachments = attachments.is_some();
+            let (attachment_base, mut attachment_target) = match attachments {
+                Some(images) => (images.base().clone(), images.target().clone()),
+                None => {
+                    let snapshot = self.attachments.snapshot().await;
+                    (snapshot.clone(), snapshot)
+                }
+            };
             let mut evidence = Self::compatibility_evidence_for_target(
                 &attachment_target,
                 &target,
@@ -664,7 +671,10 @@ impl ProcessManager {
             if let Some(record) = target.catalog_target.instances.get_mut(&target.instance_id) {
                 record.pinned = final_always_on;
             }
-            combined
+            let transaction_attachments = (explicit_attachments
+                || attachment_target != attachment_base)
+                .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target));
+            (combined, transaction_attachments)
         };
         let mut availability = self.availability.load(target.instance_id).await?;
         let prepared = availability.prepare_batch(&effective_batch).await?;
@@ -676,7 +686,7 @@ impl ProcessManager {
                 target.catalog_target,
             )?),
             vec![prepared],
-            AttachmentTransactionImages::new(attachment_base, attachment_target),
+            transaction_attachments,
         )?)
     }
 
@@ -723,14 +733,7 @@ impl ProcessManager {
         project_path: PathBuf,
         source: AttachmentSource,
     ) -> Result<()> {
-        Box::pin(self.project_attach_with_convergence(
-            project_path,
-            source,
-            true,
-            AttachmentDemandActivity::Compatibility,
-        ))
-        .await
-        .map(drop)
+        Box::pin(self.project_attach_with_convergence(project_path, source, true)).await
     }
 
     pub(crate) async fn project_attach_from_ipc(
@@ -745,10 +748,8 @@ impl ProcessManager {
             project_path,
             source,
             converge_after_publication,
-            AttachmentDemandActivity::Compatibility,
         ))
         .await
-        .map(drop)
     }
 
     pub(crate) async fn editor_ensure_project(
@@ -756,16 +757,8 @@ impl ProcessManager {
         project_path: PathBuf,
         editor: &EditorSession,
     ) -> Result<EnsureProjectResult> {
-        let project_path = Self::normalize_ensure_project_root(project_path).await?;
-        self.wait_for_https_proxy_listener().await?;
-        Box::pin(self.project_attach_with_convergence(
-            project_path,
-            editor.attachment_source(),
-            true,
-            AttachmentDemandActivity::SemanticEnsure,
-        ))
-        .await?
-        .context("semantic editor ensure completed without a readiness result")
+        let demand = editor.demand_key()?;
+        self.ensure_project(project_path, demand).await
     }
 
     pub(crate) async fn editor_renew_project(
@@ -774,73 +767,9 @@ impl ProcessManager {
         editor: &EditorSession,
     ) -> Result<bool> {
         let project_path = Self::normalize_ensure_project_root(project_path.to_path_buf()).await?;
-        let source = editor.attachment_source();
-        let demand = availability_demand_for_attachment_source(&source)?
-            .context("VS Code editor session did not produce an availability demand")?;
-        self.run_admitted_availability_transition(|| async {
-            self.ensure_accepting_lifecycle_requests()?;
-            let transition_guard = self.attachments.lock_transition().await;
-            self.ensure_accepting_lifecycle_requests()?;
-            let initial_target = self
-                .resolve_lifecycle_target(&project_path)
-                .await?
-                .into_catalogued()
-                .context("VS Code editor project is not registered in the identity catalog")?;
-            let expected_instance = initial_target.instance_id;
-            let publication_guard = self.publication.lock().await;
-            self.ensure_lifecycle_publication_available()?;
-            let target = self
-                .resolve_lifecycle_target(&project_path)
-                .await?
-                .into_catalogued()
-                .context("VS Code editor project is not registered in the identity catalog")?;
-            anyhow::ensure!(
-                target.instance_id == expected_instance,
-                "project identity changed during editor heartbeat publication"
-            );
-
-            let effective_at = self.availability.now();
-            let mut availability = self.availability.load(expected_instance).await?;
-            let renews_live_owner = availability
-                .snapshot()
-                .await?
-                .live_demands_at(effective_at)
-                .any(|lease| lease.key() == &demand);
-            let attachment_base = self.attachments.snapshot().await;
-            let mut attachment_target = attachment_base.clone();
-            if renews_live_owner {
-                let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
-                let mut refreshed = false;
-                for path in lifecycle_paths {
-                    if Self::attachment_path_is_owned_by_target(&attachment_base, &target, &path) {
-                        refreshed |=
-                            attachment_target.refresh_attachment(&path, &source, effective_at);
-                    }
-                }
-                anyhow::ensure!(
-                    refreshed,
-                    "live VS Code window demand has no matching compatibility owner"
-                );
-            }
-            let batch = AvailabilityBatch::new(effective_at)
-                .with_operation(AvailabilityBatchOperation::RenewDemand(demand));
-            let transaction = self
-                .prepare_project_lifecycle_transaction(
-                    target,
-                    &batch,
-                    attachment_base,
-                    attachment_target,
-                )
-                .await?;
-            self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-                .await?;
-            drop(publication_guard);
-            drop(transition_guard);
-            self.converge_managed_instance_automatic(expected_instance, None, false, false)
-                .await?;
-            Ok(renews_live_owner)
-        })
-        .await
+        let demand = editor.demand_key()?;
+        self.project_renew_availability(&project_path, &demand)
+            .await
     }
 
     pub(crate) async fn editor_release_project(
@@ -849,7 +778,9 @@ impl ProcessManager {
         editor: &EditorSession,
     ) -> Result<()> {
         let project_path = Self::normalize_ensure_project_root(project_path).await?;
-        Box::pin(self.project_detach(project_path, Some(editor.attachment_source()))).await
+        let demand = editor.demand_key()?;
+        self.project_release_availability(&project_path, &demand)
+            .await
     }
 
     #[allow(clippy::significant_drop_tightening)]
@@ -858,15 +789,14 @@ impl ProcessManager {
         project_path: PathBuf,
         source: AttachmentSource,
         converge_after_publication: bool,
-        activity: AttachmentDemandActivity,
-    ) -> Result<Option<EnsureProjectResult>> {
+    ) -> Result<()> {
         anyhow::ensure!(
             !matches!(&source, AttachmentSource::Runtime),
             "Runtime attachment evidence is accepted only from persisted legacy state"
         );
         if matches!(&source, AttachmentSource::Pin) {
             self.registry_set_always_on(&project_path, true).await?;
-            return Ok(None);
+            return Ok(());
         }
         self.ensure_accepting_lifecycle_requests()?;
         let demand = availability_demand_for_attachment_source(&source)?
@@ -955,8 +885,7 @@ impl ProcessManager {
                 include_deferred,
             )?
             .contains(&demand);
-            let clears_compatibility_pause =
-                !renews_existing_owner || activity == AttachmentDemandActivity::SemanticEnsure;
+            let clears_compatibility_pause = !renews_existing_owner;
             for path in &lifecycle_paths {
                 if Self::attachment_path_is_owned_by_target(&reaped, &target, path)
                     || (include_deferred
@@ -995,7 +924,7 @@ impl ProcessManager {
         for removed in before_demands.difference(&after_demands) {
             batch.push(AvailabilityBatchOperation::ReleaseDemand(removed.clone()));
         }
-        if renews_existing_owner && activity == AttachmentDemandActivity::Compatibility {
+        if renews_existing_owner {
             // Legacy ProjectAttach is also used automatically after VS Code
             // rediscovers a daemon. Keep an established owner passive so that
             // recovery cannot cross a user pause. a.3.5 splits semantic editor
@@ -1011,8 +940,10 @@ impl ProcessManager {
             .prepare_project_lifecycle_transaction(
                 target,
                 &batch,
-                attachment_base,
-                attachment_target,
+                Some(AttachmentTransactionImages::new(
+                    attachment_base,
+                    attachment_target,
+                )),
             )
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
@@ -1041,41 +972,7 @@ impl ProcessManager {
             if let AttachmentSource::CLI { pid } = source {
                 self.converge_legacy_cli_after_process_exit(instance_id, pid);
             }
-            return Ok(None);
-        }
-        if activity == AttachmentDemandActivity::SemanticEnsure {
-            let coordinator = self.availability.coordinator(instance_id).await;
-            let _runtime_guard = coordinator.runtime.lock().await;
-            self.availability
-                .clear_service_stop_suppressions(instance_id)
-                .await;
-            let outcome = self
-                .converge_managed_instance_outcome_locked(
-                    instance_id,
-                    None,
-                    false,
-                    true,
-                    SERVICE_READINESS_TIMEOUT,
-                    AvailabilityRetryMode::Explicit,
-                )
-                .await?;
-            if !matches!(outcome.decision, ConvergenceDecision::EnsureUp) {
-                return Err(Self::availability_start_superseded(
-                    instance_id,
-                    outcome.decision,
-                    &outcome.availability,
-                    self.availability.now(),
-                )
-                .into());
-            }
-            self.sync_hosts()
-                .await
-                .context("failed to synchronize editor project domain claims")?;
-            let result = self.ensure_project_result(instance_id).await?;
-            let _publication_guard = self.publication.lock().await;
-            self.availability_authorizes_start_locked(instance_id)
-                .await?;
-            return Ok(Some(result));
+            return Ok(());
         }
         if renews_existing_owner {
             self.converge_managed_instance_automatic(instance_id, None, false, false)
@@ -1095,7 +992,7 @@ impl ProcessManager {
             )
             .await?;
         }
-        Ok(None)
+        Ok(())
     }
 
     #[allow(clippy::significant_drop_tightening)]
@@ -1191,8 +1088,10 @@ impl ProcessManager {
             self.prepare_project_lifecycle_transaction(
                 target,
                 &batch,
-                attachment_base,
-                attachment_target,
+                Some(AttachmentTransactionImages::new(
+                    attachment_base,
+                    attachment_target,
+                )),
             )
             .await?
         } else {
@@ -1202,7 +1101,10 @@ impl ProcessManager {
                 effective_at,
                 Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
                 Vec::new(),
-                AttachmentTransactionImages::new(attachment_base, attachment_target),
+                Some(AttachmentTransactionImages::new(
+                    attachment_base,
+                    attachment_target,
+                )),
             )?
         };
         if stop_unresolved_legacy {
@@ -1362,8 +1264,8 @@ impl ProcessManager {
             self.prepare_project_lifecycle_transaction(
                 target,
                 &batch,
-                attachment_base,
-                attachment_target,
+                (attachment_base != attachment_target)
+                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
             )
             .await?
         } else {
@@ -1373,7 +1275,10 @@ impl ProcessManager {
                 effective_at,
                 Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
                 Vec::new(),
-                AttachmentTransactionImages::new(attachment_base, attachment_target),
+                Some(AttachmentTransactionImages::new(
+                    attachment_base,
+                    attachment_target,
+                )),
             )?
         };
         if stop_unresolved_legacy {
@@ -1480,8 +1385,8 @@ impl ProcessManager {
             .prepare_project_lifecycle_transaction(
                 target,
                 &batch,
-                attachment_base,
-                attachment_target,
+                (attachment_base != attachment_target)
+                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
             )
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
@@ -1543,8 +1448,10 @@ impl ProcessManager {
             .prepare_project_lifecycle_transaction(
                 target,
                 &batch,
-                attachment_base,
-                attachment_target,
+                Some(AttachmentTransactionImages::new(
+                    attachment_base,
+                    attachment_target,
+                )),
             )
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
@@ -1809,7 +1716,10 @@ impl ProcessManager {
             effective_at,
             Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
             prepared_availability,
-            AttachmentTransactionImages::new(attachment_base, attachment_target),
+            Some(AttachmentTransactionImages::new(
+                attachment_base,
+                attachment_target,
+            )),
         )?;
         self.create_and_apply_lifecycle_transaction_locked(publication_guard, &transaction)
             .await?;
@@ -1943,16 +1853,17 @@ impl ProcessManager {
         }
 
         if phase == LifecycleTransactionPhase::AvailabilityPublished {
-            let images = transaction.attachments();
-            let mut attachments = self.attachments.lock().await;
-            let current = attachments.snapshot();
-            anyhow::ensure!(
-                current == *images.base() || current == *images.target(),
-                "lifecycle transaction {id} attachment base no longer matches authoritative state"
-            );
-            attachments
-                .replace_snapshot(images.target().clone())
-                .await?;
+            if let Some(images) = transaction.attachments() {
+                let mut attachments = self.attachments.lock().await;
+                let current = attachments.snapshot();
+                anyhow::ensure!(
+                    current == *images.base() || current == *images.target(),
+                    "lifecycle transaction {id} attachment base no longer matches authoritative state"
+                );
+                attachments
+                    .replace_snapshot(images.target().clone())
+                    .await?;
+            }
             self.publication.lifecycle_journal()
                 .advance(
                     id,
@@ -2021,10 +1932,12 @@ impl ProcessManager {
                 );
             }
         }
-        if phase.requires_compatibility_target() {
+        if phase.requires_compatibility_target()
+            && let Some(images) = transaction.attachments()
+        {
             let current = self.attachments.snapshot().await;
             anyhow::ensure!(
-                current == *transaction.attachments().target(),
+                current == *images.target(),
                 "lifecycle transaction {} is at phase {phase:?}, but its compatibility target is not authoritative",
                 transaction.id()
             );
@@ -2364,8 +2277,8 @@ impl ProcessManager {
             .prepare_project_lifecycle_transaction(
                 *target,
                 &batch,
-                attachment_base,
-                attachment_target,
+                (attachment_base != attachment_target)
+                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
             )
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)

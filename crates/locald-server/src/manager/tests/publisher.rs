@@ -926,7 +926,6 @@ async fn catalog_published_replay_requires_the_catalog_target() {
         .get_mut(&instance_id)
         .expect("catalogued replay instance")
         .pinned = true;
-    let attachments = manager.attachments.lock().await.snapshot();
     let transaction = LifecycleTransaction::new(
         LifecycleTransactionKind::LifecycleMutation,
         SystemTime::now(),
@@ -935,7 +934,7 @@ async fn catalog_published_replay_requires_the_catalog_target() {
                 .expect("prepare catalog replay images"),
         ),
         Vec::new(),
-        AttachmentTransactionImages::new(attachments.clone(), attachments),
+        None,
     )
     .expect("prepare catalog replay transaction");
     let replay = journal_transaction_at_phase(
@@ -983,7 +982,6 @@ async fn availability_published_replay_requires_every_availability_target() {
         )
         .await
         .expect("prepare availability replay target");
-    let attachments = manager.attachments.lock().await.snapshot();
     let transaction = LifecycleTransaction::new(
         LifecycleTransactionKind::LifecycleMutation,
         prepared.batch().effective_at(),
@@ -992,7 +990,7 @@ async fn availability_published_replay_requires_every_availability_target() {
                 .expect("prepare stable catalog images"),
         ),
         vec![prepared],
-        AttachmentTransactionImages::new(attachments.clone(), attachments),
+        None,
     )
     .expect("prepare availability replay transaction");
     let replay = journal_transaction_at_phase(

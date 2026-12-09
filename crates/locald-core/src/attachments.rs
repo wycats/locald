@@ -11,7 +11,7 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-use crate::{MANUAL_DEMAND_TTL, ProjectInstanceId, VSCODE_DEMAND_TTL};
+use crate::{DemandKey, MANUAL_DEMAND_TTL, ProjectInstanceId, VSCODE_DEMAND_TTL};
 
 const LEGACY_EDITOR_MIGRATION_TTL: Duration = Duration::from_mins(30);
 const MAX_EDITOR_WINDOW_ID_BYTES: usize = 256;
@@ -82,17 +82,10 @@ impl EditorSession {
         self.host_pid
     }
 
-    #[must_use]
-    pub fn attachment_source(&self) -> AttachmentSource {
-        AttachmentSource::Editor {
-            name: "vscode".to_owned(),
-            id: self.window_id.clone(),
-            // The host PID authenticates each adapter request, but heartbeat
-            // renewal is the authority for semantic editor liveness. Keeping
-            // the PID out of durable compatibility state prevents the legacy
-            // process revalidator from extending a missed heartbeat.
-            pid: None,
-        }
+    pub fn demand_key(&self) -> Result<DemandKey> {
+        self.validate()?;
+        DemandKey::vs_code_window(&self.window_id)
+            .map_err(|error| anyhow::anyhow!("invalid VS Code window demand: {error}"))
     }
 }
 
@@ -2776,12 +2769,8 @@ mod tests {
         assert_eq!(session.window_id(), "window-session");
         assert_eq!(session.host_pid(), 42);
         assert_eq!(
-            session.attachment_source(),
-            AttachmentSource::Editor {
-                name: "vscode".to_owned(),
-                id: "window-session".to_owned(),
-                pid: None,
-            }
+            session.demand_key().expect("derive VS Code window demand"),
+            DemandKey::vs_code_window("window-session").expect("construct expected demand")
         );
 
         assert!(EditorSession::new(String::new(), 42).is_err());

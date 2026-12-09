@@ -289,14 +289,8 @@ impl ProcessManager {
                 // Discovery reactivates a catalogued instance in the target
                 // image. Publish that reactivation and the new demand through
                 // one replayable transaction before runtime convergence.
-                let attachment_snapshot = self.attachments.snapshot().await;
                 let transaction = self
-                    .prepare_project_lifecycle_transaction(
-                        target,
-                        &batch,
-                        attachment_snapshot.clone(),
-                        attachment_snapshot,
-                    )
+                    .prepare_project_lifecycle_transaction(target, &batch, None)
                     .await?;
                 self.create_and_apply_lifecycle_transaction_locked(
                     &publication_guard,
@@ -711,6 +705,36 @@ impl ProcessManager {
         .await
     }
 
+    /// Release one semantic availability demand and converge the runtime.
+    pub async fn project_release_availability(
+        &self,
+        project_path: &Path,
+        demand: &DemandKey,
+    ) -> Result<()> {
+        let Some((instance_id, _)) = self.availability_instance_for_path(project_path).await else {
+            return Ok(());
+        };
+        self.run_admitted_availability_transition(|| async {
+            self.ensure_accepting_lifecycle_requests()?;
+            let publication_guard = self.publication.lock().await;
+            self.ensure_lifecycle_publication_available()?;
+            if !self.availability.record_exists(instance_id).await? {
+                return Ok(());
+            }
+            let mut availability = self.availability.load(instance_id).await?;
+            let (_, durability_error) = AvailabilityRuntime::capture_availability_publication(
+                availability.release_demand(demand).await,
+            )?;
+            drop(publication_guard);
+            let convergence = self
+                .converge_managed_instance_automatic(instance_id, None, false, false)
+                .await;
+            AvailabilityRuntime::surface_availability_durability(convergence, durability_error)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Enable or disable durable Always On policy and converge the runtime.
     pub async fn project_set_always_on(&self, project_path: &Path, enabled: bool) -> Result<()> {
         self.run_admitted_availability_transition(|| async {
@@ -864,8 +888,8 @@ impl ProcessManager {
             self.prepare_project_lifecycle_transaction(
                 target,
                 &batch,
-                attachment_base,
-                attachment_target,
+                (attachment_base != attachment_target)
+                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
             )
             .await?
         } else {
@@ -887,7 +911,8 @@ impl ProcessManager {
                 effective_at,
                 Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
                 Vec::new(),
-                AttachmentTransactionImages::new(attachment_base, attachment_target),
+                (attachment_base != attachment_target)
+                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
             )?
         };
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
@@ -1678,7 +1703,9 @@ impl ProcessManager {
                     self.availability.now(),
                     Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
                     Vec::new(),
-                    AttachmentTransactionImages::new(attachment_base, attachment_target),
+                    (attachment_base != attachment_target).then(|| {
+                        AttachmentTransactionImages::new(attachment_base, attachment_target)
+                    }),
                 )?;
                 self.create_and_apply_lifecycle_transaction_locked(
                     &publication_guard,
@@ -1762,8 +1789,9 @@ impl ProcessManager {
                 .prepare_project_lifecycle_transaction(
                     target,
                     &batch,
-                    attachment_base,
-                    attachment_target,
+                    (attachment_base != attachment_target).then(|| {
+                        AttachmentTransactionImages::new(attachment_base, attachment_target)
+                    }),
                 )
                 .await?;
             self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
@@ -1939,7 +1967,8 @@ impl ProcessManager {
             effective_at,
             Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
             prepared_availability,
-            AttachmentTransactionImages::new(attachment_base, attachment_target),
+            (attachment_base != attachment_target)
+                .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
         )?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;

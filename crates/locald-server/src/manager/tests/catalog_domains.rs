@@ -891,7 +891,6 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
             .await
             .expect("establish completed migration marker");
 
-        let attachment_snapshot = attachments.lock().await.snapshot();
         let lifecycle = LifecycleTransaction::new(
             LifecycleTransactionKind::LifecycleMutation,
             SystemTime::now(),
@@ -900,7 +899,7 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
                     .expect("build paired lifecycle catalog images"),
             ),
             Vec::new(),
-            AttachmentTransactionImages::new(attachment_snapshot.clone(), attachment_snapshot),
+            None,
         )
         .expect("build paired outer lifecycle transaction");
         manager
@@ -1517,7 +1516,10 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
                 .expect("prepare cold v1 catalog images"),
         ),
         vec![prepared],
-        AttachmentTransactionImages::new(attachments.clone(), attachments),
+        Some(AttachmentTransactionImages::new(
+            attachments.clone(),
+            attachments,
+        )),
     )
     .expect("prepare cold v1 replay transaction");
     manager
@@ -1831,7 +1833,10 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
                 .expect("prepare stable catalog images"),
         ),
         Vec::new(),
-        AttachmentTransactionImages::new(attachment_base.clone(), attachment_target),
+        Some(AttachmentTransactionImages::new(
+            attachment_base.clone(),
+            attachment_target,
+        )),
     )
     .expect("prepare compatibility replay transaction");
     let replay =
@@ -2157,6 +2162,10 @@ async fn initial_config_publication_journals_catalog_with_idle_availability() {
     assert!(catalog_path.exists());
     assert!(availability_path(&availability_data_dir, instance_id).exists());
     assert!(
+        !attachments_path.exists(),
+        "initial registration with no legacy attachments must not create attachments.json"
+    );
+    assert!(
         manager
             .publication
             .lifecycle_journal()
@@ -2173,11 +2182,7 @@ async fn initial_config_publication_journals_catalog_with_idle_availability() {
     )
     .await
     .expect("reload exact initial catalog");
-    let mut attachments = AttachmentStore::new(attachments_path);
-    attachments
-        .load_exact()
-        .await
-        .expect("reload exact initial compatibility state");
+    let attachments = AttachmentStore::new(attachments_path);
     let mut fresh = ProcessManager::new_with_availability_data_dir(
         dir.path().join("fresh-notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
@@ -4296,8 +4301,7 @@ command = "sleep 30"
 
     let availability_data_dir = dir.path().join("availability-data");
     let attachments_path = dir.path().join("attachments.json");
-    std::fs::create_dir(&attachments_path)
-        .expect("block compatibility publication after catalog commit");
+    let blocked_availability_instances = availability_data_dir.join("instances");
 
     let registry = Arc::new(Mutex::new(Registry::with_path(
         dir.path().join("catalog.json"),
@@ -4308,7 +4312,7 @@ command = "sleep 30"
         registry.clone(),
         Arc::new(Mutex::new(AttachmentStore::new(attachments_path))),
         None,
-        availability_data_dir,
+        availability_data_dir.clone(),
     )
     .expect("create partial registration manager");
     let host_sync_calls = Arc::new(StdMutex::new(Vec::new()));
@@ -4317,10 +4321,14 @@ command = "sleep 30"
         let registry = registry.clone();
         let domain = "partial-registration.localhost".to_owned();
         let catalog_owned_at_call = catalog_owned_at_call.clone();
+        let availability_data_dir = availability_data_dir.clone();
+        let blocked_availability_instances = blocked_availability_instances.clone();
         move |_, _| {
             let registry = registry.clone();
             let domain = domain.clone();
             let catalog_owned_at_call = catalog_owned_at_call.clone();
+            let availability_data_dir = availability_data_dir.clone();
+            let blocked_availability_instances = blocked_availability_instances.clone();
             Box::pin(async move {
                 let catalog_owned = registry
                     .lock()
@@ -4332,6 +4340,10 @@ command = "sleep 30"
                     .lock()
                     .expect("catalog observation mutex poisoned")
                     .push(catalog_owned);
+                std::fs::create_dir_all(&availability_data_dir)
+                    .expect("create availability data dir");
+                std::fs::write(&blocked_availability_instances, b"block")
+                    .expect("block availability publication after catalog commit");
                 Ok(())
             })
         }
@@ -4340,7 +4352,7 @@ command = "sleep 30"
     manager
         .start(project_path, None, false)
         .await
-        .expect_err("blocked compatibility publication surfaces after catalog commit");
+        .expect_err("blocked availability publication surfaces after catalog commit");
 
     let registry = registry.lock().await;
     assert_eq!(registry.instances.len(), 1);

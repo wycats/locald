@@ -9,8 +9,7 @@
 use super::ConfigPublicationHook;
 use super::ProcessManager;
 use crate::lifecycle_transaction::{
-    AttachmentTransactionImages, CatalogTransactionImages, LifecycleTransaction,
-    LifecycleTransactionKind,
+    CatalogTransactionImages, LifecycleTransaction, LifecycleTransactionKind,
 };
 use anyhow::{Context, Result};
 use locald_core::{
@@ -261,7 +260,6 @@ impl ProcessManager {
         self.hydrate_project_publisher_availability_state(instance_id)
             .await?;
 
-        let _attachments = self.attachments.lock_transition().await;
         let publication = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
@@ -280,13 +278,12 @@ impl ProcessManager {
             let catalog_base = self.publication.registry().lock().await.clone();
             let mut catalog_target = catalog_base.clone();
             catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
-            let attachments = self.attachments.snapshot().await;
             let transaction = LifecycleTransaction::new(
                 LifecycleTransactionKind::LifecycleMutation,
                 self.availability.now(),
                 Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
                 Vec::new(),
-                AttachmentTransactionImages::new(attachments.clone(), attachments),
+                None,
             )?;
             self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
                 .await?;
@@ -361,7 +358,6 @@ impl ProcessManager {
             LocatorVerification::Verified => {}
         }
         let discovery = self.discover_config_project(path.clone()).await?;
-        let _attachments = self.attachments.lock_transition().await;
         let publication = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
@@ -379,13 +375,12 @@ impl ProcessManager {
         let catalog_base = self.publication.registry().lock().await.clone();
         let mut catalog_target = catalog_base.clone();
         catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
-        let attachments = self.attachments.snapshot().await;
         let transaction = LifecycleTransaction::new(
             LifecycleTransactionKind::LifecycleMutation,
             self.availability.now(),
             Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
             Vec::new(),
-            AttachmentTransactionImages::new(attachments.clone(), attachments),
+            None,
         )?;
         self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
             .await?;
