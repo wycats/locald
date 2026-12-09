@@ -6,8 +6,7 @@
 use super::{ProcessManager, RuntimeRestorePlan};
 use crate::lifecycle_migration::availability_demand_for_attachment_source;
 use crate::lifecycle_transaction::{
-    AttachmentTransactionImages, CatalogTransactionImages, LifecycleTransaction,
-    LifecycleTransactionKind,
+    CatalogTransactionImages, LifecycleTransaction, LifecycleTransactionKind,
 };
 use anyhow::Result;
 use locald_core::attachments::AttachmentSource;
@@ -198,7 +197,7 @@ impl ProcessManager {
             effective_at,
             Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
             vec![prepared],
-            AttachmentTransactionImages::new(snapshot.clone(), snapshot),
+            None,
         )?;
         self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
             .await

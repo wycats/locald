@@ -294,21 +294,18 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
         .project_status(&project_path)
         .await
         .expect("inspect editor project");
-    assert!(matches!(
-        status.attachments.as_slice(),
-        [Attachment {
-            source:
-                AttachmentSource::Editor {
-                    name,
-                    id,
-                    pid: None,
-                },
-            ..
-        }] if name == "vscode" && id == "<private>"
-    ));
-    let rendered_attachments =
-        serde_json::to_string(&status.attachments).expect("serialize editor attachments");
-    assert!(!rendered_attachments.contains("window-a"));
+    assert!(
+        status.attachments.is_empty(),
+        "semantic editor ensure must not dual-write AttachmentStore"
+    );
+    let availability = status
+        .availability
+        .as_ref()
+        .expect("editor project exposes semantic availability");
+    assert_eq!(availability.demands.len(), 1);
+    assert_eq!(availability.demands[0].kind, DemandKind::VsCodeWindow);
+    let rendered_status = serde_json::to_string(&status).expect("serialize editor status");
+    assert!(!rendered_status.contains("window-a"));
 
     clock.advance(std::time::Duration::from_secs(30));
     assert!(
@@ -317,21 +314,34 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
             .await
             .expect("renew editor heartbeat through a config-file locator")
     );
-    let renewed_attachment = manager
-        .attachments
-        .lock()
+    assert!(
+        manager
+            .attachments
+            .lock()
+            .await
+            .snapshot()
+            .project(&project_path)
+            .attachments
+            .is_empty(),
+        "semantic editor renew must not write AttachmentStore"
+    );
+    let renewed = manager
+        .availability
+        .load(instance_id)
         .await
+        .expect("load renewed editor availability")
         .snapshot()
-        .project(&project_path)
-        .attachments
-        .into_iter()
-        .find(|attachment| attachment.source == editor.attachment_source())
-        .expect("semantic editor compatibility owner remains published");
-    assert_eq!(renewed_attachment.created_at, clock.time());
-    assert!(matches!(
-        renewed_attachment.source,
-        AttachmentSource::Editor { pid: None, .. }
-    ));
+        .await
+        .expect("read renewed editor availability");
+    let renewed_lease = renewed
+        .demands()
+        .iter()
+        .find(|lease| lease.kind() == DemandKind::VsCodeWindow)
+        .expect("semantic editor demand remains published");
+    assert_eq!(
+        renewed_lease.expires_at(),
+        Some(clock.time() + locald_core::VSCODE_DEMAND_TTL)
+    );
 
     manager
         .project_pause_availability(&project_path)
@@ -463,10 +473,6 @@ async fn passive_editor_renewal_does_not_recreate_an_expired_owner() {
         .expect("activate editor project");
 
     clock.advance(locald_core::VSCODE_DEMAND_TTL);
-    manager
-        .reconcile_legacy_attachment_project(project_path.clone())
-        .await
-        .expect("reconcile editor compatibility evidence at lease expiry");
     assert!(
         !manager
             .editor_renew_project(&project_path, &editor)

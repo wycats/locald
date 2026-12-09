@@ -1879,10 +1879,7 @@ mod lifecycle_startup_tests {
                     .expect("prepare startup lifecycle catalog images"),
             ),
             Vec::new(),
-            AttachmentTransactionImages::new(
-                AttachmentStoreSnapshot::default(),
-                AttachmentStoreSnapshot::default(),
-            ),
+            None,
         )
         .expect("build startup lifecycle transaction")
     }
@@ -2035,7 +2032,10 @@ mod lifecycle_startup_tests {
                     .expect("prepare stable catalog images"),
             ),
             Vec::new(),
-            AttachmentTransactionImages::new(attachment_base.clone(), attachment_target.clone()),
+            Some(AttachmentTransactionImages::new(
+                attachment_base.clone(),
+                attachment_target.clone(),
+            )),
         )
         .expect("prepare AvailabilityPublished migration fixture");
         let journal = LifecycleJournal::at(directory.path());
@@ -2157,7 +2157,10 @@ mod lifecycle_startup_tests {
                     .expect("prepare stable catalog images"),
             ),
             Vec::new(),
-            AttachmentTransactionImages::new(attachments.clone(), attachments.clone()),
+            Some(AttachmentTransactionImages::new(
+                attachments.clone(),
+                attachments.clone(),
+            )),
         )
         .expect("prepare no-op AvailabilityPublished migration fixture");
         let journal = LifecycleJournal::at(directory.path());

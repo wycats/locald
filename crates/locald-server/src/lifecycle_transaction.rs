@@ -165,7 +165,8 @@ pub(crate) struct LifecycleTransaction {
     phase: LifecycleTransactionPhase,
     catalog: Option<CatalogTransactionImages>,
     availability: Vec<PreparedAvailabilityBatch>,
-    attachments: AttachmentTransactionImages,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachments: Option<AttachmentTransactionImages>,
 }
 
 impl LifecycleTransaction {
@@ -174,7 +175,7 @@ impl LifecycleTransaction {
         effective_at: SystemTime,
         catalog: Option<CatalogTransactionImages>,
         availability: Vec<PreparedAvailabilityBatch>,
-        attachments: AttachmentTransactionImages,
+        attachments: Option<AttachmentTransactionImages>,
     ) -> Result<Self, LifecycleJournalError> {
         let transaction = Self {
             version: LIFECYCLE_TRANSACTION_VERSION,
@@ -221,8 +222,8 @@ impl LifecycleTransaction {
     }
 
     #[must_use]
-    pub(crate) const fn attachments(&self) -> &AttachmentTransactionImages {
-        &self.attachments
+    pub(crate) const fn attachments(&self) -> Option<&AttachmentTransactionImages> {
+        self.attachments.as_ref()
     }
 
     pub(crate) fn normalize_catalog_storage_path(&mut self, storage_path: &Path) {
@@ -313,6 +314,11 @@ impl LifecycleTransaction {
                     .ok_or_else(|| LifecycleJournalError::InvalidPlan {
                         reason: "legacy v1 migration requires exact catalog images".to_owned(),
                     })?;
+            if self.attachments.is_none() {
+                return Err(LifecycleJournalError::InvalidPlan {
+                    reason: "legacy v1 migration requires exact attachment images".to_owned(),
+                });
+            }
             let catalog_instances = catalog
                 .target
                 .instances
@@ -331,9 +337,11 @@ impl LifecycleTransaction {
         // The base is exact legacy evidence. Older files can contain an
         // embedded attachment path that differs from its map key; migration
         // must be able to journal that state before normalizing the target.
-        validate_attachment_snapshot(self.attachments.target(), "target")?;
-        if let Some(catalog) = &self.catalog {
-            validate_attachment_authority(self.attachments.target(), &catalog.target, "target")?;
+        if let Some(attachments) = &self.attachments {
+            validate_attachment_snapshot(attachments.target(), "target")?;
+            if let Some(catalog) = &self.catalog {
+                validate_attachment_authority(attachments.target(), &catalog.target, "target")?;
+            }
         }
         Ok(())
     }
@@ -586,7 +594,7 @@ impl LifecycleRecoveryPreflight {
                 transaction.kind() == LifecycleTransactionKind::LegacyV1Migration
                     && !transaction.phase().requires_compatibility_target()
             })
-            .map(LifecycleTransaction::attachments)
+            .and_then(LifecycleTransaction::attachments)
     }
 
     pub(crate) fn into_parts(self) -> (Option<LifecycleTransaction>, Option<V1MigrationMarker>) {
@@ -1421,10 +1429,7 @@ mod tests {
                 UNIX_EPOCH + Duration::from_secs(42),
                 Some(catalog),
                 Vec::new(),
-                AttachmentTransactionImages::new(
-                    AttachmentStoreSnapshot::default(),
-                    AttachmentStoreSnapshot::default(),
-                ),
+                None,
             )
             .expect("prepare lifecycle transaction")
         }
@@ -1510,6 +1515,17 @@ mod tests {
             .expect("transaction exists");
         assert_eq!(loaded.id(), transaction.id());
         assert_eq!(loaded.phase(), LifecycleTransactionPhase::Prepared);
+        assert!(loaded.attachments().is_none());
+        let raw_journal: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(fixture.journal.journal_path())
+                .await
+                .expect("read serialized journal"),
+        )
+        .expect("parse serialized journal");
+        assert!(
+            raw_journal.get("attachments").is_none(),
+            "semantic transaction without compatibility changes omits attachments field"
+        );
         assert_eq!(
             loaded.catalog().expect("catalog images").storage_path(),
             fixture.directory.path().join("catalog.json")
@@ -1574,10 +1590,7 @@ mod tests {
             effective_at,
             None,
             vec![prepared.clone(), prepared],
-            AttachmentTransactionImages::new(
-                AttachmentStoreSnapshot::default(),
-                AttachmentStoreSnapshot::default(),
-            ),
+            None,
         )
         .expect_err("one transaction cannot publish one availability owner twice");
         assert!(matches!(error, LifecycleJournalError::InvalidPlan { .. }));
@@ -1593,10 +1606,7 @@ mod tests {
             effective_at,
             None,
             vec![prepared],
-            AttachmentTransactionImages::new(
-                AttachmentStoreSnapshot::default(),
-                AttachmentStoreSnapshot::default(),
-            ),
+            None,
         )
         .expect("prepare valid transaction");
         let mut value = serde_json::to_value(transaction).expect("serialize transaction");
@@ -1633,7 +1643,7 @@ mod tests {
                 effective_at,
                 None,
                 Vec::new(),
-                empty_attachments(),
+                Some(empty_attachments()),
             )
             .expect_err("migration must retain exact catalog images"),
             LifecycleJournalError::InvalidPlan { .. }
@@ -1650,7 +1660,7 @@ mod tests {
                 effective_at,
                 Some(catalog),
                 vec![unexpected],
-                empty_attachments(),
+                Some(empty_attachments()),
             )
             .expect_err("migration cannot contain an availability owner outside the catalog"),
             LifecycleJournalError::InvalidPlan { .. }
@@ -1679,7 +1689,10 @@ mod tests {
             UNIX_EPOCH,
             Some(catalog),
             Vec::new(),
-            AttachmentTransactionImages::new(legacy_base, AttachmentStoreSnapshot::default()),
+            Some(AttachmentTransactionImages::new(
+                legacy_base,
+                AttachmentStoreSnapshot::default(),
+            )),
         )
         .expect("exact legacy base must remain journalable");
     }
@@ -1698,7 +1711,10 @@ mod tests {
                 UNIX_EPOCH,
                 None,
                 Vec::new(),
-                AttachmentTransactionImages::new(AttachmentStoreSnapshot::default(), target),
+                Some(AttachmentTransactionImages::new(
+                    AttachmentStoreSnapshot::default(),
+                    target,
+                )),
             )
             .expect_err("empty exact attachment target must fail closed"),
             LifecycleJournalError::InvalidPlan { .. }
