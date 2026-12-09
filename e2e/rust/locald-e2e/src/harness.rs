@@ -111,8 +111,8 @@ impl TestContext {
         Ok(output)
     }
 
-    /// Run quiet `up` to establish trusted launch context, then register a
-    /// semantic VS Code editor owner for editor-lifecycle assertions that follow.
+    /// Run `locald up`, which registers a durable `ManualCli` availability
+    /// demand and seeds trusted launch context for the test project.
     pub async fn run_up_with_test_owner(
         &self,
         project_path: &std::path::Path,
@@ -120,35 +120,8 @@ impl TestContext {
         let project_path = project_path
             .to_str()
             .context("Project path is not valid UTF-8")?;
-        let editor_pid = std::process::id().to_string();
 
-        let up_output = self.run_cli(&["up", project_path]).await?;
-        if !up_output.status.success() {
-            return Ok(up_output);
-        }
-
-        let editor_output = self
-            .run_cli(&[
-                "project",
-                "editor",
-                "ensure",
-                "--window-id",
-                self.sandbox.as_str(),
-                "--host-pid",
-                editor_pid.as_str(),
-                project_path,
-            ])
-            .await?;
-        if !editor_output.status.success() {
-            let _ = self.dump_logs().await;
-            anyhow::bail!(
-                "locald project editor ensure failed (status: {}). stderr: {}",
-                editor_output.status,
-                String::from_utf8_lossy(&editor_output.stderr)
-            );
-        }
-
-        Ok(up_output)
+        self.run_cli(&["up", project_path]).await
     }
 
     pub async fn create_project(&self, name: &str, config_content: &str) -> Result<PathBuf> {
