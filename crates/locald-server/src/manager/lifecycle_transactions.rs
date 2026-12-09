@@ -4,7 +4,6 @@ use super::publication_store::{
     CatalogPublicationOutcome, PublicationGuard, catalog_publication_outcome,
 };
 use super::{ProcessManager, SERVICE_READINESS_TIMEOUT};
-use crate::catalog_publication::{catalog_schema_version, ensure_v5_recovery_backup};
 use crate::lifecycle_migration::{
     availability_demand_for_attachment_source, manual_cli_session_demand,
     plan_project_lifecycle_migration,
@@ -1698,16 +1697,6 @@ impl ProcessManager {
             .storage_path()
             .to_path_buf();
         transaction.normalize_catalog_storage_path(&catalog_path);
-        if let Some(images) = transaction
-            .catalog()
-            .filter(|images| images.source_requires_v5_backup())
-        {
-            ensure_v5_recovery_backup(&catalog_path, &[images.base(), images.target()])
-                .await
-                .context(
-                    "failed to preserve version-5 catalog evidence before lifecycle recovery",
-                )?;
-        }
         Box::pin(locald_utils::startup::measure_async(
             "lifecycle.transaction_replay",
             self.apply_lifecycle_transaction_locked(publication_guard, &transaction),
@@ -1724,28 +1713,6 @@ impl ProcessManager {
             let registry = self.publication.registry().lock().await;
             (registry.clone(), registry.storage_path().to_path_buf())
         };
-        let durable_catalog_version = catalog_schema_version(&catalog_path)
-            .await
-            .context("failed to inspect the catalog schema before lifecycle migration")?;
-        let catalog_source_version = match durable_catalog_version {
-            Some(version)
-                if (2..=u64::from(locald_core::catalog::CATALOG_VERSION)).contains(&version) =>
-            {
-                u32::try_from(version)
-                    .context("supported catalog source version does not fit in u32")?
-            }
-            Some(version) => anyhow::bail!(
-                "durable project catalog uses unsupported schema version {version} during initial lifecycle migration"
-            ),
-            None => locald_core::catalog::CATALOG_VERSION,
-        };
-        if catalog_source_version == locald_core::catalog::CATALOG_VERSION - 1 {
-            ensure_v5_recovery_backup(&catalog_path, &[&catalog_base])
-                .await
-                .context(
-                    "failed to preserve version-5 catalog evidence before initial lifecycle migration",
-                )?;
-        }
         let (attachment_base, attachment_path, evidence) = {
             let attachments = self.attachments.lock().await;
             (
@@ -1912,11 +1879,7 @@ impl ProcessManager {
         let transaction = LifecycleTransaction::new(
             LifecycleTransactionKind::LegacyV1Migration,
             effective_at,
-            Some(CatalogTransactionImages::new_from_catalog_source(
-                catalog_base,
-                catalog_target,
-                catalog_source_version,
-            )?),
+            Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
             prepared_availability,
             AttachmentTransactionImages::new(attachment_base, attachment_target),
         )?;
@@ -1990,12 +1953,10 @@ impl ProcessManager {
         if phase == LifecycleTransactionPhase::Prepared {
             if let Some(images) = transaction.catalog() {
                 let outcome = self
-                    .publish_catalog_transition_kind_locked(
+                    .publish_catalog_transition_locked(
                         publication,
                         images.base().clone(),
                         images.target().clone(),
-                        false,
-                        images.catalog_source_version(),
                     )
                     .await;
                 let (catalog_result, published) = outcome.into_parts();

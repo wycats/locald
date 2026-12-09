@@ -893,14 +893,6 @@ async fn async_main(
                 },
             ))
             .await?;
-            progress.stage("migrating project registry schema");
-            locald_utils::startup::measure_async("catalog.schema_migration", async {
-                manager
-                    .migrate_catalog_schema_if_needed()
-                    .await
-                    .context("Failed to migrate the project catalog schema")
-            })
-            .await?;
             progress.stage("loading published endpoint availability");
             locald_utils::startup::measure_async("catalog.availability", async {
                 manager

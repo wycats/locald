@@ -24,8 +24,6 @@ pub(crate) const V1_MIGRATION_MARKER_VERSION: u32 = 1;
 const JOURNAL_FILE: &str = "lifecycle-transaction.json";
 const MIGRATION_MARKER_FILE: &str = "v1-migration-complete.json";
 const V1_BACKUP_DIRECTORY: &str = "v1-backups";
-const FIRST_CATALOG_VERSION_REQUIRING_AGENT_BINDINGS: u64 = 4;
-const OLDEST_REPLAYABLE_CATALOG_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,16 +105,6 @@ impl CatalogTransactionImages {
         })
     }
 
-    pub(crate) fn new_from_catalog_source(
-        base: ProjectCatalog,
-        target: ProjectCatalog,
-        catalog_source_version: u32,
-    ) -> Result<Self, LifecycleJournalError> {
-        let mut images = Self::new(base, target)?;
-        images.catalog_source_version = catalog_source_version;
-        Ok(images)
-    }
-
     #[must_use]
     #[cfg(test)]
     pub(crate) fn storage_path(&self) -> &Path {
@@ -131,16 +119,6 @@ impl CatalogTransactionImages {
     #[must_use]
     pub(crate) const fn target(&self) -> &ProjectCatalog {
         &self.target
-    }
-
-    #[must_use]
-    pub(crate) const fn source_requires_v5_backup(&self) -> bool {
-        self.catalog_source_version == CATALOG_VERSION - 1
-    }
-
-    #[must_use]
-    pub(crate) const fn catalog_source_version(&self) -> u32 {
-        self.catalog_source_version
     }
 
     pub(crate) fn normalize_storage_path(&mut self, storage_path: &Path) {
@@ -253,22 +231,11 @@ impl LifecycleTransaction {
         }
     }
 
-    fn normalize_deserialized_paths(&mut self) -> Result<(), LifecycleJournalError> {
+    fn normalize_deserialized_paths(&mut self) {
         if let Some(catalog) = &mut self.catalog {
             let storage_path = catalog.storage_path.clone();
             catalog.normalize_storage_path(&storage_path);
-            catalog.base.upgrade_embedded_schema().map_err(|error| {
-                LifecycleJournalError::InvalidPlan {
-                    reason: format!("failed to upgrade embedded catalog base: {error}"),
-                }
-            })?;
-            catalog.target.upgrade_embedded_schema().map_err(|error| {
-                LifecycleJournalError::InvalidPlan {
-                    reason: format!("failed to upgrade embedded catalog target: {error}"),
-                }
-            })?;
         }
-        Ok(())
     }
 
     fn validate(&self) -> Result<(), LifecycleJournalError> {
@@ -283,9 +250,7 @@ impl LifecycleTransaction {
             });
         }
         if let Some(catalog) = &self.catalog {
-            if !(u64::from(OLDEST_REPLAYABLE_CATALOG_VERSION)..=u64::from(CATALOG_VERSION))
-                .contains(&u64::from(catalog.catalog_source_version))
-            {
+            if catalog.catalog_source_version != CATALOG_VERSION {
                 return Err(LifecycleJournalError::InvalidPlan {
                     reason: format!(
                         "catalog source version {} cannot be replayed by schema version {CATALOG_VERSION}",
@@ -313,23 +278,6 @@ impl LifecycleTransaction {
                 .map_err(|error| LifecycleJournalError::InvalidPlan {
                     reason: format!("invalid catalog target: {error}"),
                 })?;
-            if catalog.catalog_source_version < CATALOG_VERSION {
-                for (name, image) in [("base", &catalog.base), ("target", &catalog.target)] {
-                    if image.published_declarations().next().is_some()
-                        || image.retired_configuration_revisions().next().is_some()
-                        || image
-                            .instances
-                            .values()
-                            .any(|instance| instance.configuration_revision != 0)
-                    {
-                        return Err(LifecycleJournalError::InvalidPlan {
-                            reason: format!(
-                                "predecessor-authored catalog {name} contains version-{CATALOG_VERSION} declaration state"
-                            ),
-                        });
-                    }
-                }
-            }
         }
         let mut availability_instances = BTreeSet::new();
         for batch in &self.availability {
@@ -692,13 +640,7 @@ impl LifecycleJournal {
                 path: self.journal_path.clone(),
                 reason: source.to_string(),
             })?;
-        transaction
-            .normalize_deserialized_paths()
-            .map_err(|error| LifecycleJournalError::InvalidData {
-                entity: "lifecycle transaction",
-                path: self.journal_path.clone(),
-                reason: error.to_string(),
-            })?;
+        transaction.normalize_deserialized_paths();
         transaction
             .validate()
             .map_err(|error| LifecycleJournalError::InvalidData {
@@ -1217,36 +1159,27 @@ fn normalize_embedded_catalog_source_version(value: &mut serde_json::Value) -> R
     };
     let base_version = raw_version("base")?;
     let target_version = raw_version("target")?;
+    let expected = u64::from(CATALOG_VERSION);
+    if base_version != expected || target_version != expected {
+        return Err(format!(
+            "embedded catalog schema versions ({base_version}, {target_version}) do not match current schema version {CATALOG_VERSION}"
+        ));
+    }
     let source_version = match catalog.get("catalog_source_version") {
         Some(value) => value.as_u64().ok_or_else(|| {
             "embedded catalog `catalog_source_version` must be an unsigned integer".to_owned()
         })?,
-        None if base_version == target_version => {
+        None => {
             catalog.insert(
                 "catalog_source_version".to_owned(),
-                serde_json::Value::from(base_version),
+                serde_json::Value::from(expected),
             );
-            base_version
-        }
-        None => {
-            return Err(format!(
-                "embedded catalog omits `catalog_source_version`, but base schema {base_version} does not match target schema {target_version}"
-            ));
+            expected
         }
     };
-    if base_version != target_version {
+    if source_version != expected {
         return Err(format!(
-            "embedded catalog base schema {base_version} does not match target schema {target_version}"
-        ));
-    }
-    if base_version != source_version && base_version != u64::from(CATALOG_VERSION) {
-        return Err(format!(
-            "embedded catalog source schema {source_version} cannot own normalized image schema {base_version}; expected {source_version} or {CATALOG_VERSION}"
-        ));
-    }
-    if source_version > u64::from(u32::MAX) {
-        return Err(format!(
-            "embedded catalog source schema {source_version} exceeds the supported integer range"
+            "catalog source version {source_version} cannot be replayed by schema version {CATALOG_VERSION}"
         ));
     }
     Ok(())
@@ -1263,58 +1196,41 @@ fn validate_embedded_catalog_agent_bindings(value: &serde_json::Value) -> Result
         let Some(version) = image.get("version").and_then(serde_json::Value::as_u64) else {
             continue;
         };
-        if (FIRST_CATALOG_VERSION_REQUIRING_AGENT_BINDINGS..=u64::from(CATALOG_VERSION))
-            .contains(&version)
-            && image.get("agent_bindings").is_none()
-        {
+        if version != u64::from(CATALOG_VERSION) {
+            return Err(format!(
+                "embedded catalog {image_name} at schema version {version} does not match {CATALOG_VERSION}"
+            ));
+        }
+        if image.get("agent_bindings").is_none() {
             return Err(format!(
                 "embedded catalog {image_name} at schema version {version} is missing `agent_bindings`"
             ));
         }
-        if (u64::from(OLDEST_REPLAYABLE_CATALOG_VERSION)..u64::from(CATALOG_VERSION))
-            .contains(&version)
-            && (image.get("published_services").is_some()
-                || image.get("retired_configuration_revisions").is_some()
-                || image
-                    .get("instances")
-                    .and_then(serde_json::Value::as_object)
-                    .is_some_and(|instances| {
-                        instances
-                            .values()
-                            .any(|record| record.get("configuration_revision").is_some())
-                    }))
-        {
+        if image.get("published_services").is_none() {
             return Err(format!(
-                "embedded predecessor catalog {image_name} at schema version {version} contains version-{CATALOG_VERSION} published-declaration fields"
+                "embedded catalog {image_name} at schema version {version} is missing `published_services`"
             ));
         }
-        if version == u64::from(CATALOG_VERSION) {
-            if image.get("published_services").is_none() {
-                return Err(format!(
-                    "embedded catalog {image_name} at schema version {version} is missing `published_services`"
-                ));
-            }
-            if image.get("retired_configuration_revisions").is_none() {
-                return Err(format!(
-                    "embedded catalog {image_name} at schema version {version} is missing `retired_configuration_revisions`"
-                ));
-            }
-            let instances = image
-                .get("instances")
-                .and_then(serde_json::Value::as_object)
-                .ok_or_else(|| {
-                    format!("embedded catalog {image_name} is missing object `instances`")
-                })?;
-            if let Some(instance_id) = instances.iter().find_map(|(instance_id, record)| {
-                record
-                    .get("configuration_revision")
-                    .is_none()
-                    .then_some(instance_id)
-            }) {
-                return Err(format!(
-                    "embedded catalog {image_name} instance `{instance_id}` is missing `configuration_revision`"
-                ));
-            }
+        if image.get("retired_configuration_revisions").is_none() {
+            return Err(format!(
+                "embedded catalog {image_name} at schema version {version} is missing `retired_configuration_revisions`"
+            ));
+        }
+        let instances = image
+            .get("instances")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                format!("embedded catalog {image_name} is missing object `instances`")
+            })?;
+        if let Some(instance_id) = instances.iter().find_map(|(instance_id, record)| {
+            record
+                .get("configuration_revision")
+                .is_none()
+                .then_some(instance_id)
+        }) {
+            return Err(format!(
+                "embedded catalog {image_name} instance `{instance_id}` is missing `configuration_revision`"
+            ));
         }
     }
     Ok(())
@@ -1466,12 +1382,11 @@ async fn sync_parent(path: &Path, operation: &'static str) -> Result<(), Lifecyc
 #[cfg(test)]
 mod tests {
     use super::{
-        AttachmentTransactionImages, CatalogTransactionImages,
-        FIRST_CATALOG_VERSION_REQUIRING_AGENT_BINDINGS, JournalAdvanceDisposition,
+        AttachmentTransactionImages, CatalogTransactionImages, JournalAdvanceDisposition,
         JournalClearDisposition, JournalCreateDisposition, LegacyV1File, LifecycleJournal,
         LifecycleJournalError, LifecycleRecoveryPreflight, LifecycleTransaction,
         LifecycleTransactionKind, LifecycleTransactionPhase, MigrationMarkerDisposition,
-        OLDEST_REPLAYABLE_CATALOG_VERSION, V1BackupDisposition, finish_create_once_publication,
+        V1BackupDisposition, finish_create_once_publication,
     };
     use locald_core::attachments::{Attachment, AttachmentSource, AttachmentStoreSnapshot};
     use locald_core::catalog::CATALOG_VERSION;
@@ -1820,185 +1735,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_journal_upgrades_embedded_v3_catalog_images() {
+    async fn predecessor_catalog_images_fail_without_rewriting_the_journal() {
         let fixture = Fixture::new();
         let transaction = fixture.transaction();
-        let mut value = serde_json::to_value(&transaction).expect("serialize lifecycle journal");
-        value["catalog"]
-            .as_object_mut()
-            .expect("embedded catalog transaction")
-            .remove("catalog_source_version");
-        for image in ["base", "target"] {
-            let catalog = value
-                .get_mut("catalog")
-                .and_then(serde_json::Value::as_object_mut)
-                .and_then(|catalog| catalog.get_mut(image))
-                .and_then(serde_json::Value::as_object_mut)
-                .expect("embedded catalog image");
-            catalog.insert(
-                "version".to_owned(),
-                serde_json::Value::from(FIRST_CATALOG_VERSION_REQUIRING_AGENT_BINDINGS - 1),
-            );
-            catalog.remove("agent_bindings");
-            catalog.remove("published_services");
-            catalog.remove("retired_configuration_revisions");
-            for instance in catalog["instances"]
-                .as_object_mut()
-                .expect("embedded catalog instances")
-                .values_mut()
-            {
-                instance
-                    .as_object_mut()
-                    .expect("embedded catalog instance")
-                    .remove("configuration_revision");
-            }
-        }
-        tokio::fs::write(
-            fixture.journal.journal_path(),
-            serde_json::to_vec_pretty(&value).expect("encode v3 lifecycle journal"),
-        )
-        .await
-        .expect("write v3 lifecycle journal");
-
-        let loaded = fixture
-            .journal
-            .load()
-            .await
-            .expect("load upgraded lifecycle journal")
-            .expect("journal remains present");
-        let loaded = serde_json::to_value(loaded).expect("serialize upgraded journal");
-        for image in ["base", "target"] {
-            let catalog = &loaded["catalog"][image];
-            assert_eq!(catalog["version"], serde_json::Value::from(CATALOG_VERSION));
-            assert_eq!(catalog["agent_bindings"], serde_json::json!({}));
-            assert_eq!(catalog["published_services"], serde_json::json!({}));
-        }
-    }
-
-    #[tokio::test]
-    async fn v5_catalog_provenance_survives_normalization_and_journal_advance() {
-        let fixture = Fixture::new();
-        let transaction = fixture.transaction();
-        let transaction_id = transaction.id();
-        let mut value = serde_json::to_value(transaction).expect("serialize lifecycle journal");
-        let catalog = value["catalog"]
-            .as_object_mut()
-            .expect("embedded catalog transaction");
-        catalog.remove("catalog_source_version");
-        for image_name in ["base", "target"] {
-            let image = catalog
-                .get_mut(image_name)
-                .and_then(serde_json::Value::as_object_mut)
-                .expect("embedded catalog image");
-            image.insert(
-                "version".to_owned(),
-                serde_json::Value::from(CATALOG_VERSION - 1),
-            );
-            image.remove("published_services");
-            image.remove("retired_configuration_revisions");
-            for instance in image["instances"]
-                .as_object_mut()
-                .expect("embedded catalog instances")
-                .values_mut()
-            {
-                instance
-                    .as_object_mut()
-                    .expect("embedded catalog instance")
-                    .remove("configuration_revision");
-            }
-        }
-        tokio::fs::write(
-            fixture.journal.journal_path(),
-            serde_json::to_vec_pretty(&value).expect("encode v5 lifecycle journal"),
-        )
-        .await
-        .expect("write v5 lifecycle journal");
-
-        let first = fixture
-            .journal
-            .load()
-            .await
-            .expect("load normalized v5 lifecycle journal")
-            .expect("journal remains present");
-        assert!(
-            first
-                .catalog()
-                .expect("catalog images")
-                .source_requires_v5_backup()
-        );
-        assert_eq!(
-            fixture
-                .journal
-                .advance(
-                    transaction_id,
-                    LifecycleTransactionPhase::Prepared,
-                    LifecycleTransactionPhase::CatalogPublished,
-                )
-                .await
-                .expect("advance normalized lifecycle journal"),
-            JournalAdvanceDisposition::Advanced
-        );
-
-        let durable = serde_json::from_slice::<serde_json::Value>(
-            &tokio::fs::read(fixture.journal.journal_path())
-                .await
-                .expect("read advanced lifecycle journal"),
-        )
-        .expect("decode advanced lifecycle journal");
-        assert_eq!(
-            durable["catalog"]["catalog_source_version"],
-            serde_json::Value::from(CATALOG_VERSION - 1)
-        );
-        for image_name in ["base", "target"] {
-            assert_eq!(
-                durable["catalog"][image_name]["version"],
-                serde_json::Value::from(CATALOG_VERSION)
-            );
-        }
-
-        let reloaded = fixture
-            .journal
-            .load()
-            .await
-            .expect("reload advanced lifecycle journal")
-            .expect("advanced journal remains present");
-        assert!(
-            reloaded
-                .catalog()
-                .expect("catalog images")
-                .source_requires_v5_backup()
-        );
-        assert_eq!(
-            fixture
-                .journal
-                .advance(
-                    transaction_id,
-                    LifecycleTransactionPhase::CatalogPublished,
-                    LifecycleTransactionPhase::AvailabilityPublished,
-                )
-                .await
-                .expect("advance normalized lifecycle journal a second time"),
-            JournalAdvanceDisposition::Advanced
-        );
-        let reloaded_again = fixture
-            .journal
-            .load()
-            .await
-            .expect("reload twice-advanced lifecycle journal")
-            .expect("twice-advanced journal remains present");
-        assert!(
-            reloaded_again
-                .catalog()
-                .expect("catalog images")
-                .source_requires_v5_backup()
-        );
-    }
-
-    #[tokio::test]
-    async fn predecessor_catalog_images_with_v6_fields_fail_without_rewriting_the_journal() {
-        let fixture = Fixture::new();
-        let transaction = fixture.transaction();
-        for version in OLDEST_REPLAYABLE_CATALOG_VERSION..CATALOG_VERSION {
+        for version in 2..CATALOG_VERSION {
             let mut value =
                 serde_json::to_value(&transaction).expect("serialize lifecycle journal");
             let catalog = value["catalog"]
@@ -2011,102 +1751,66 @@ mod tests {
                     .and_then(serde_json::Value::as_object_mut)
                     .expect("embedded catalog image");
                 image.insert("version".to_owned(), serde_json::Value::from(version));
-                image.remove("retired_configuration_revisions");
-                image.insert("published_services".to_owned(), serde_json::json!({}));
             }
             let bytes =
-                serde_json::to_vec_pretty(&value).expect("encode malformed predecessor journal");
+                serde_json::to_vec_pretty(&value).expect("encode unsupported predecessor journal");
             tokio::fs::write(fixture.journal.journal_path(), &bytes)
                 .await
-                .expect("write malformed predecessor lifecycle journal");
+                .expect("write unsupported predecessor lifecycle journal");
 
             let error = fixture
                 .journal
                 .load()
                 .await
-                .expect_err("predecessor images with v6 fields must fail closed");
+                .expect_err("predecessor images must fail closed");
             let after = tokio::fs::read(fixture.journal.journal_path())
                 .await
-                .expect("read preserved malformed journal");
+                .expect("read preserved unsupported journal");
             assert_eq!(after, bytes);
             assert!(matches!(
                 error,
                 LifecycleJournalError::InvalidData { reason, .. }
-                    if reason.contains("published-declaration fields")
-                        && reason.contains(&version.to_string())
+                    if reason.contains(&version.to_string())
             ));
         }
     }
 
     #[tokio::test]
-    async fn supported_embedded_catalog_without_agent_bindings_is_rejected() {
+    async fn current_embedded_catalog_without_agent_bindings_is_rejected() {
         let fixture = Fixture::new();
         let transaction = fixture.transaction();
-        for version in [
-            FIRST_CATALOG_VERSION_REQUIRING_AGENT_BINDINGS,
-            u64::from(CATALOG_VERSION),
-        ] {
-            let mut value =
-                serde_json::to_value(&transaction).expect("serialize lifecycle journal");
-            if version < u64::from(CATALOG_VERSION) {
-                let catalog = value["catalog"]
-                    .as_object_mut()
-                    .expect("embedded catalog transaction");
-                catalog.remove("catalog_source_version");
-                for image_name in ["base", "target"] {
-                    let image = catalog
-                        .get_mut(image_name)
-                        .and_then(serde_json::Value::as_object_mut)
-                        .expect("embedded catalog image");
-                    image.insert("version".to_owned(), serde_json::Value::from(version));
-                    image.remove("published_services");
-                    image.remove("retired_configuration_revisions");
-                    for record in image["instances"]
-                        .as_object_mut()
-                        .expect("catalog instances")
-                        .values_mut()
-                    {
-                        record
-                            .as_object_mut()
-                            .expect("catalog instance")
-                            .remove("configuration_revision");
-                    }
-                }
-            }
-            let catalog_target = value
-                .get_mut("catalog")
-                .and_then(serde_json::Value::as_object_mut)
-                .and_then(|catalog| catalog.get_mut("target"))
-                .and_then(serde_json::Value::as_object_mut)
-                .expect("embedded catalog target");
-            catalog_target.insert("version".to_owned(), serde_json::Value::from(version));
-            catalog_target.remove("agent_bindings");
-            let bytes =
-                serde_json::to_vec_pretty(&value).expect("encode malformed lifecycle journal");
-            tokio::fs::write(fixture.journal.journal_path(), &bytes)
-                .await
-                .expect("write malformed lifecycle journal");
+        let mut value = serde_json::to_value(&transaction).expect("serialize lifecycle journal");
+        let catalog_target = value
+            .get_mut("catalog")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|catalog| catalog.get_mut("target"))
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("embedded catalog target");
+        catalog_target.remove("agent_bindings");
+        let bytes = serde_json::to_vec_pretty(&value).expect("encode malformed lifecycle journal");
+        tokio::fs::write(fixture.journal.journal_path(), &bytes)
+            .await
+            .expect("write malformed lifecycle journal");
 
-            let before = tokio::fs::read(fixture.journal.journal_path())
-                .await
-                .expect("read malformed lifecycle journal before load");
-            let error = fixture
-                .journal
-                .load()
-                .await
-                .expect_err("supported catalog image without bindings must fail closed");
-            let after = tokio::fs::read(fixture.journal.journal_path())
-                .await
-                .expect("read malformed lifecycle journal after load");
-            assert_eq!(before, after);
-            assert!(matches!(
-                error,
-                LifecycleJournalError::InvalidData { reason, .. }
-                    if reason.contains("catalog target")
-                        && reason.contains("agent_bindings")
-                        && reason.contains(&version.to_string())
-            ));
-        }
+        let before = tokio::fs::read(fixture.journal.journal_path())
+            .await
+            .expect("read malformed lifecycle journal before load");
+        let error = fixture
+            .journal
+            .load()
+            .await
+            .expect_err("current catalog image without bindings must fail closed");
+        let after = tokio::fs::read(fixture.journal.journal_path())
+            .await
+            .expect("read malformed lifecycle journal after load");
+        assert_eq!(before, after);
+        assert!(matches!(
+            error,
+            LifecycleJournalError::InvalidData { reason, .. }
+                if reason.contains("catalog target")
+                    && reason.contains("agent_bindings")
+                    && reason.contains(&CATALOG_VERSION.to_string())
+        ));
     }
 
     #[cfg(unix)]

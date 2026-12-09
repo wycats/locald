@@ -61,8 +61,6 @@ use watch_cleanup::{
 };
 
 #[cfg(test)]
-use crate::catalog_publication::catalog_schema_version;
-#[cfg(test)]
 use crate::catalog_publication::{
     CatalogPublicationPhase, CatalogPublicationTransaction, host_set_for_catalog,
 };
@@ -859,44 +857,12 @@ impl ProcessManager {
             .await
     }
 
-    async fn publish_catalog_transition_kind_locked(
-        &self,
-        publication: &PublicationGuard<'_>,
-        catalog_base: Registry,
-        catalog_target: Registry,
-        schema_migration: bool,
-        catalog_source_version: u32,
-    ) -> CatalogPublicationOutcome {
-        publication
-            .publish_catalog_transition_kind(
-                catalog_base,
-                catalog_target,
-                schema_migration,
-                catalog_source_version,
-                self.publication_context(),
-            )
-            .await
-    }
-
     /// Recover catalog/domain/hosts publication before any daemon listener is
     /// admitted. Malformed or identity-mismatched authority remains intact and
     /// blocks startup.
     pub(crate) async fn recover_catalog_publication_state(&self) -> Result<()> {
         self.publication
             .recover_catalog_publication(self.publisher.authority())
-            .await
-    }
-
-    /// Journal and materialize the v5-to-v6 catalog transition before daemon
-    /// listeners or observational status surfaces become available.
-    ///
-    /// `ProjectCatalog` decodes v5 into an equal logical v6 image for recovery,
-    /// but this explicit transition is the only normal-daemon path allowed to
-    /// replace the raw durable predecessor. Its exact backup is established
-    /// before the prepared publication journal.
-    pub(crate) async fn migrate_catalog_schema_if_needed(&self) -> Result<()> {
-        self.publication
-            .migrate_catalog_schema_if_needed(self.publication_context())
             .await
     }
 
