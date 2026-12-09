@@ -1,5 +1,5 @@
 use super::availability_runtime::PendingInitialAvailabilityGuard;
-use super::publication_store::PublicationGuard;
+use super::catalog_publication_store::PublicationGuard;
 use super::publisher_runtime::PublisherColdAdmission;
 use super::service_reconcile::{ConfigTransitionPlan, PrepublicationStopOptions};
 #[cfg(test)]

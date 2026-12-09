@@ -2,7 +2,7 @@
 
 use super::super::*;
 use super::support::*;
-use crate::manager::publication_store::ConcurrencyGuard;
+use crate::manager::catalog_publication_store::ConcurrencyGuard;
 use crate::service::exec::ExecController;
 use crate::state::StateSaveFault;
 use axum::{

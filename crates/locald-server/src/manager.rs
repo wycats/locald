@@ -3,13 +3,13 @@
 mod agent_workspace;
 mod availability_convergence;
 mod availability_runtime;
+mod catalog_publication_store;
 mod config_apply;
 mod drafts;
 mod lifecycle_transactions;
 mod log_hub;
 mod project_commands;
 mod project_verification;
-mod publication_store;
 mod publisher_runtime;
 mod runtime_recovery;
 mod service_projection;
@@ -28,16 +28,16 @@ use availability_runtime::{
 use availability_runtime::{
     AvailabilityRuntime, PendingInitialAvailabilityGuard, SharedAvailabilityClock,
 };
+pub use catalog_publication_store::HostSetWriter;
+use catalog_publication_store::{
+    CatalogPublicationOutcome, PublicationContext, PublicationGuard, PublicationStore,
+};
 use config_apply::{ConfigApplyOptions, ConfigIdentityExpectation, ConfigPhysicalIdentity};
 use lifecycle_transactions::{CataloguedLifecycleTarget, LifecycleTargetResolution};
 pub(crate) use log_hub::InstanceLogEntry;
 #[cfg(test)]
 use log_hub::LogBuffer;
 use log_hub::LogHub;
-pub use publication_store::HostSetWriter;
-use publication_store::{
-    CatalogPublicationOutcome, PublicationContext, PublicationGuard, PublicationStore,
-};
 use publisher_runtime::PublisherRuntime;
 #[cfg(test)]
 use publisher_runtime::{
