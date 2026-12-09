@@ -2,7 +2,7 @@
 
 use super::super::*;
 use super::support::*;
-use crate::manager::publication_store::CompleteHostSetSyncFailure;
+use crate::manager::catalog_publication_store::CompleteHostSetSyncFailure;
 use locald_core::DomainError;
 use locald_core::config::{ExecServiceConfig, LocaldConfig, ServiceConfig};
 use locald_core::registry::Registry;

@@ -1,7 +1,7 @@
 use super::ProcessManager;
+use super::catalog_publication_store::CompleteHostSetSyncFailure;
 use super::config_apply::{ConfigApplyOptions, ConfigIdentityExpectation, ConfigPhysicalIdentity};
 use super::lifecycle_transactions::LifecycleTargetResolution;
-use super::publication_store::CompleteHostSetSyncFailure;
 #[cfg(test)]
 use super::test_hooks::{HookPoint, TestCounter};
 use crate::publication::{

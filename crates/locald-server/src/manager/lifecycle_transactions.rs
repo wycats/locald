@@ -1,6 +1,6 @@
 use super::ProcessManager;
 use super::availability_runtime::AvailabilityManagementState;
-use super::publication_store::{
+use super::catalog_publication_store::{
     CatalogPublicationOutcome, PublicationGuard, catalog_publication_outcome,
 };
 use crate::lifecycle_migration::{
