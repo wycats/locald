@@ -1,5 +1,6 @@
 use super::ProcessManager;
 use super::availability_runtime::AvailabilityRuntimeIdentity;
+use super::service_projection::format_routed_domain_url;
 use crate::agent_context::resolve_agent_workspace;
 use anyhow::{Context, Result};
 use locald_core::registry::Registry;
@@ -520,10 +521,7 @@ impl ProcessManager {
     }
 
     pub(super) fn agent_https_url(domain: &str, advertised_https_port: u16) -> String {
-        match advertised_https_port {
-            443 => format!("https://{domain}"),
-            port => format!("https://{domain}:{port}"),
-        }
+        format_routed_domain_url(domain, (None, Some(advertised_https_port)))
     }
 }
 
