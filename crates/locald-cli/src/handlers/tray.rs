@@ -3,7 +3,6 @@ use crate::error::{CliError, CliResult};
 
 #[cfg(target_os = "macos")]
 pub(super) fn handle_tray(command: &TrayCommands) -> CliResult<()> {
-    use anyhow::Context;
     use std::io::IsTerminal;
 
     match command {
@@ -40,7 +39,7 @@ pub(super) fn handle_tray(command: &TrayCommands) -> CliResult<()> {
                 let bundle_path = locald_utils::agent::agent_bundle_path()?;
                 if let Err(reason) = locald_utils::agent::verify_bundle_integrity(
                     &bundle_path,
-                    crate::macos_setup::AGENT_BUNDLE_BYTES,
+                    crate::macos::AGENT_BUNDLE_BYTES,
                     None,
                 ) {
                     eprintln!(
@@ -48,30 +47,22 @@ pub(super) fn handle_tray(command: &TrayCommands) -> CliResult<()> {
                         crate::style::WARN
                     );
                     // Stop the running agent before swapping the bundle.
-                    #[allow(clippy::disallowed_methods)]
-                    let _ = std::process::Command::new("launchctl")
-                        .args(["stop", "com.locald.agent"])
-                        .output();
-                    crate::macos_setup::install_agent_bundle_for_current_user(
-                        crate::macos_setup::AGENT_BUNDLE_BYTES,
+                    crate::macos::launchctl::stop_agent_best_effort();
+                    crate::macos::install_agent_bundle_for_current_user(
+                        crate::macos::AGENT_BUNDLE_BYTES,
                     )?;
                 }
             }
 
-            run_launchctl("start")?;
+            crate::macos::launchctl::run_agent_action("start")?;
         }
         TrayCommands::Stop => {
-            run_launchctl("stop")?;
+            crate::macos::launchctl::run_agent_action("stop")?;
         }
         TrayCommands::Status => {
             let plist_path = launch_agent_plist_path()?;
             let pinned_daemon_path = read_launch_agent_daemon_path(&plist_path)?;
-
-            #[allow(clippy::disallowed_methods)]
-            let output = std::process::Command::new("launchctl")
-                .args(["list", "com.locald.agent"])
-                .output()
-                .context("Failed to run launchctl list")?;
+            let output = crate::macos::launchctl::list_agent_output()?;
 
             if output.status.success() {
                 // launchctl list succeeds when loaded, but the agent
@@ -100,8 +91,8 @@ pub(super) fn handle_tray(command: &TrayCommands) -> CliResult<()> {
                 ));
             }
 
-            run_launchctl("stop")?;
-            run_launchctl("start")?;
+            crate::macos::launchctl::run_agent_action("stop")?;
+            crate::macos::launchctl::run_agent_action("start")?;
         }
     }
 
@@ -120,27 +111,8 @@ pub(super) fn handle_tray(command: &TrayCommands) -> CliResult<()> {
 fn launch_agent_plist_path() -> CliResult<std::path::PathBuf> {
     use anyhow::Context;
 
-    Ok(dirs::home_dir()
-        .context("Could not determine home directory")?
-        .join("Library/LaunchAgents/com.locald.agent.plist"))
-}
-
-#[cfg(target_os = "macos")]
-fn run_launchctl(action: &str) -> CliResult<()> {
-    use anyhow::Context;
-
-    #[allow(clippy::disallowed_methods)]
-    let status = std::process::Command::new("launchctl")
-        .args([action, "com.locald.agent"])
-        .status()
-        .with_context(|| format!("Failed to run launchctl {action}"))?;
-
-    if !status.success() {
-        return Err(CliError::message(format!(
-            "launchctl {action} failed with status: {status}"
-        )));
-    }
-    Ok(())
+    let home = dirs::home_dir().context("Could not determine home directory")?;
+    Ok(crate::macos::paths::launch_agent_plist_path(&home))
 }
 
 #[cfg(target_os = "macos")]

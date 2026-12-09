@@ -91,7 +91,7 @@ fn handle_setup() -> CliResult<()> {
 
     #[cfg(target_os = "macos")]
     {
-        crate::macos_setup::run_setup()?;
+        crate::macos::run_setup()?;
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -282,7 +282,7 @@ fn run_macos_teardown() -> CliResult<()> {
         let s = cliclack::spinner();
         s.start("Removing menu bar agent...");
 
-        let teardown = match crate::macos_setup::begin_teardown_transaction() {
+        let teardown = match crate::macos::begin_teardown_transaction() {
             Ok(teardown) => teardown,
             Err(error) => {
                 s.error(format!("locald runtime quiescence failed: {error}"));
@@ -307,7 +307,7 @@ fn run_macos_teardown() -> CliResult<()> {
         // still fenced by the teardown transaction.
         let s = cliclack::spinner();
         s.start("Removing privileged helper...");
-        match crate::macos_helper::remove() {
+        match crate::macos::helper::remove() {
             Ok(()) => s.stop("Privileged helper removed"),
             Err(error) => {
                 s.error(format!("Privileged helper removal failed: {error}"));
