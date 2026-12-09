@@ -40,7 +40,6 @@ depends_on = ["db"]
     let canonical_project_path = tokio::fs::canonicalize(&project_path).await?;
     let project_path = canonical_project_path.to_string_lossy();
     let project_path_field = format!("project_path: \"{project_path}\"");
-    let editor_id_field = format!("id: \"{}\"", ctx.sandbox);
     let up_start_idx = daemon_log
         .match_indices("Received request: EnsureProject")
         .find_map(|(idx, _)| {
@@ -49,20 +48,16 @@ depends_on = ["db"]
                 .then_some(idx)
         })
         .expect("explicit up should seed trusted launch context");
-    let editor_attach_idx = daemon_log
-        .match_indices("Received request: ProjectAttach")
+    let editor_ensure_idx = daemon_log
+        .match_indices("Received request: EditorEnsureProject")
         .find_map(|(idx, _)| {
             let line = daemon_log[idx..].lines().next()?;
-            (line.contains(&project_path_field)
-                && line.contains("source: Editor")
-                && line.contains("name: \"locald-e2e\"")
-                && line.contains(&editor_id_field))
-            .then_some(idx)
+            line.contains(&project_path_field).then_some(idx)
         })
-        .expect("test editor owner should attach");
+        .expect("test editor owner should ensure project");
     assert!(
-        up_start_idx < editor_attach_idx,
-        "explicit up must seed trusted launch context before editor attachment"
+        up_start_idx < editor_ensure_idx,
+        "explicit up must seed trusted launch context before editor ensure"
     );
 
     let db_start_idx = daemon_log

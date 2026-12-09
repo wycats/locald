@@ -532,18 +532,6 @@ pub enum ConfigCommands {
 pub enum RegistryCommands {
     /// List registered projects
     List,
-    /// Pin a project (keep it running)
-    Pin {
-        /// Path to the project (default: current directory)
-        #[arg(default_value = ".")]
-        path: std::path::PathBuf,
-    },
-    /// Unpin a project
-    Unpin {
-        /// Path to the project (default: current directory)
-        #[arg(default_value = ".")]
-        path: std::path::PathBuf,
-    },
     /// Forget missing catalog records while preserving project data
     Clean,
 }
@@ -556,39 +544,6 @@ pub enum ProjectCommands {
         #[command(subcommand)]
         command: EditorCommands,
     },
-    /// Register an attachment (editor, CLI, or pin).
-    Attach {
-        path: std::path::PathBuf,
-        /// Attachment source: editor or cli.
-        #[arg(long)]
-        source: Option<String>,
-        /// Editor name (required when source=editor).
-        #[arg(long)]
-        editor_name: Option<String>,
-        /// Editor id (required when source=editor).
-        #[arg(long)]
-        editor_id: Option<String>,
-        /// Editor process id (used to reap stale editor attachments).
-        #[arg(long, hide = true)]
-        editor_pid: Option<u32>,
-        /// Machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Remove an attachment.
-    Detach {
-        path: std::path::PathBuf,
-        /// Attachment source: editor or cli.
-        #[arg(long)]
-        source: Option<String>,
-        /// Editor id (required when source=editor).
-        #[arg(long)]
-        editor_id: Option<String>,
-    },
-    /// Force-start services (emergency override).
-    Start { path: std::path::PathBuf },
-    /// Force-stop services (emergency override).
-    Stop { path: std::path::PathBuf },
     /// Restart this project's locald-managed services as one lifecycle operation.
     #[command(hide = true)]
     Restart {
@@ -608,7 +563,7 @@ pub enum ProjectCommands {
         /// Machine-readable JSON output.
         #[arg(long)]
         json: bool,
-        /// Filter: active, pinned, recent, all.
+        /// Filter: active, always-on, recent, all.
         #[arg(long)]
         filter: Option<String>,
     },

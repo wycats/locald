@@ -346,7 +346,6 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
         .await
         .expect("inspect unregistered replacement");
     assert!(status.project_name.is_none());
-    assert!(status.attachments.is_empty());
     assert!(!status.is_running);
     assert!(status.services.is_empty());
     assert!(status.service_details.is_empty());
@@ -372,7 +371,6 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
         .find(|entry| entry.project_path == canonical)
         .expect("sanitized replacement entry remains visible");
     assert!(replacement_entry.project_name.is_none());
-    assert!(replacement_entry.attachments.is_empty());
     assert!(!replacement_entry.is_running);
     assert_eq!(replacement_entry.section, ProjectSection::Recent);
     let listed_availability = replacement_entry
@@ -386,7 +384,7 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
             .iter()
             .any(|reason| reason.code == "unregistered")
     );
-    for filter in [ProjectFilter::Active, ProjectFilter::Pinned] {
+    for filter in [ProjectFilter::Active, ProjectFilter::AlwaysOn] {
         assert!(
             manager
                 .project_list(Some(filter))

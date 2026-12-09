@@ -22,7 +22,6 @@ const attached = (path: string, name = 'shop'): ProjectListEntry => ({
 	project_name: name,
 	project_path: path,
 	section: 'Active',
-	attachments: [],
 	is_running: true
 });
 const read = (search: string, projects: ProjectListEntry[] = [], services: ServiceStatus[] = []) =>

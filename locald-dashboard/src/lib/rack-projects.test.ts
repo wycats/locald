@@ -19,7 +19,6 @@ const attached = (
 	project_name: 'shop',
 	project_path: path,
 	section,
-	attachments: [],
 	is_running: true
 });
 

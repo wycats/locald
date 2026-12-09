@@ -36,7 +36,6 @@ export interface ProjectStatusInfo {
   project_name: string | null;
   services: string[];
   service_details: ServiceStatus[];
-  attachments: unknown[];
   is_running: boolean;
   availability?: {
     desired: boolean;

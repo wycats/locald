@@ -35,7 +35,6 @@ const attached: ProjectListEntry = {
 	project_name: 'shop',
 	project_path: path,
 	section: 'Active',
-	attachments: [],
 	is_running: true
 };
 

@@ -295,7 +295,14 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
         .await
         .expect("inspect editor project");
     assert!(
-        status.attachments.is_empty(),
+        manager
+            .attachments
+            .lock()
+            .await
+            .snapshot()
+            .project(&project_path)
+            .attachments
+            .is_empty(),
         "semantic editor ensure must not dual-write AttachmentStore"
     );
     let availability = status

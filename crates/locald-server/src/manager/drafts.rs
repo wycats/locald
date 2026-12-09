@@ -705,7 +705,6 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         let first = start(&pm, &path).await;
         let before = pm.project_status(&path).await.unwrap();
         assert!(before.availability.as_ref().unwrap().always_on);
-        assert!(before.attachments.is_empty());
         assert!(before.availability.as_ref().unwrap().demands.is_empty());
         let pid = before.service_details[0].pid;
         assert!(pid.is_some());

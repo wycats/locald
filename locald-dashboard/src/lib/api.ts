@@ -62,9 +62,6 @@ export interface ProjectListEntry {
 	draft?: { configuration: string; terminal: string | null };
 	project_path: string;
 	project_name: string | null;
-	attachments: Array<{
-		source: { Editor?: { name: string; id: string }; CLI?: { pid: number }; Pin?: null };
-	}>;
 	is_running: boolean;
 	section: 'Active' | 'AlwaysOn' | 'Recent';
 	availability?: ProjectAvailabilityStatus;
