@@ -2417,19 +2417,29 @@ mod native_startup_control_tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         let catalog = super::CatalogWriterLock::acquire_at(&data.join("catalog.writer.lock"));
-        helper_lifetime
-            .set_read_timeout(Some(Duration::from_millis(25)))
-            .unwrap();
-        let mut byte = [0];
-        let helper_before_exit = helper_lifetime.read(&mut byte);
+        let read_bounded = |stream: &mut std::os::unix::net::UnixStream, timeout: Duration| {
+            let read_deadline = Instant::now() + timeout;
+            let mut byte = [0];
+            loop {
+                let Some(remaining) = read_deadline.checked_duration_since(Instant::now()) else {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "read deadline elapsed",
+                    ));
+                };
+                stream.set_read_timeout(Some(remaining)).unwrap();
+                match stream.read(&mut byte) {
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            }
+        };
+        let helper_before_exit = read_bounded(&mut helper_lifetime, Duration::from_millis(25));
         let still_running = matches!(
             &helper_before_exit,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
         );
-        helper_lifetime
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let helper_exit = helper_lifetime.read(&mut byte);
+        let helper_exit = read_bounded(&mut helper_lifetime, Duration::from_secs(10));
         assert!(
             matches!(helper_exit, Ok(0)),
             "helper must exit normally within the read deadline: {helper_exit:?}; \
