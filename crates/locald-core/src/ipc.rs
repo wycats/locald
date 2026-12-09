@@ -1,6 +1,5 @@
 use crate::attachments::{
-    AttachmentSource, EditorSession, ManualCliSession, ProjectFilter, ProjectListEntry,
-    ProjectStatusInfo,
+    AttachmentSource, EditorSession, ProjectFilter, ProjectListEntry, ProjectStatusInfo,
 };
 use crate::availability::{AvailabilityReason, DemandKey, ProjectLifecycleState};
 use crate::config::{ServiceConfig, TypedServiceConfig};
@@ -424,16 +423,6 @@ pub enum IpcRequest {
         /// context for host-process services.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_path: Option<String>,
-        /// Retry-stable log-following CLI session paired with this Start.
-        ///
-        /// Current following clients provide it so the daemon can journal the
-        /// compatibility owner and both of its demands before convergence.
-        /// Older clients omit it after publishing a generic CLI attachment;
-        /// the daemon pairs that owner through kernel-authenticated peer PID.
-        /// Non-following clients omit it without a process attachment and
-        /// receive the ordinary Manual CLI demand.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        manual_cli_session: Option<ManualCliSession>,
     },
     /// Stop a service by name.
     ///

@@ -140,87 +140,6 @@ async fn fieldless_cli_attach_converges_after_an_unpaired_owner_exits() {
 }
 
 #[tokio::test]
-async fn retried_paired_start_reuses_one_manual_cli_owner_and_demand() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("retried-cli-start-project");
-    let (mut manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "retried-cli-start").await;
-    write_availability_worker_config(
-        &project_path,
-        "retried-cli-start",
-        "retried-cli-start.localhost",
-        &["web"],
-    );
-    manager.factories.insert(
-        0,
-        MockServiceFactory::retry_prepare(
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicUsize::new(0)),
-        ),
-    );
-    let session = ManualCliSession::new(std::process::id());
-
-    manager
-        .start_with_manual_cli_session(project_path.clone(), None, false, Some(session))
-        .await
-        .expect("publish paired Manual CLI start");
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load first paired-start availability");
-    let first = availability
-        .snapshot()
-        .await
-        .expect("read first paired-start availability");
-
-    manager
-        .start_with_manual_cli_session(project_path.clone(), None, false, Some(session))
-        .await
-        .expect("retry the same paired Manual CLI start");
-    let retried = availability
-        .snapshot()
-        .await
-        .expect("read retried paired-start availability");
-    assert_eq!(retried.activity_generation(), first.activity_generation());
-    assert_eq!(retried.demands().len(), 2);
-    let session_demand =
-        manual_cli_session_demand(&session).expect("construct retried Manual CLI session demand");
-    let process_demand = availability_demand_for_attachment_source(&session.attachment_source())
-        .expect("construct retried process demand")
-        .expect("Manual CLI session has a process demand");
-    assert!(
-        retried
-            .demands()
-            .iter()
-            .any(|lease| lease.key() == &session_demand)
-    );
-    assert!(
-        retried
-            .demands()
-            .iter()
-            .any(|lease| lease.key() == &process_demand)
-    );
-    let attachments = manager
-        .attachments
-        .lock()
-        .await
-        .snapshot()
-        .project(&project_path)
-        .attachments;
-    assert_eq!(
-        attachments
-            .iter()
-            .filter(|attachment| attachment.source == session.attachment_source())
-            .count(),
-        1
-    );
-
-    manager
-        .project_pause_availability(&project_path)
-        .await
-        .expect("clean up retried paired-start project");
-}
-
-#[tokio::test]
 async fn generic_cli_detach_preserves_an_independently_owned_manual_demand() {
     let dir = tempdir().expect("create temporary directory");
     let project_path = dir.path().join("generic-cli-detach-project");
@@ -4490,7 +4409,6 @@ PATH = "/usr/bin:/bin"
             project_path.clone(),
             None,
             false,
-            None,
             Some(std::process::id()),
             Some("/usr/bin:/bin".to_owned()),
         )
@@ -5142,7 +5060,6 @@ async fn availability_convergence_stale_start_cannot_reregister_removed_instance
             CataloguedStartRequest {
                 event_tx: None,
                 verbose: false,
-                manual_cli_session: None,
                 legacy_cli_peer_pid: None,
                 trusted_launch_path: None,
             },

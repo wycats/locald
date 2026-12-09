@@ -13,36 +13,6 @@ use std::time::{Duration, UNIX_EPOCH};
 use tempfile::tempdir;
 use tokio::sync::Mutex;
 
-#[test]
-fn compatibility_status_keeps_manual_cli_session_identity_private() {
-    let project_path = PathBuf::from("/tmp/manual-cli-status");
-    let session = ManualCliSession::new(42);
-    let session_id = session.id().to_string();
-    let mut snapshot = AttachmentStoreSnapshot::default();
-    snapshot.replace_project(
-        &project_path,
-        vec![Attachment {
-            project_path: project_path.clone(),
-            source: session.attachment_source(),
-            created_at: SystemTime::UNIX_EPOCH,
-        }],
-        false,
-    );
-
-    let visible =
-        ProcessManager::compatibility_attachments_for_display(&snapshot, &project_path, None);
-
-    assert!(matches!(
-        visible.first().map(|attachment| &attachment.source),
-        Some(AttachmentSource::CLI { pid: 42 })
-    ));
-    assert!(
-        !serde_json::to_string(&visible)
-            .expect("serialize compatibility status")
-            .contains(&session_id)
-    );
-}
-
 #[tokio::test]
 async fn catalog_publication_commits_hosts_catalog_and_live_index_as_one_transition() {
     let (_directory, mut manager, catalog_base, catalog_target, _previous_hosts, candidate_hosts) =
@@ -1202,7 +1172,6 @@ async fn legacy_cli_attach_defers_convergence_to_its_streamed_start() {
             project_path.clone(),
             Some(event_tx),
             false,
-            None,
             Some(peer_pid),
             Some("/usr/bin:/bin".to_owned()),
         )
@@ -1290,7 +1259,6 @@ async fn mismatched_legacy_start_peer_keeps_an_independent_manual_demand() {
             project_path.clone(),
             None,
             false,
-            None,
             Some(different_peer_pid),
             Some("/usr/bin:/bin".to_owned()),
         )

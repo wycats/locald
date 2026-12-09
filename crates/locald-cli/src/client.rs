@@ -233,22 +233,6 @@ pub fn stream_logs(
     Ok(())
 }
 
-pub fn stream_boot_events(request: &IpcRequest) -> CliResult<()> {
-    let (mut stream, _socket_display) = connect_to_daemon()?;
-    stream_boot_events_on_stream(&mut stream, request)
-}
-
-fn stream_boot_events_on_stream(stream: &mut UnixStream, request: &IpcRequest) -> CliResult<()> {
-    match stream_boot_events_response_on_stream(stream, request)? {
-        IpcResponse::Ok => Ok(()),
-        IpcResponse::Error(message) => Err(DaemonError::RequestFailed { message }.into()),
-        response => Err(DaemonError::RequestFailed {
-            message: format!("unexpected streamed start response: {response:?}"),
-        }
-        .into()),
-    }
-}
-
 pub fn stream_project_ensure(request: &IpcRequest) -> CliResult<IpcResponse> {
     let (mut stream, _socket_display) = connect_to_daemon()?;
     stream_boot_events_response_on_stream(&mut stream, request)
@@ -285,10 +269,7 @@ fn stream_boot_events_response_on_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        send_request_on_stream, serialize_request, stream_boot_events_on_stream,
-        stream_boot_events_response_on_stream,
-    };
+    use super::{send_request_on_stream, serialize_request, stream_boot_events_response_on_stream};
     #[cfg(target_os = "macos")]
     use super::{send_request_on_verified_stream, send_request_on_verified_stream_with_timeout};
     use locald_core::{
@@ -323,7 +304,6 @@ mod tests {
             project_path: "/tmp/project".into(),
             verbose: false,
             launch_path: Some("x".repeat(locald_core::ipc::MAX_IPC_REQUEST_BYTES)),
-            manual_cli_session: None,
         };
 
         let error = serialize_request(&request).expect_err("oversized IPC request must fail");
@@ -340,7 +320,7 @@ mod tests {
             let _ = server.read(&mut request).unwrap();
         });
 
-        let error = stream_boot_events_on_stream(&mut client, &IpcRequest::Ping)
+        let error = stream_boot_events_response_on_stream(&mut client, &IpcRequest::Ping)
             .expect_err("EOF before a final response must fail");
         server_thread.join().unwrap();
 

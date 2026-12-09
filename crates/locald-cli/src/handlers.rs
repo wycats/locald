@@ -73,9 +73,6 @@ fn format_attachment_source(source: &AttachmentSource) -> String {
     match source {
         AttachmentSource::Editor { name, id, .. } => format!("editor:{name} ({id})"),
         AttachmentSource::CLI { pid } => format!("cli:{pid}"),
-        AttachmentSource::ManualCLI(session) => {
-            format!("cli:{} (manual session)", session.pid())
-        }
         AttachmentSource::Runtime => "runtime (legacy)".to_string(),
         AttachmentSource::Pin => "pin".to_string(),
     }
