@@ -195,14 +195,10 @@ describe('keeping a project available', () => {
 		);
 	});
 
-	it('gives an editor or connected tool no clock time, because it keeps renewing', () => {
+	it('gives an editor no clock time, because it keeps renewing', () => {
 		const vscode = off({ demands: [demand('vs_code_window', at(2))], next_transition_at: at(2) });
 		expect(vscode.outlook).toBe(
 			'VS Code recently reported this project open. locald may stop its servers a few minutes after the VS Code window closes.'
-		);
-		const tool = off({ demands: [demand('legacy_process_attachment', at(2))] });
-		expect(tool.outlook).toBe(
-			'A connected tool requested that this project stay available. locald may stop its servers a few minutes after that tool disconnects.'
 		);
 	});
 

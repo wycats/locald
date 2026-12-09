@@ -883,7 +883,7 @@ impl ProcessManager {
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
         verbose: bool,
     ) -> Result<()> {
-        self.start_with_request_provenance(path, event_tx, verbose, None, None)
+        self.start_with_request_provenance(path, event_tx, verbose, None)
             .await
     }
 
@@ -892,17 +892,10 @@ impl ProcessManager {
         path: PathBuf,
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
         verbose: bool,
-        legacy_cli_peer_pid: Option<u32>,
         trusted_launch_path: Option<String>,
     ) -> Result<()> {
-        self.start_with_request_provenance(
-            path,
-            event_tx,
-            verbose,
-            legacy_cli_peer_pid,
-            trusted_launch_path,
-        )
-        .await
+        self.start_with_request_provenance(path, event_tx, verbose, trusted_launch_path)
+            .await
     }
 
     async fn start_with_request_provenance(
@@ -910,7 +903,6 @@ impl ProcessManager {
         path: PathBuf,
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
         verbose: bool,
-        legacy_cli_peer_pid: Option<u32>,
         trusted_launch_path: Option<String>,
     ) -> Result<()> {
         self.ensure_accepting_lifecycle_requests()?;
@@ -924,7 +916,6 @@ impl ProcessManager {
                         CataloguedStartRequest {
                             event_tx,
                             verbose,
-                            legacy_cli_peer_pid,
                             trusted_launch_path,
                         },
                     )
@@ -950,7 +941,6 @@ impl ProcessManager {
                 CataloguedStartRequest {
                     event_tx,
                     verbose,
-                    legacy_cli_peer_pid,
                     trusted_launch_path,
                 },
             )

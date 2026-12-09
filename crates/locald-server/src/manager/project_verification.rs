@@ -255,8 +255,6 @@ impl ProcessManager {
         self.availability.load(instance_id).await?;
         self.recover_previous_runtime_for_instance(instance_id)
             .await?;
-        self.revalidate_previous_attachment_owners(instance_id)
-            .await?;
         self.hydrate_project_publisher_availability_state(instance_id)
             .await?;
 

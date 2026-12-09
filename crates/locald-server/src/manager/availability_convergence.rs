@@ -167,10 +167,7 @@ impl ProcessManager {
     }
 
     /// Dispatch only retry deadlines that have arrived, without sweeping
-    /// unrelated lifecycle leases. The maintenance loop uses this before the
-    /// bulk compatibility-owner reaper so a slow unrelated owner cannot hide
-    /// an advertised retry deadline. Live owners of the due instances are
-    /// revalidated first.
+    /// Dispatch due availability retries before the global lease sweep.
     pub(crate) async fn converge_due_project_availability_retries(
         &self,
     ) -> AvailabilityRetryDispatch {
@@ -185,23 +182,9 @@ impl ProcessManager {
             registry.instances.keys().copied().collect::<Vec<_>>()
         };
         let due_instance_ids = self.availability.due_retry_instance_ids(&instance_ids);
-        let due_instance_set = due_instance_ids.iter().copied().collect::<HashSet<_>>();
-        let failed_revalidations = self
-            .reconcile_legacy_attachment_owners_for_instances(&due_instance_set)
+        let dispatch = self
+            .converge_due_project_availability_retries_for(&due_instance_ids)
             .await;
-        let eligible_instance_ids = due_instance_ids
-            .into_iter()
-            .filter(|instance_id| !failed_revalidations.contains(instance_id))
-            .collect::<Vec<_>>();
-        let mut dispatch = self
-            .converge_due_project_availability_retries_for(&eligible_instance_ids)
-            .await;
-        for instance_id in failed_revalidations {
-            dispatch.retry_instances_seen.insert(instance_id);
-            if let Some(claim) = self.availability.queue_overdue_retry(instance_id) {
-                dispatch.queued_retries.push(claim);
-            }
-        }
         for instance_id in dispatch.retry_instances_seen.iter().copied() {
             self.converge_background_availability_lifecycle_only(instance_id)
                 .await;

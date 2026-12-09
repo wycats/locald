@@ -40,9 +40,6 @@ pub const AGENT_REVIEW_GRACE: Duration = Duration::from_mins(30);
 /// How long an agent-conversation demand remains live without renewal.
 pub const AGENT_DEMAND_TTL: Duration = Duration::from_mins(45);
 
-/// How long a process-bound compatibility demand survives without revalidation.
-pub const LEGACY_PROCESS_DEMAND_TTL: Duration = Duration::from_mins(2);
-
 /// The default delay before stopping after the final live demand disappears.
 pub const SHUTDOWN_COOLDOWN: Duration = Duration::from_mins(2);
 
@@ -134,7 +131,6 @@ pub enum DemandKind {
     ManualCli,
     VsCodeWindow,
     AgentConversation,
-    LegacyProcessAttachment,
     StoppedPageResume,
 }
 
@@ -212,7 +208,6 @@ impl DemandKind {
             Self::ManualCli => "Manual CLI",
             Self::VsCodeWindow => "VS Code window",
             Self::AgentConversation => "Agent conversation",
-            Self::LegacyProcessAttachment => "Legacy process attachment",
             Self::StoppedPageResume => "Explicit resume",
         }
     }
@@ -222,16 +217,13 @@ impl DemandKind {
             Self::ManualCli | Self::StoppedPageResume => MANUAL_DEMAND_TTL,
             Self::VsCodeWindow => VSCODE_DEMAND_TTL,
             Self::AgentConversation => AGENT_DEMAND_TTL,
-            Self::LegacyProcessAttachment => LEGACY_PROCESS_DEMAND_TTL,
         }
     }
 
     const fn accepts_owner_state(self, has_owner: bool) -> bool {
         match self {
             Self::ManualCli => true,
-            Self::VsCodeWindow | Self::AgentConversation | Self::LegacyProcessAttachment => {
-                has_owner
-            }
+            Self::VsCodeWindow | Self::AgentConversation => has_owner,
             Self::StoppedPageResume => !has_owner,
         }
     }
@@ -241,7 +233,6 @@ impl DemandKind {
             Self::ManualCli => b"manual_cli",
             Self::VsCodeWindow => b"vs_code_window",
             Self::AgentConversation => b"agent_conversation",
-            Self::LegacyProcessAttachment => b"legacy_process_attachment",
             Self::StoppedPageResume => b"stopped_page_resume",
         }
     }
@@ -331,11 +322,6 @@ impl DemandKey {
         conversation: &crate::AgentConversationKey,
     ) -> Result<Self, DemandKeyError> {
         Self::agent_conversation(conversation.as_opaque_str())
-    }
-
-    /// A process-bound compatibility demand imported from legacy state.
-    pub fn legacy_process_attachment(private_identity: &str) -> Result<Self, DemandKeyError> {
-        Self::owned(DemandKind::LegacyProcessAttachment, private_identity)
     }
 
     /// The singleton demand created by an explicit dashboard or stopped-page Resume action.
@@ -2218,21 +2204,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_process_lease_has_a_bounded_canonical_deadline() {
-        let now = UNIX_EPOCH + Duration::from_secs(START_SECONDS);
-        let lease = DemandLease::new(
-            DemandKey::legacy_process_attachment("process-42")
-                .expect("construct legacy process demand"),
-            1,
-            now,
-        )
-        .expect("construct legacy process lease");
-
-        assert_eq!(lease.expires_at(), Some(now + LEGACY_PROCESS_DEMAND_TTL));
-        assert!(lease.validate(1).is_ok());
-    }
-
-    #[test]
     fn lease_validation_enforces_canonical_deadline() {
         let now = UNIX_EPOCH + Duration::from_secs(START_SECONDS);
         let mut lease =
@@ -2333,15 +2304,14 @@ mod tests {
     #[test]
     fn prepared_validation_rejects_invalid_keys_in_noop_demand_operations() {
         let effective_at = UNIX_EPOCH + Duration::from_secs(START_SECONDS);
-        let key =
-            DemandKey::legacy_process_attachment("process-42").expect("construct process demand");
+        let key = DemandKey::vs_code_window("window-42").expect("construct window demand");
         let operations = [
             AvailabilityBatchOperation::RenewDemand(key.clone()),
             AvailabilityBatchOperation::RevalidateDemand(key.clone()),
             AvailabilityBatchOperation::ReleaseDemand(key.clone()),
             AvailabilityBatchOperation::ImportDemand {
                 key,
-                acquired_at: effective_at - LEGACY_PROCESS_DEMAND_TTL,
+                acquired_at: effective_at - VSCODE_DEMAND_TTL,
             },
         ];
 
@@ -2449,30 +2419,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_revalidation_extends_an_expired_lease_at_its_original_generation() {
+    async fn revalidation_extends_an_expired_lease_at_its_original_generation() {
         let fixture = Fixture::new();
         let clock = FakeClock::new(START_SECONDS);
         let project_instance_id = instance_id(35);
         let mut store = fake_store(&fixture, project_instance_id, clock.clone()).await;
-        let process =
-            DemandKey::legacy_process_attachment("pid-42").expect("construct process demand");
+        let window = DemandKey::vs_code_window("window-42").expect("construct window demand");
         store
             .apply_batch(
                 &AvailabilityBatch::new(clock.time())
-                    .with_operation(AvailabilityBatchOperation::EnsureDemand(process.clone()))
+                    .with_operation(AvailabilityBatchOperation::EnsureDemand(window.clone()))
                     .with_operation(AvailabilityBatchOperation::PauseProject),
             )
             .await
-            .expect("seed paused process demand");
+            .expect("seed paused window demand");
 
-        clock.advance(LEGACY_PROCESS_DEMAND_TTL + Duration::from_secs(1));
+        clock.advance(VSCODE_DEMAND_TTL + Duration::from_secs(1));
         store
             .apply_batch(
                 &AvailabilityBatch::new(clock.time())
-                    .with_operation(AvailabilityBatchOperation::RevalidateDemand(process)),
+                    .with_operation(AvailabilityBatchOperation::RevalidateDemand(window)),
             )
             .await
-            .expect("revalidate process-proven owner");
+            .expect("revalidate live owner");
 
         let snapshot = store.snapshot().await.expect("load revalidated state");
         assert_eq!(snapshot.activity_generation(), 1);
@@ -2480,33 +2449,32 @@ mod tests {
         assert_eq!(snapshot.demands().len(), 1);
         assert_eq!(
             snapshot.demands()[0].expires_at(),
-            Some(clock.time() + LEGACY_PROCESS_DEMAND_TTL)
+            Some(clock.time() + VSCODE_DEMAND_TTL)
         );
         assert!(!snapshot.desired_up_at(clock.time()));
     }
 
     #[tokio::test]
-    async fn process_revalidation_does_not_recreate_a_swept_lease() {
+    async fn revalidation_does_not_recreate_a_swept_lease() {
         let fixture = Fixture::new();
         let clock = FakeClock::new(START_SECONDS);
         let project_instance_id = instance_id(36);
         let mut store = fake_store(&fixture, project_instance_id, clock.clone()).await;
-        let process =
-            DemandKey::legacy_process_attachment("pid-42").expect("construct process demand");
+        let window = DemandKey::vs_code_window("window-42").expect("construct window demand");
         store
-            .ensure_demand(process.clone())
+            .ensure_demand(window.clone())
             .await
-            .expect("seed process demand");
-        clock.advance(LEGACY_PROCESS_DEMAND_TTL + Duration::from_secs(1));
+            .expect("seed window demand");
+        clock.advance(VSCODE_DEMAND_TTL + Duration::from_secs(1));
         store.expire_demands().await.expect("sweep expired demand");
 
         store
             .apply_batch(
                 &AvailabilityBatch::new(clock.time())
-                    .with_operation(AvailabilityBatchOperation::RevalidateDemand(process)),
+                    .with_operation(AvailabilityBatchOperation::RevalidateDemand(window)),
             )
             .await
-            .expect("apply missing process revalidation");
+            .expect("apply missing revalidation");
         let snapshot = store.snapshot().await.expect("load swept state");
         assert_eq!(snapshot.activity_generation(), 1);
         assert!(snapshot.demands().is_empty());
@@ -3087,28 +3055,6 @@ mod tests {
                 .await
                 .expect("derive shutdown deferral")
         );
-    }
-
-    #[tokio::test]
-    async fn stale_legacy_process_demand_expires() {
-        let fixture = Fixture::new();
-        let clock = FakeClock::new(START_SECONDS);
-        let mut store = fake_store(&fixture, instance_id(16), clock.clone()).await;
-        let legacy = DemandKey::legacy_process_attachment("process-42")
-            .expect("construct legacy process demand");
-
-        store
-            .ensure_demand(legacy)
-            .await
-            .expect("acquire legacy process demand");
-        clock.advance(LEGACY_PROCESS_DEMAND_TTL);
-
-        assert_eq!(
-            store.expire_demands().await.expect("expire legacy demand"),
-            1
-        );
-        assert!(store.availability.demands().is_empty());
-        assert!(!store.desired_up().await.expect("derive idle state"));
     }
 
     #[test]

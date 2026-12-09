@@ -261,43 +261,6 @@ pub struct AttachmentStore {
 }
 
 impl AttachmentStoreSnapshot {
-    /// Inspect already-owned compatibility records without resolving checkout
-    /// paths. Startup uses this only after verifying the owning instance.
-    pub fn owned_compatibility_evidence_at<F>(
-        &self,
-        instance: ProjectInstanceId,
-        now: SystemTime,
-        mut pid_alive: F,
-    ) -> Vec<AttachmentCompatibilityEvidence>
-    where
-        F: FnMut(u32) -> bool,
-    {
-        self.instance_owners
-            .iter()
-            .filter(|(_, owner)| **owner == instance)
-            .map(|(path, _)| AttachmentCompatibilityEvidence {
-                project_path: path.clone(),
-                manually_stopped: self.manually_stopped.contains(path),
-                attachments: self
-                    .attachments
-                    .get(path)
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .map(|attachment| {
-                        let alive = AttachmentStore::attachment_alive_for_owner_with(
-                            &attachment,
-                            now,
-                            &mut pid_alive,
-                            false,
-                        );
-                        AttachmentLivenessEvidence { attachment, alive }
-                    })
-                    .collect(),
-            })
-            .collect()
-    }
-
     /// Return the exact compatibility projection for one canonicalized target.
     pub fn project(&self, project_path: &Path) -> AttachmentProjectSnapshot {
         let project_path = AttachmentStore::canonicalize_path(project_path);
@@ -374,11 +337,6 @@ impl AttachmentStoreSnapshot {
         self.instance_owners.insert(project_path, instance_id);
     }
 
-    pub fn clear_instance_owner(&mut self, project_path: &Path) {
-        let project_path = AttachmentStore::canonicalize_path(project_path);
-        self.instance_owners.remove(&project_path);
-    }
-
     /// Validate the invariants required of exact compatibility authority.
     pub fn validate_exact(&self) -> Result<()> {
         for (project_path, attachments) in &self.attachments {
@@ -440,62 +398,6 @@ impl AttachmentStoreSnapshot {
             attachments,
             manually_stopped: project.manually_stopped,
         }
-    }
-
-    /// Remove only the exact observed compatibility record.
-    ///
-    /// Reapers use this compare-and-remove seam so a refreshed editor owner
-    /// with the same stable window identity cannot be detached by stale PID
-    /// evidence captured before the refresh.
-    pub fn remove_exact_attachment(
-        &mut self,
-        project_path: &Path,
-        attachment: &Attachment,
-    ) -> bool {
-        let project_path = AttachmentStore::canonicalize_path(project_path);
-        let Some(existing) = self.attachments.get_mut(&project_path) else {
-            return false;
-        };
-        let mut expected = attachment.clone();
-        expected.project_path.clone_from(&project_path);
-        let Some(index) = existing.iter().position(|item| item == &expected) else {
-            return false;
-        };
-        existing.remove(index);
-        if existing.is_empty() {
-            self.attachments.remove(&project_path);
-            if !self.manually_stopped.contains(&project_path) {
-                self.instance_owners.remove(&project_path);
-            }
-        }
-        true
-    }
-
-    /// Refresh one exact compatibility owner at a caller-selected time.
-    ///
-    /// Semantic editor heartbeats publish this timestamp in the same lifecycle
-    /// transaction as the availability lease renewal. A matching PID-backed
-    /// legacy editor owner is converted to the caller's pidless semantic
-    /// source so later process reconciliation cannot extend a missed heartbeat.
-    pub fn refresh_attachment(
-        &mut self,
-        project_path: &Path,
-        source: &AttachmentSource,
-        refreshed_at: SystemTime,
-    ) -> bool {
-        let project_path = AttachmentStore::canonicalize_path(project_path);
-        let Some(attachments) = self.attachments.get_mut(&project_path) else {
-            return false;
-        };
-        let Some(attachment) = attachments
-            .iter_mut()
-            .find(|attachment| AttachmentStore::matches_source(source, &attachment.source))
-        else {
-            return false;
-        };
-        attachment.source.clone_from(source);
-        attachment.created_at = refreshed_at;
-        true
     }
 }
 
@@ -749,11 +651,6 @@ impl AttachmentStore {
         self.instance_owners.insert(project_path, instance_id);
     }
 
-    pub fn clear_instance_owner(&mut self, project_path: &Path) {
-        let project_path = Self::canonicalize_path(project_path);
-        self.instance_owners.remove(&project_path);
-    }
-
     fn apply_snapshot(&mut self, snapshot: AttachmentStoreSnapshot) {
         self.attachments = snapshot.attachments.into_iter().collect();
         self.manually_stopped = snapshot.manually_stopped.into_iter().collect();
@@ -802,41 +699,9 @@ impl AttachmentStore {
         live_before && !live_after
     }
 
-    pub fn detach_all_non_pin(&mut self, project_path: &Path) -> bool {
-        let path = Self::canonicalize_path(project_path);
-        let Some(entry) = self.attachments.get_mut(&path) else {
-            return false;
-        };
-
-        let live_before = Self::has_live_attachment(entry);
-        entry.retain(|attachment| {
-            matches!(
-                attachment.source,
-                AttachmentSource::Pin | AttachmentSource::Runtime
-            )
-        });
-        let live_after = Self::has_live_attachment(entry);
-
-        if entry.is_empty() {
-            self.attachments.remove(&path);
-            if !self.manually_stopped.contains(&path) {
-                self.instance_owners.remove(&path);
-            }
-        }
-        live_before && !live_after
-    }
-
     pub fn mark_stopped(&mut self, project_path: &Path) {
         let path = Self::canonicalize_path(project_path);
         self.manually_stopped.insert(path);
-    }
-
-    pub fn clear_stopped(&mut self, project_path: &Path) {
-        let path = Self::canonicalize_path(project_path);
-        self.manually_stopped.remove(&path);
-        if !self.attachments.contains_key(&path) {
-            self.instance_owners.remove(&path);
-        }
     }
 
     pub fn is_stopped(&self, project_path: &Path) -> bool {
@@ -853,107 +718,6 @@ impl AttachmentStore {
 
     pub fn all_projects(&self) -> Vec<PathBuf> {
         self.attachments.keys().cloned().collect()
-    }
-
-    /// Remove every compatibility attachment and manual-stop marker owned by a
-    /// project that is being explicitly removed.
-    pub fn forget_project(&mut self, project_path: &Path) -> bool {
-        let path = Self::canonicalize_path(project_path);
-        let removed_attachments = self.attachments.remove(&path).is_some();
-        let removed_stop = self.manually_stopped.remove(&path);
-        let removed_owner = self.instance_owners.remove(&path).is_some();
-        removed_attachments || removed_stop || removed_owner
-    }
-
-    pub fn reap_stale_attachments(&mut self) -> Vec<PathBuf> {
-        self.reap_stale_attachments_with(SystemTime::now(), Self::pid_alive)
-    }
-
-    /// Reap stale compatibility owners using a caller-selected clock and
-    /// process-liveness probe.
-    ///
-    /// The returned project paths are sorted so journal evidence and tests do
-    /// not depend on `HashMap` iteration order.
-    pub fn reap_stale_attachments_with<F>(
-        &mut self,
-        now: SystemTime,
-        mut pid_alive: F,
-    ) -> Vec<PathBuf>
-    where
-        F: FnMut(u32) -> bool,
-    {
-        let mut emptied = Vec::new();
-
-        let mut to_remove = Vec::new();
-        for (path, attachments) in &mut self.attachments {
-            let legacy_migration = !self.instance_owners.contains_key(path);
-            let live_before = Self::has_live_attachment(attachments);
-            attachments.retain(|attachment| {
-                Self::attachment_alive_for_owner_with(
-                    attachment,
-                    now,
-                    &mut pid_alive,
-                    legacy_migration,
-                )
-            });
-            let live_after = Self::has_live_attachment(attachments);
-
-            if attachments.is_empty() {
-                to_remove.push(path.clone());
-            }
-            if live_before && !live_after {
-                emptied.push(path.clone());
-            }
-        }
-
-        for path in to_remove {
-            self.attachments.remove(&path);
-            if !self.manually_stopped.contains(&path) {
-                self.instance_owners.remove(&path);
-            }
-        }
-
-        emptied.sort();
-        emptied
-    }
-
-    pub fn reap_stale_attachments_for(&mut self, project_path: &Path) -> bool {
-        self.reap_stale_attachments_for_with(project_path, SystemTime::now(), Self::pid_alive)
-    }
-
-    /// Reap one target using a caller-selected clock and liveness probe.
-    pub fn reap_stale_attachments_for_with<F>(
-        &mut self,
-        project_path: &Path,
-        now: SystemTime,
-        mut pid_alive: F,
-    ) -> bool
-    where
-        F: FnMut(u32) -> bool,
-    {
-        let path = Self::canonicalize_path(project_path);
-        let legacy_migration = !self.instance_owners.contains_key(&path);
-        let Some(attachments) = self.attachments.get_mut(&path) else {
-            return false;
-        };
-
-        let live_before = Self::has_live_attachment(attachments);
-        attachments.retain(|attachment| {
-            Self::attachment_alive_for_owner_with(attachment, now, &mut pid_alive, legacy_migration)
-        });
-        let live_after = Self::has_live_attachment(attachments);
-
-        if attachments.is_empty() {
-            self.attachments.remove(&path);
-            if !self.manually_stopped.contains(&path) {
-                self.instance_owners.remove(&path);
-            }
-        }
-        live_before && !live_after
-    }
-
-    pub fn reap_stale_pids(&mut self) -> Vec<PathBuf> {
-        self.reap_stale_attachments()
     }
 
     /// Return deterministic per-project legacy evidence without mutating the
@@ -1002,34 +766,6 @@ impl AttachmentStore {
                 }
             })
             .collect()
-    }
-
-    pub fn section_for(&self, project_path: &Path) -> ProjectSection {
-        let path = Self::canonicalize_path(project_path);
-        let Some(attachments) = self.attachments.get(&path) else {
-            return ProjectSection::Recent;
-        };
-
-        if attachments.is_empty() {
-            return ProjectSection::Recent;
-        }
-
-        let has_pin = attachments
-            .iter()
-            .any(|a| matches!(a.source, AttachmentSource::Pin));
-        let has_active = attachments
-            .iter()
-            .any(|a| !matches!(a.source, AttachmentSource::Pin | AttachmentSource::Runtime));
-
-        // Active takes priority: if there are non-Pin attachments, it's Active
-        // even if also pinned.
-        if has_active {
-            ProjectSection::Active
-        } else if has_pin {
-            ProjectSection::AlwaysOn
-        } else {
-            ProjectSection::Recent
-        }
     }
 
     fn canonicalize_path(path: &Path) -> PathBuf {
@@ -1157,21 +893,6 @@ impl AttachmentStore {
         } else {
             Self::attachment_alive_with(attachment, now, pid_alive)
         }
-    }
-
-    #[allow(unsafe_code)]
-    fn pid_alive(pid: u32) -> bool {
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-
-        let result = unsafe { libc::kill(pid, 0) };
-        if result == 0 {
-            return true;
-        }
-
-        let err = std::io::Error::last_os_error();
-        err.raw_os_error() != Some(libc::ESRCH)
     }
 }
 
@@ -1394,56 +1115,8 @@ async fn sync_attachment_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use std::time::UNIX_EPOCH;
     use tempfile::tempdir;
-
-    #[test]
-    fn owned_evidence_uses_exact_saved_paths_and_only_the_requested_instance() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("target");
-        let alias = directory.path().join("alias");
-        std::fs::create_dir(&target).unwrap();
-        std::os::unix::fs::symlink(&target, &alias).unwrap();
-        let other = directory.path().join("unrelated");
-        let instance: ProjectInstanceId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
-        let other_instance: ProjectInstanceId =
-            "00000000-0000-0000-0000-000000000002".parse().unwrap();
-        let now = SystemTime::now();
-        let snapshot = AttachmentStoreSnapshot {
-            attachments: BTreeMap::from([
-                (
-                    alias.clone(),
-                    vec![Attachment {
-                        project_path: alias.clone(),
-                        source: AttachmentSource::CLI { pid: 7 },
-                        created_at: now,
-                    }],
-                ),
-                (
-                    other.clone(),
-                    vec![Attachment {
-                        project_path: other.clone(),
-                        source: AttachmentSource::CLI { pid: 8 },
-                        created_at: now,
-                    }],
-                ),
-            ]),
-            manually_stopped: BTreeSet::from([alias.clone()]),
-            instance_owners: BTreeMap::from([(alias.clone(), instance), (other, other_instance)]),
-        };
-        let mut probed = Vec::new();
-        let evidence = snapshot.owned_compatibility_evidence_at(instance, now, |pid| {
-            probed.push(pid);
-            true
-        });
-        assert_eq!(probed, vec![7]);
-        assert_eq!(evidence.len(), 1);
-        assert_eq!(evidence[0].project_path, alias);
-        assert!(evidence[0].manually_stopped);
-        assert_eq!(evidence[0].attachments.len(), 1);
-        assert!(evidence[0].attachments[0].alive);
-    }
 
     fn normalized_locator(path: &Path) -> PathBuf {
         crate::normalize_project_locator(path).expect("normalize test project locator")
@@ -1485,282 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn section_for_respects_pin_and_activity() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-
-        assert_eq!(store.section_for(&project), ProjectSection::Recent);
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::CLI { pid: 42 },
-                created_at: SystemTime::now(),
-            })
-            .expect("attach CLI");
-        assert_eq!(store.section_for(&project), ProjectSection::Active);
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Pin,
-                created_at: SystemTime::now(),
-            })
-            .expect("attach pin");
-        // Active takes priority: pinned + CLI attachment = Active.
-        assert_eq!(store.section_for(&project), ProjectSection::Active);
-
-        // Remove the CLI attachment — now only Pin remains = AlwaysOn.
-        store.detach(&project, &AttachmentSource::CLI { pid: 42 });
-        assert_eq!(store.section_for(&project), ProjectSection::AlwaysOn);
-    }
-
-    #[test]
-    fn detach_all_non_pin_keeps_pin() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Pin,
-                created_at: SystemTime::now(),
-            })
-            .expect("attach pin");
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::CLI { pid: 42 },
-                created_at: SystemTime::now(),
-            })
-            .expect("attach CLI");
-
-        let last_removed = store.detach_all_non_pin(&project);
-        assert!(!last_removed);
-
-        let remaining = store.attachments_for(&project);
-        assert_eq!(remaining.len(), 1);
-        assert!(matches!(remaining[0].source, AttachmentSource::Pin));
-    }
-
-    #[test]
-    fn reap_stale_pids_prunes_dead_entries() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-
-        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
-        let alive_pid = child.id();
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::CLI { pid: alive_pid },
-                created_at: SystemTime::now(),
-            })
-            .expect("attach live CLI");
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::CLI { pid: u32::MAX },
-                created_at: SystemTime::now(),
-            })
-            .expect("attach dead CLI");
-
-        let removed = store.reap_stale_pids();
-        assert!(removed.is_empty());
-        assert_eq!(store.attachments_for(&project).len(), 1);
-
-        let _ = child.kill();
-        let _ = child.wait();
-
-        let removed = store.reap_stale_pids();
-        let canonical = normalized_locator(&project);
-        assert_eq!(removed, vec![canonical]);
-        assert!(store.attachments_for(&project).is_empty());
-    }
-
-    #[test]
-    fn reap_stale_attachments_prunes_legacy_old_editor() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_string(),
-                    id: "abc".to_string(),
-                    pid: None,
-                },
-                created_at: SystemTime::now() - Duration::from_secs(31 * 60),
-            })
-            .expect("attach old editor");
-
-        let removed = store.reap_stale_attachments();
-        let canonical = normalized_locator(&project);
-        assert_eq!(removed, vec![canonical]);
-        assert!(store.attachments_for(&project).is_empty());
-    }
-
-    #[test]
-    fn reap_stale_attachments_keeps_legacy_fresh_editor() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_string(),
-                    id: "abc".to_string(),
-                    pid: None,
-                },
-                created_at: SystemTime::now(),
-            })
-            .expect("attach fresh editor");
-
-        let removed = store.reap_stale_attachments();
-        assert!(removed.is_empty());
-        assert_eq!(store.attachments_for(&project).len(), 1);
-    }
-
-    #[test]
-    fn pidless_editor_compatibility_expires_with_the_authoritative_editor_lease() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_owned(),
-                    id: "window".to_owned(),
-                    pid: None,
-                },
-                created_at: now - VSCODE_DEMAND_TTL,
-            })
-            .expect("attach editor at expiry boundary");
-        store.set_instance_owner(
-            &project,
-            "00000000-0000-4000-8000-000000000123"
-                .parse()
-                .expect("parse project instance ID"),
-        );
-
-        assert_eq!(
-            store.reap_stale_attachments_with(now, |_| false),
-            vec![normalized_locator(&project)]
-        );
-    }
-
-    #[test]
-    fn unclaimed_pidless_editor_uses_legacy_liveness_until_instance_claim() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_owned(),
-                    id: "legacy-window".to_owned(),
-                    pid: None,
-                },
-                created_at: now - Duration::from_secs(5 * 60),
-            })
-            .expect("attach five-minute-old legacy editor");
-
-        assert!(store.compatibility_evidence_at(now, |_| false)[0].attachments[0].alive);
-        assert!(store.reap_stale_attachments_with(now, |_| false).is_empty());
-
-        store.set_instance_owner(
-            &project,
-            "00000000-0000-4000-8000-000000000123"
-                .parse()
-                .expect("parse project instance ID"),
-        );
-        assert_eq!(
-            store.reap_stale_attachments_with(now, |_| false),
-            vec![normalized_locator(&project)]
-        );
-    }
-
-    #[test]
-    fn deferred_runtime_evidence_expires_after_its_migration_window() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-        let now = UNIX_EPOCH + Duration::from_secs(20_000);
-        store.replace_project(
-            &project,
-            vec![Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Runtime,
-                created_at: now - MANUAL_DEMAND_TTL + Duration::from_secs(1),
-            }],
-            false,
-        );
-
-        assert!(store.compatibility_evidence_at(now, |_| false)[0].attachments[0].alive);
-        let after_deadline = now + Duration::from_secs(1);
-        assert_eq!(
-            store.reap_stale_attachments_with(after_deadline, |_| false),
-            Vec::<PathBuf>::new()
-        );
-        assert!(store.attachments_for(&project).is_empty());
-    }
-
-    #[test]
-    fn reap_stale_attachments_prunes_dead_editor_pid() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_string(),
-                    id: "abc".to_string(),
-                    pid: Some(u32::MAX),
-                },
-                created_at: SystemTime::now(),
-            })
-            .expect("attach dead editor");
-
-        let removed = store.reap_stale_attachments();
-        let canonical = normalized_locator(&project);
-        assert_eq!(removed, vec![canonical]);
-        assert!(store.attachments_for(&project).is_empty());
-    }
-
-    #[test]
-    fn reap_stale_attachments_keeps_pin() {
-        let dir = tempdir().unwrap();
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        let project = dir.path().join("project");
-
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Pin,
-                created_at: SystemTime::now() - Duration::from_secs(31 * 60),
-            })
-            .expect("attach pin");
-
-        let removed = store.reap_stale_attachments();
-        assert!(removed.is_empty());
-        assert_eq!(store.attachments_for(&project).len(), 1);
-    }
-
-    #[test]
     fn detach_editor_matching_ignores_pid() {
         let dir = tempdir().unwrap();
         let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
@@ -1789,34 +1186,6 @@ mod tests {
 
         assert!(last_removed);
         assert!(store.attachments_for(&project).is_empty());
-    }
-
-    #[test]
-    fn exact_snapshot_removal_preserves_refreshed_editor_owner() {
-        let project = PathBuf::from("/projects/editor-refresh");
-        let stale = Attachment {
-            project_path: project.clone(),
-            source: AttachmentSource::Editor {
-                name: "Code".to_owned(),
-                id: "window-a".to_owned(),
-                pid: Some(10),
-            },
-            created_at: UNIX_EPOCH + Duration::from_secs(1),
-        };
-        let refreshed = Attachment {
-            project_path: project.clone(),
-            source: AttachmentSource::Editor {
-                name: "Code".to_owned(),
-                id: "window-a".to_owned(),
-                pid: Some(20),
-            },
-            created_at: UNIX_EPOCH + Duration::from_secs(2),
-        };
-        let mut snapshot = AttachmentStoreSnapshot::default();
-        snapshot.replace_project(&project, vec![refreshed.clone()], false);
-
-        assert!(!snapshot.remove_exact_attachment(&project, &stale));
-        assert_eq!(snapshot.project(&project).attachments, vec![refreshed]);
     }
 
     #[test]
@@ -2232,7 +1601,7 @@ mod tests {
         loaded.load().await.unwrap();
         assert!(loaded.is_stopped(&project));
 
-        loaded.clear_stopped(&project);
+        loaded.replace_project(&project, Vec::new(), false);
         loaded.save().await.unwrap();
 
         let mut reloaded = AttachmentStore::new(store_path);
@@ -2344,39 +1713,6 @@ mod tests {
         );
         assert!(evidence[1].attachments.is_empty());
         assert!(evidence[1].manually_stopped);
-    }
-
-    #[test]
-    fn deterministic_reaper_keeps_parked_evidence_and_reports_orphaned_projects() {
-        let dir = tempdir().unwrap();
-        let project = dir.path().join("project");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let mut store = AttachmentStore::new(dir.path().join("attachments.json"));
-        store.replace_project(
-            &project,
-            vec![
-                Attachment {
-                    project_path: project.clone(),
-                    source: AttachmentSource::Runtime,
-                    created_at: UNIX_EPOCH,
-                },
-                Attachment {
-                    project_path: project.clone(),
-                    source: AttachmentSource::CLI { pid: 22 },
-                    created_at: now,
-                },
-            ],
-            false,
-        );
-
-        let orphaned = store.reap_stale_attachments_with(now, |_| false);
-
-        assert_eq!(orphaned, vec![normalized_locator(&project)]);
-        assert_eq!(store.attachments_for(&project).len(), 1);
-        assert!(matches!(
-            store.attachments_for(&project)[0].source,
-            AttachmentSource::Runtime
-        ));
     }
 
     #[tokio::test]
@@ -2561,7 +1897,6 @@ mod tests {
 
         let mut store = AttachmentStore::new(store_path.clone());
         store.load().await.expect("load legacy runtime hold");
-        assert_eq!(store.section_for(&project), ProjectSection::Recent);
         assert!(matches!(
             store.attachments_for(&project)[0].source,
             AttachmentSource::Runtime
@@ -2608,23 +1943,6 @@ mod tests {
             AttachmentSource::Runtime
         ));
 
-        assert!(
-            reloaded
-                .attach(Attachment {
-                    project_path: project.clone(),
-                    source: AttachmentSource::CLI {
-                        pid: std::process::id(),
-                    },
-                    created_at: SystemTime::now(),
-                })
-                .expect("reattach CLI beside parked Runtime evidence")
-        );
-        assert!(reloaded.detach_all_non_pin(&project));
-        assert!(matches!(
-            reloaded.attachments_for(&project)[0].source,
-            AttachmentSource::Runtime
-        ));
-
         let error = reloaded
             .attach(Attachment {
                 project_path: project.clone(),
@@ -2633,21 +1951,6 @@ mod tests {
             })
             .expect_err("live Runtime attachments are migration-owned");
         assert!(error.to_string().contains("cannot be created"));
-
-        assert!(
-            reloaded
-                .attach(Attachment {
-                    project_path: project.clone(),
-                    source: AttachmentSource::Pin,
-                    created_at: SystemTime::now(),
-                })
-                .expect("attach pin beside parked Runtime evidence")
-        );
-        reloaded.mark_stopped(&project);
-        assert!(reloaded.forget_project(&project));
-        assert!(reloaded.attachments_for(&project).is_empty());
-        assert!(!reloaded.is_stopped(&project));
-        assert!(!reloaded.all_projects().contains(&project));
     }
 
     #[tokio::test]
@@ -2680,7 +1983,6 @@ mod tests {
         store.load().await.expect("load unknown legacy source");
 
         assert!(store.attachments_for(&project).is_empty());
-        assert_eq!(store.section_for(&project), ProjectSection::Recent);
         assert!(store.is_stopped(&project));
 
         store.save().await.expect("save compatible store");
@@ -2692,50 +1994,6 @@ mod tests {
         assert!(reloaded.attachments_for(&project).is_empty());
         assert!(reloaded.is_stopped(&project));
         assert!(!reloaded.snapshot().attachments.contains_key(&project));
-    }
-
-    #[tokio::test]
-    async fn parked_runtime_evidence_does_not_mask_a_reaped_last_owner() {
-        let dir = tempdir().unwrap();
-        let store_path = dir.path().join("attachments.json");
-        let project = dir.path().join("project");
-        let project_text = project.to_string_lossy();
-        let runtime_created_at = SystemTime::now();
-        let legacy = serde_json::json!({
-            "attachments": {
-                project_text.as_ref(): [{
-                    "project_path": project,
-                    "source": "Runtime",
-                    "created_at": runtime_created_at
-                }]
-            },
-            "manually_stopped": []
-        });
-        tokio::fs::write(
-            &store_path,
-            serde_json::to_vec_pretty(&legacy).expect("serialize legacy attachment"),
-        )
-        .await
-        .expect("write legacy attachment store");
-
-        let mut store = AttachmentStore::new(store_path);
-        store.load().await.expect("load legacy Runtime evidence");
-        store
-            .attach(Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::CLI { pid: u32::MAX },
-                created_at: SystemTime::now(),
-            })
-            .expect("attach dead CLI");
-
-        let orphaned = store.reap_stale_attachments();
-
-        assert_eq!(orphaned, vec![normalized_locator(&project)]);
-        assert_eq!(store.attachments_for(&project).len(), 1);
-        assert!(matches!(
-            store.attachments_for(&project)[0].source,
-            AttachmentSource::Runtime
-        ));
     }
 
     #[test]
@@ -2790,39 +2048,6 @@ mod tests {
         assert!(!debug.contains("42"));
         assert!(!json.contains("owner"));
         assert!(!json.contains("demand"));
-    }
-
-    #[test]
-    fn semantic_editor_heartbeat_replaces_legacy_pid_with_pidless_compatibility_evidence() {
-        let project = PathBuf::from("/projects/editor-refresh");
-        let source = AttachmentSource::Editor {
-            name: "vscode".to_owned(),
-            id: "window".to_owned(),
-            pid: None,
-        };
-        let started_at = UNIX_EPOCH + Duration::from_secs(10);
-        let refreshed_at = UNIX_EPOCH + Duration::from_secs(40);
-        let mut snapshot = AttachmentStoreSnapshot::default();
-        snapshot.replace_project(
-            &project,
-            vec![Attachment {
-                project_path: project.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_owned(),
-                    id: "window".to_owned(),
-                    pid: Some(42),
-                },
-                created_at: started_at,
-            }],
-            false,
-        );
-
-        assert!(snapshot.refresh_attachment(&project, &source, refreshed_at));
-        assert_eq!(
-            snapshot.project(&project).attachments[0].created_at,
-            refreshed_at
-        );
-        assert_eq!(snapshot.project(&project).attachments[0].source, source);
     }
 
     #[test]

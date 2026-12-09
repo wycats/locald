@@ -219,9 +219,7 @@ const DEMAND_SOURCES: Record<DemandKind, (project: string) => string> = {
 	stopped_page_resume: (project) => `${project} was started with Resume`,
 	manual_cli: (project) => `${project} was started from a terminal command`,
 	vs_code_window: (project) => `VS Code recently reported ${project} open`,
-	agent_conversation: (project) => `an agent requested that ${project} stay available`,
-	legacy_process_attachment: (project) =>
-		`a connected tool requested that ${project} stay available`
+	agent_conversation: (project) => `an agent requested that ${project} stay available`
 };
 
 /** Why the project is running, from the kinds of demand the daemon reports. */
@@ -251,8 +249,6 @@ function stopTiming(availability: ProjectAvailabilityStatus, reading: StatusRead
 	switch (demand.kind) {
 		case 'vs_code_window':
 			return 'locald may stop its servers a few minutes after the VS Code window closes.';
-		case 'legacy_process_attachment':
-			return 'locald may stop its servers a few minutes after that tool disconnects.';
 		case 'stopped_page_resume':
 		case 'manual_cli':
 		case 'agent_conversation': {

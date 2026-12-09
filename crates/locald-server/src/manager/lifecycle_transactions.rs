@@ -1,20 +1,19 @@
+use super::ProcessManager;
 use super::availability_runtime::AvailabilityManagementState;
-use super::config_apply::ConfigPhysicalIdentity;
 use super::publication_store::{
     CatalogPublicationOutcome, PublicationGuard, catalog_publication_outcome,
 };
-use super::{ProcessManager, SERVICE_READINESS_TIMEOUT};
 use crate::lifecycle_migration::{
     availability_demand_for_attachment_source, plan_project_lifecycle_migration,
 };
 use crate::lifecycle_transaction::{
     AttachmentTransactionImages, CatalogTransactionImages, LegacyV1File, LifecycleTransaction,
-    LifecycleTransactionKind, LifecycleTransactionPhase, validate_attachment_authority,
+    LifecycleTransactionKind, LifecycleTransactionPhase,
 };
 use anyhow::{Context, Result};
 use locald_core::attachments::{
     Attachment, AttachmentCompatibilityEvidence, AttachmentSource, AttachmentStore,
-    AttachmentStoreSnapshot, EditorSession, ProjectSection,
+    AttachmentStoreSnapshot, EditorSession,
 };
 use locald_core::ipc::{BootEvent, EnsureProjectResult};
 use locald_core::registry::Registry;
@@ -93,13 +92,6 @@ impl LifecycleTargetResolution {
         }
     }
 
-    pub(super) fn catalogued_instance_id(&self) -> Option<ProjectInstanceId> {
-        match self {
-            Self::Catalogued(target) => Some(target.instance_id),
-            Self::UnregisteredPhysical { .. } | Self::UnresolvedLegacy | Self::Ambiguous => None,
-        }
-    }
-
     pub(super) fn into_catalogued(self) -> Option<CataloguedLifecycleTarget> {
         match self {
             Self::Catalogued(target) => Some(*target),
@@ -130,103 +122,10 @@ impl LifecycleTargetResolution {
 pub(super) struct CataloguedStartRequest {
     pub(super) event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
     pub(super) verbose: bool,
-    pub(super) legacy_cli_peer_pid: Option<u32>,
     pub(super) trusted_launch_path: Option<String>,
 }
 
 impl ProcessManager {
-    /// Stop an unresolved legacy project before retiring its last durable
-    /// compatibility owner.
-    ///
-    /// The attachment projection is the retry authority for a project that
-    /// does not yet have a catalog identity. Keep it published until both the
-    /// runtime stop and its state snapshot are durable. If either operation
-    /// fails, the next reconciliation sweep observes the same owner evidence
-    /// and retries the stop. A daemon exit after the stop but before lifecycle
-    /// publication is likewise harmless: the retry performs an idempotent stop
-    /// before retiring the stale owner.
-    pub(super) async fn stop_unresolved_project_and_publish_attachment_transaction(
-        &self,
-        project_path: &Path,
-        expected_resolution: LifecycleTargetIdentity,
-        transaction: &LifecycleTransaction,
-    ) -> Result<()> {
-        let (project_path, transition_lock) = self.transition_lock_for_path(project_path).await;
-        let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
-        let publication_guard = self.publication.lock().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_lifecycle_publication_available()?;
-
-        let resolution = self.resolve_lifecycle_target(&project_path).await?;
-        anyhow::ensure!(
-            resolution.identity() == expected_resolution
-                && matches!(resolution, LifecycleTargetResolution::UnresolvedLegacy),
-            "project identity changed while unresolved owner cleanup was waiting for runtime ownership; retry the cleanup"
-        );
-
-        self.stop_project_locked(&project_path).await?;
-        self.persist_state_checked().await?;
-
-        // The caller must release the publication lock before waiting for the
-        // path/runtime stop boundary. An unrelated project may publish new
-        // catalog and compatibility images in that interval, so reapply only
-        // this project's intended compatibility projection to the complete
-        // authoritative state after publication is reacquired. This keeps a
-        // normal cross-project race from creating a journal whose stale base
-        // can never be replayed.
-        anyhow::ensure!(
-            transaction.kind() == LifecycleTransactionKind::LifecycleMutation
-                && transaction.availability().is_empty(),
-            "unresolved owner cleanup requires an attachment-only lifecycle mutation"
-        );
-        let attachments = transaction
-            .attachments()
-            .context("unresolved owner cleanup requires attachment images")?;
-        let intended_project = attachments.target().project(&project_path);
-        let mut intended_only = attachments.base().clone();
-        intended_only.replace_project(
-            &project_path,
-            intended_project.attachments.clone(),
-            intended_project.manually_stopped,
-        );
-        if let Some(instance_id) = intended_project.instance_owner {
-            intended_only.set_instance_owner(&project_path, instance_id);
-        } else {
-            intended_only.clear_instance_owner(&project_path);
-        }
-        anyhow::ensure!(
-            intended_only == *attachments.target(),
-            "unresolved owner cleanup may mutate only its exact project compatibility projection"
-        );
-
-        let catalog = self.publication.registry().lock().await.clone();
-        let attachment_base = self.attachments.snapshot().await;
-        let mut attachment_target = attachment_base.clone();
-        attachment_target.replace_project(
-            &project_path,
-            intended_project.attachments,
-            intended_project.manually_stopped,
-        );
-        if let Some(instance_id) = intended_project.instance_owner {
-            attachment_target.set_instance_owner(&project_path, instance_id);
-        } else {
-            attachment_target.clear_instance_owner(&project_path);
-        }
-        let rebased = LifecycleTransaction::new(
-            LifecycleTransactionKind::LifecycleMutation,
-            transaction.effective_at(),
-            Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
-            Vec::new(),
-            Some(AttachmentTransactionImages::new(
-                attachment_base,
-                attachment_target,
-            )),
-        )?;
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &rebased)
-            .await
-    }
-
     /// A durable locator is enough to display a pending instance. Discovery is
     /// owned by its verification worker, never by a dashboard poll.
     pub(super) async fn pending_catalog_projection_for_path(
@@ -690,68 +589,6 @@ impl ProcessManager {
         )?)
     }
 
-    pub(super) fn attachment_demands_for_target(
-        snapshot: &AttachmentStoreSnapshot,
-        target: &CataloguedLifecycleTarget,
-        project_paths: &BTreeSet<PathBuf>,
-        include_deferred: bool,
-    ) -> Result<BTreeSet<DemandKey>> {
-        project_paths
-            .iter()
-            .filter(|project_path| {
-                if include_deferred {
-                    Self::attachment_path_can_initialize_target(snapshot, target, project_path)
-                } else {
-                    Self::attachment_path_is_owned_by_target(snapshot, target, project_path)
-                }
-            })
-            .flat_map(|project_path| snapshot.project(project_path).attachments)
-            .map(|attachment| attachment.source)
-            .filter_map(
-                |attachment| match availability_demand_for_attachment_source(&attachment) {
-                    Ok(Some(demand)) => Some(Ok(demand)),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(error)),
-                },
-            )
-            .collect::<std::result::Result<_, _>>()
-            .map_err(Into::into)
-    }
-
-    pub(super) fn live_owner_renewal_operations(
-        demands: &BTreeSet<DemandKey>,
-    ) -> Vec<AvailabilityBatchOperation> {
-        demands
-            .iter()
-            .cloned()
-            .map(AvailabilityBatchOperation::RevalidateDemand)
-            .collect()
-    }
-
-    pub async fn project_attach(
-        &self,
-        project_path: PathBuf,
-        source: AttachmentSource,
-    ) -> Result<()> {
-        Box::pin(self.project_attach_with_convergence(project_path, source, true)).await
-    }
-
-    pub(crate) async fn project_attach_from_ipc(
-        &self,
-        project_path: PathBuf,
-        source: AttachmentSource,
-        standalone: bool,
-    ) -> Result<()> {
-        let converge_after_publication =
-            standalone || !matches!(&source, AttachmentSource::CLI { .. });
-        Box::pin(self.project_attach_with_convergence(
-            project_path,
-            source,
-            converge_after_publication,
-        ))
-        .await
-    }
-
     pub(crate) async fn editor_ensure_project(
         &self,
         project_path: PathBuf,
@@ -781,686 +618,6 @@ impl ProcessManager {
         let demand = editor.demand_key()?;
         self.project_release_availability(&project_path, &demand)
             .await
-    }
-
-    #[allow(clippy::significant_drop_tightening)]
-    pub(super) async fn project_attach_with_convergence(
-        &self,
-        project_path: PathBuf,
-        source: AttachmentSource,
-        converge_after_publication: bool,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            !matches!(&source, AttachmentSource::Runtime),
-            "Runtime attachment evidence is accepted only from persisted legacy state"
-        );
-        if matches!(&source, AttachmentSource::Pin) {
-            self.registry_set_always_on(&project_path, true).await?;
-            return Ok(());
-        }
-        self.ensure_accepting_lifecycle_requests()?;
-        let demand = availability_demand_for_attachment_source(&source)?
-            .context("only editor and CLI sources may create a live project attachment")?;
-        let canonical = Self::canonicalize_path(&project_path);
-        let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
-        let pending_initial = match initial_resolution {
-            LifecycleTargetResolution::Catalogued(_) => None,
-            LifecycleTargetResolution::UnregisteredPhysical { instance_id } => {
-                // First registration keeps complete config validation ahead of
-                // identity publication. The new availability owner is published
-                // immediately after that validated transition.
-                let (_, pending) = self
-                    .start_runtime(
-                        canonical.clone(),
-                        None,
-                        false,
-                        ConfigPhysicalIdentity::Git(instance_id),
-                    )
-                    .await?;
-                Some(pending)
-            }
-            LifecycleTargetResolution::UnresolvedLegacy => {
-                let (_, pending) = self
-                    .start_runtime(
-                        canonical.clone(),
-                        None,
-                        false,
-                        ConfigPhysicalIdentity::NonGit,
-                    )
-                    .await?;
-                Some(pending)
-            }
-            LifecycleTargetResolution::Ambiguous => anyhow::bail!(
-                "project attach cannot resolve `{}` because it matches multiple catalogued project instances",
-                canonical.display()
-            ),
-        };
-
-        let transition_guard = self.attachments.lock_transition().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        let expected_instance = self
-            .resolve_lifecycle_target(&canonical)
-            .await?
-            .into_catalogued()
-            .context("validated project registration did not produce a catalog instance")?
-            .instance_id;
-        let publication_guard = self.publication.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let target = self
-            .resolve_lifecycle_target(&canonical)
-            .await?
-            .into_catalogued()
-            .context("validated project registration did not produce a catalog instance")?;
-        anyhow::ensure!(
-            target.instance_id == expected_instance,
-            "project identity changed during attachment publication"
-        );
-        let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
-        let instance_id = target.instance_id;
-        let effective_at = self.availability.now();
-        let include_deferred = !self.availability.record_exists(instance_id).await?;
-        let (attachment_base, attachment_target, renews_existing_owner) = {
-            let attachments = self.attachments.lock().await;
-            let base = attachments.snapshot();
-            let mut candidate = attachments.clone();
-            for path in &lifecycle_paths {
-                if Self::attachment_path_is_owned_by_target(&base, &target, path)
-                    || (include_deferred
-                        && Self::attachment_path_can_initialize_target(&base, &target, path))
-                {
-                    candidate.reap_stale_attachments_for_with(
-                        path,
-                        effective_at,
-                        Self::legacy_pid_alive,
-                    );
-                } else if path == &canonical {
-                    candidate.forget_project(path);
-                }
-            }
-            let reaped = candidate.snapshot();
-            let renews_existing_owner = Self::attachment_demands_for_target(
-                &reaped,
-                &target,
-                &lifecycle_paths,
-                include_deferred,
-            )?
-            .contains(&demand);
-            let clears_compatibility_pause = !renews_existing_owner;
-            for path in &lifecycle_paths {
-                if Self::attachment_path_is_owned_by_target(&reaped, &target, path)
-                    || (include_deferred
-                        && Self::attachment_path_can_initialize_target(&reaped, &target, path))
-                {
-                    candidate.detach(path, &source);
-                    if clears_compatibility_pause {
-                        candidate.clear_stopped(path);
-                    }
-                }
-            }
-            candidate.attach(Attachment {
-                project_path: canonical.clone(),
-                source: source.clone(),
-                created_at: effective_at,
-            })?;
-            candidate.set_instance_owner(&canonical, instance_id);
-            if clears_compatibility_pause {
-                candidate.clear_stopped(&canonical);
-            }
-            (base, candidate.snapshot(), renews_existing_owner)
-        };
-        let before_demands = Self::attachment_demands_for_target(
-            &attachment_base,
-            &target,
-            &lifecycle_paths,
-            include_deferred,
-        )?;
-        let after_demands = Self::attachment_demands_for_target(
-            &attachment_target,
-            &target,
-            &lifecycle_paths,
-            include_deferred,
-        )?;
-        let mut batch = AvailabilityBatch::new(effective_at);
-        for removed in before_demands.difference(&after_demands) {
-            batch.push(AvailabilityBatchOperation::ReleaseDemand(removed.clone()));
-        }
-        if renews_existing_owner {
-            // Legacy ProjectAttach is also used automatically after VS Code
-            // rediscovers a daemon. Keep an established owner passive so that
-            // recovery cannot cross a user pause. a.3.5 splits semantic editor
-            // activation/refocus from heartbeat and recovery renewal.
-            let renewal = BTreeSet::from([demand]);
-            for operation in Self::live_owner_renewal_operations(&renewal) {
-                batch.push(operation);
-            }
-        } else {
-            batch.push(AvailabilityBatchOperation::EnsureDemand(demand));
-        }
-        let transaction = self
-            .prepare_project_lifecycle_transaction(
-                target,
-                &batch,
-                Some(AttachmentTransactionImages::new(
-                    attachment_base,
-                    attachment_target,
-                )),
-            )
-            .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-            .await?;
-        drop(pending_initial);
-        drop(publication_guard);
-        drop(transition_guard);
-        if !converge_after_publication {
-            if !renews_existing_owner {
-                // A new semantic owner resumes normal project management even
-                // when an older field-less CLI reserves startup for its
-                // immediately following Start request. Clear one-off service
-                // stops at this attach boundary so a later explicit stop still
-                // wins while the bounded compatibility fallback is waiting.
-                let coordinator = self.availability.coordinator(instance_id).await;
-                let _runtime_guard = coordinator.runtime.lock().await;
-                self.availability
-                    .clear_service_stop_suppressions(instance_id)
-                    .await;
-            }
-            // Older CLIs publish this process owner immediately before opening
-            // their streamed Start request. Keep this adapter to publication so
-            // startup and its boot events remain owned by that next request. If
-            // the process exits without sending Start, preserve the legacy
-            // standalone command by converging after its owner is gone.
-            if let AttachmentSource::CLI { pid } = source {
-                self.converge_legacy_cli_after_process_exit(instance_id, pid);
-            }
-            return Ok(());
-        }
-        if renews_existing_owner {
-            self.converge_managed_instance_automatic(instance_id, None, false, false)
-                .await?;
-        } else {
-            let coordinator = self.availability.coordinator(instance_id).await;
-            let _runtime_guard = coordinator.runtime.lock().await;
-            self.availability
-                .clear_service_stop_suppressions(instance_id)
-                .await;
-            self.converge_managed_instance_locked(
-                instance_id,
-                None,
-                false,
-                false,
-                SERVICE_READINESS_TIMEOUT,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::significant_drop_tightening)]
-    pub async fn project_detach(
-        &self,
-        project_path: PathBuf,
-        source: Option<AttachmentSource>,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            !matches!(&source, Some(AttachmentSource::Runtime)),
-            "Runtime attachment evidence is retained for the availability migration"
-        );
-        if matches!(&source, Some(AttachmentSource::Pin)) {
-            return self.registry_set_always_on(&project_path, false).await;
-        }
-        self.ensure_accepting_lifecycle_requests()?;
-        let canonical = Self::canonicalize_path(&project_path);
-        let transition_guard = self.attachments.lock_transition().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
-        let expected_resolution = initial_resolution.identity();
-        let initial_target =
-            initial_resolution.into_mutation_target(&canonical, "project detach")?;
-        let expected_instance = initial_target.as_ref().map(|target| target.instance_id);
-        let publication_guard = self.publication.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let resolution = self.resolve_lifecycle_target(&canonical).await?;
-        anyhow::ensure!(
-            resolution.identity() == expected_resolution,
-            "project identity changed during attachment release"
-        );
-        let target = resolution.into_mutation_target(&canonical, "project detach")?;
-        let lifecycle_paths = target.as_ref().map_or_else(
-            || BTreeSet::from([canonical.clone()]),
-            Self::catalogued_lifecycle_paths,
-        );
-        let effective_at = self.availability.now();
-        let include_deferred = match expected_instance {
-            Some(instance_id) => !self.availability.record_exists(instance_id).await?,
-            None => false,
-        };
-        let (attachment_base, attachment_target, stop_unresolved_legacy) = {
-            let attachments = self.attachments.lock().await;
-            let base = attachments.snapshot();
-            let mut candidate = attachments.clone();
-            let mut stop_unresolved_legacy = false;
-            for path in &lifecycle_paths {
-                let attributable = target.as_ref().is_none_or(|target| {
-                    Self::attachment_path_is_owned_by_target(&base, target, path)
-                        || (include_deferred
-                            && Self::attachment_path_can_initialize_target(&base, target, path))
-                });
-                if !attributable {
-                    continue;
-                }
-                let removed_last_live_owner = if let Some(source) = &source {
-                    candidate.detach(path, source)
-                } else {
-                    candidate.detach_all_non_pin(path)
-                };
-                stop_unresolved_legacy |=
-                    target.is_none() && removed_last_live_owner && !candidate.is_stopped(path);
-                let projection = candidate.snapshot().project(path);
-                if projection.attachments.is_empty() && !projection.manually_stopped {
-                    candidate.clear_instance_owner(path);
-                }
-            }
-            (base, candidate.snapshot(), stop_unresolved_legacy)
-        };
-        let (before_demands, after_demands) = if let Some(target) = &target {
-            (
-                Self::attachment_demands_for_target(
-                    &attachment_base,
-                    target,
-                    &lifecycle_paths,
-                    include_deferred,
-                )?,
-                Self::attachment_demands_for_target(
-                    &attachment_target,
-                    target,
-                    &lifecycle_paths,
-                    include_deferred,
-                )?,
-            )
-        } else {
-            (BTreeSet::new(), BTreeSet::new())
-        };
-        let mut batch = AvailabilityBatch::new(effective_at);
-        for removed in before_demands.difference(&after_demands) {
-            batch.push(AvailabilityBatchOperation::ReleaseDemand(removed.clone()));
-        }
-        let transaction = if let Some(target) = target {
-            self.prepare_project_lifecycle_transaction(
-                target,
-                &batch,
-                Some(AttachmentTransactionImages::new(
-                    attachment_base,
-                    attachment_target,
-                )),
-            )
-            .await?
-        } else {
-            let catalog = self.publication.registry().lock().await.clone();
-            LifecycleTransaction::new(
-                LifecycleTransactionKind::LifecycleMutation,
-                effective_at,
-                Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
-                Vec::new(),
-                Some(AttachmentTransactionImages::new(
-                    attachment_base,
-                    attachment_target,
-                )),
-            )?
-        };
-        if stop_unresolved_legacy {
-            drop(publication_guard);
-            self.stop_unresolved_project_and_publish_attachment_transaction(
-                &canonical,
-                expected_resolution,
-                &transaction,
-            )
-            .await?;
-            drop(transition_guard);
-            return Ok(());
-        }
-
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-            .await?;
-        drop(publication_guard);
-        drop(transition_guard);
-        if let Some(instance_id) = expected_instance {
-            self.converge_managed_instance_automatic(instance_id, None, false, false)
-                .await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn reconcile_legacy_attachment_project(
-        &self,
-        project_path: PathBuf,
-    ) -> Result<()> {
-        self.ensure_accepting_lifecycle_requests()?;
-        let canonical = Self::canonicalize_path(&project_path);
-        let transition_guard = self.attachments.lock_transition().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
-        if matches!(
-            initial_resolution,
-            LifecycleTargetResolution::UnregisteredPhysical { .. }
-                | LifecycleTargetResolution::Ambiguous
-        ) {
-            return Ok(());
-        }
-        let expected_resolution = initial_resolution.identity();
-        let expected_instance = initial_resolution.catalogued_instance_id();
-        let publication_guard = self.publication.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let resolution = self.resolve_lifecycle_target(&canonical).await?;
-        if matches!(
-            resolution,
-            LifecycleTargetResolution::UnregisteredPhysical { .. }
-                | LifecycleTargetResolution::Ambiguous
-        ) {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            resolution.identity() == expected_resolution,
-            "project identity changed during compatibility attachment reconciliation"
-        );
-        let target = resolution.into_catalogued();
-        let lifecycle_paths = target.as_ref().map_or_else(
-            || BTreeSet::from([canonical.clone()]),
-            Self::catalogued_lifecycle_paths,
-        );
-        let effective_at = self.availability.now();
-        let include_deferred = match expected_instance {
-            Some(instance_id) => !self.availability.record_exists(instance_id).await?,
-            None => false,
-        };
-        let (attachment_base, attachment_target, renewed_demands, stop_unresolved_legacy) = {
-            let attachments = self.attachments.lock().await;
-            let base = attachments.snapshot();
-            let evidence = lifecycle_paths
-                .iter()
-                .filter(|path| {
-                    target.as_ref().is_none_or(|target| {
-                        Self::attachment_path_is_owned_by_target(&base, target, path)
-                            || (include_deferred
-                                && Self::attachment_path_can_initialize_target(&base, target, path))
-                    })
-                })
-                .map(|path| {
-                    base.compatibility_evidence_at(path, effective_at, Self::legacy_pid_alive)
-                })
-                .collect::<Vec<_>>();
-            let mut candidate = base.clone();
-            let mut renewed_demands = BTreeSet::new();
-            let mut stop_unresolved_legacy = false;
-            for evidence in evidence {
-                let projected_owner_before_reap = evidence
-                    .attachments
-                    .iter()
-                    .any(|item| !matches!(item.attachment.source, AttachmentSource::Runtime));
-                for item in evidence.attachments {
-                    if !item.alive {
-                        candidate.remove_exact_attachment(&evidence.project_path, &item.attachment);
-                        continue;
-                    }
-                    if matches!(
-                        item.attachment.source,
-                        AttachmentSource::CLI { .. }
-                            | AttachmentSource::Editor { pid: Some(_), .. }
-                    ) && let Some(demand) =
-                        availability_demand_for_attachment_source(&item.attachment.source)?
-                    {
-                        renewed_demands.insert(demand);
-                    }
-                }
-                let projection = candidate.project(&evidence.project_path);
-                let projected_owner_after_reap = projection
-                    .attachments
-                    .iter()
-                    .any(|attachment| !matches!(attachment.source, AttachmentSource::Runtime));
-                stop_unresolved_legacy |= target.is_none()
-                    && projected_owner_before_reap
-                    && !projected_owner_after_reap
-                    && !projection.manually_stopped;
-                if projection.attachments.is_empty() && !projection.manually_stopped {
-                    candidate.clear_instance_owner(&evidence.project_path);
-                }
-            }
-            (base, candidate, renewed_demands, stop_unresolved_legacy)
-        };
-        let (before_demands, after_demands) = if let Some(target) = &target {
-            (
-                Self::attachment_demands_for_target(
-                    &attachment_base,
-                    target,
-                    &lifecycle_paths,
-                    include_deferred,
-                )?,
-                Self::attachment_demands_for_target(
-                    &attachment_target,
-                    target,
-                    &lifecycle_paths,
-                    include_deferred,
-                )?,
-            )
-        } else {
-            (BTreeSet::new(), BTreeSet::new())
-        };
-        let mut batch = AvailabilityBatch::new(effective_at);
-        for removed in before_demands.difference(&after_demands) {
-            batch.push(AvailabilityBatchOperation::ReleaseDemand(removed.clone()));
-        }
-        let live_demands = renewed_demands
-            .intersection(&after_demands)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if expected_instance.is_some() {
-            for operation in Self::live_owner_renewal_operations(&live_demands) {
-                batch.push(operation);
-            }
-        }
-        if batch.is_empty() && attachment_base == attachment_target {
-            return Ok(());
-        }
-        let transaction = if let Some(target) = target {
-            self.prepare_project_lifecycle_transaction(
-                target,
-                &batch,
-                (attachment_base != attachment_target)
-                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
-            )
-            .await?
-        } else {
-            let catalog = self.publication.registry().lock().await.clone();
-            LifecycleTransaction::new(
-                LifecycleTransactionKind::LifecycleMutation,
-                effective_at,
-                Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
-                Vec::new(),
-                Some(AttachmentTransactionImages::new(
-                    attachment_base,
-                    attachment_target,
-                )),
-            )?
-        };
-        if stop_unresolved_legacy {
-            drop(publication_guard);
-            self.stop_unresolved_project_and_publish_attachment_transaction(
-                &canonical,
-                expected_resolution,
-                &transaction,
-            )
-            .await?;
-            drop(transition_guard);
-            return Ok(());
-        }
-
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-            .await?;
-        drop(publication_guard);
-        drop(transition_guard);
-        Ok(())
-    }
-
-    pub async fn project_force_start(&self, project_path: PathBuf) -> Result<()> {
-        self.ensure_accepting_lifecycle_requests()?;
-        let canonical = Self::canonicalize_path(&project_path);
-        let pending_initial = match self.resolve_lifecycle_target(&canonical).await? {
-            LifecycleTargetResolution::Catalogued(target) => {
-                self.retry_previous_runtime_for_instance(target.instance_id)
-                    .await?;
-                self.ensure_project_verified(target.instance_id).await?;
-                None
-            }
-            LifecycleTargetResolution::UnregisteredPhysical { instance_id } => {
-                let (_, pending) = self
-                    .start_runtime(
-                        canonical.clone(),
-                        None,
-                        false,
-                        ConfigPhysicalIdentity::Git(instance_id),
-                    )
-                    .await?;
-                Some(pending)
-            }
-            LifecycleTargetResolution::UnresolvedLegacy => {
-                let (_, pending) = self
-                    .start_runtime(
-                        canonical.clone(),
-                        None,
-                        false,
-                        ConfigPhysicalIdentity::NonGit,
-                    )
-                    .await?;
-                Some(pending)
-            }
-            LifecycleTargetResolution::Ambiguous => anyhow::bail!(
-                "project start cannot resolve `{}` because it matches multiple catalogued project instances",
-                canonical.display()
-            ),
-        };
-        let transition_guard = self.attachments.lock_transition().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        let expected_instance = self
-            .resolve_lifecycle_target(&canonical)
-            .await?
-            .into_catalogued()
-            .context("validated project registration did not produce a catalog instance")?
-            .instance_id;
-        let coordinator = self.availability.coordinator(expected_instance).await;
-        let availability_guard = coordinator.runtime.lock().await;
-        let publication_guard = self.publication.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let target = self
-            .resolve_lifecycle_target(&canonical)
-            .await?
-            .into_catalogued()
-            .context("validated project registration did not produce a catalog instance")?;
-        anyhow::ensure!(
-            target.instance_id == expected_instance,
-            "project identity changed during forced start"
-        );
-        let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
-        let instance_id = target.instance_id;
-        let effective_at = self.availability.now();
-        let include_deferred = !self.availability.record_exists(instance_id).await?;
-        let (attachment_base, attachment_target) = {
-            let attachments = self.attachments.lock().await;
-            let base = attachments.snapshot();
-            let mut candidate = attachments.clone();
-            for path in &lifecycle_paths {
-                if Self::attachment_path_is_owned_by_target(&base, &target, path)
-                    || (include_deferred
-                        && Self::attachment_path_can_initialize_target(&base, &target, path))
-                {
-                    candidate.clear_stopped(path);
-                } else if path == &canonical {
-                    candidate.forget_project(path);
-                }
-            }
-            (base, candidate.snapshot())
-        };
-        let batch = AvailabilityBatch::new(effective_at).with_operation(
-            AvailabilityBatchOperation::EnsureDemand(DemandKey::manual_cli()),
-        );
-        let transaction = self
-            .prepare_project_lifecycle_transaction(
-                target,
-                &batch,
-                (attachment_base != attachment_target)
-                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
-            )
-            .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-            .await?;
-        self.availability
-            .clear_service_stop_suppressions(instance_id)
-            .await;
-        drop(pending_initial);
-        drop(publication_guard);
-        drop(availability_guard);
-        drop(transition_guard);
-        self.converge_managed_instance(instance_id, None, false, false)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn project_force_stop(&self, project_path: PathBuf) -> Result<()> {
-        self.ensure_accepting_lifecycle_requests()?;
-        let canonical = Self::canonicalize_path(&project_path);
-        let transition_guard = self.attachments.lock_transition().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
-        let expected_resolution = initial_resolution.identity();
-        let publication_guard = self.publication.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let resolution = self.resolve_lifecycle_target(&canonical).await?;
-        anyhow::ensure!(
-            resolution.identity() == expected_resolution,
-            "project identity changed during forced stop"
-        );
-        let target = resolution
-            .into_mutation_target(&canonical, "project stop")?
-            .context("project stop requires a catalogued project instance")?;
-        let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
-        let instance_id = target.instance_id;
-        let effective_at = self.availability.now();
-        let include_deferred = !self.availability.record_exists(instance_id).await?;
-        let (attachment_base, attachment_target) = {
-            let attachments = self.attachments.lock().await;
-            let base = attachments.snapshot();
-            let mut candidate = attachments.clone();
-            for path in &lifecycle_paths {
-                if Self::attachment_path_is_owned_by_target(&base, &target, path)
-                    || (include_deferred
-                        && Self::attachment_path_can_initialize_target(&base, &target, path))
-                {
-                    candidate.clear_stopped(path);
-                } else if path == &canonical {
-                    candidate.forget_project(path);
-                }
-            }
-            candidate.mark_stopped(&canonical);
-            candidate.set_instance_owner(&canonical, instance_id);
-            (base, candidate.snapshot())
-        };
-        let batch = AvailabilityBatch::new(effective_at)
-            .with_operation(AvailabilityBatchOperation::PauseProject);
-        let transaction = self
-            .prepare_project_lifecycle_transaction(
-                target,
-                &batch,
-                Some(AttachmentTransactionImages::new(
-                    attachment_base,
-                    attachment_target,
-                )),
-            )
-            .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-            .await?;
-        drop(publication_guard);
-        drop(transition_guard);
-        self.converge_managed_instance(instance_id, None, false, false)
-            .await?;
-        Ok(())
     }
 
     /// Recover a published lifecycle intent before admitting IPC, then import
@@ -1502,9 +659,6 @@ impl ProcessManager {
                 .await?
                 .is_some();
         if migration_complete {
-            let catalog = self.publication.registry().lock().await.clone();
-            let attachments = self.attachments.snapshot().await;
-            validate_attachment_authority(&attachments, &catalog, "authoritative")?;
             // Completed migration establishes durable shared authority. Each
             // project's policy and checkout are verified independently before
             // activation; neither an unreadable locator nor a policy file is
@@ -1966,63 +1120,6 @@ impl ProcessManager {
             .flatten()
     }
 
-    pub(super) fn compatibility_attachments_for_display(
-        snapshot: &AttachmentStoreSnapshot,
-        project_path: &Path,
-        displayed_instance: Option<ProjectInstanceId>,
-    ) -> Vec<Attachment> {
-        let projection = snapshot.project(project_path);
-        let visible = match (projection.instance_owner, displayed_instance) {
-            (Some(owner), Some(instance_id)) => owner == instance_id,
-            (None, None) => true,
-            _ => false,
-        };
-        if visible {
-            projection
-                .attachments
-                .into_iter()
-                .map(|mut attachment| {
-                    match attachment.source {
-                        AttachmentSource::Editor { name, .. } => {
-                            // Window IDs and extension-host PIDs are private
-                            // adapter provenance. Availability status already
-                            // carries the safe owner category and lease.
-                            attachment.source = AttachmentSource::Editor {
-                                name,
-                                id: "<private>".to_owned(),
-                                pid: None,
-                            };
-                        }
-                        AttachmentSource::CLI { .. }
-                        | AttachmentSource::Runtime
-                        | AttachmentSource::Pin => {}
-                    }
-                    attachment
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn compatibility_section_for_display(attachments: &[Attachment]) -> ProjectSection {
-        if attachments.iter().any(|attachment| {
-            !matches!(
-                attachment.source,
-                AttachmentSource::Pin | AttachmentSource::Runtime
-            )
-        }) {
-            ProjectSection::Active
-        } else if attachments
-            .iter()
-            .any(|attachment| matches!(attachment.source, AttachmentSource::Pin))
-        {
-            ProjectSection::AlwaysOn
-        } else {
-            ProjectSection::Recent
-        }
-    }
-
     pub(super) fn legacy_pid_alive(pid: u32) -> bool {
         let Ok(pid) = i32::try_from(pid) else {
             return false;
@@ -2030,127 +1127,6 @@ impl ProcessManager {
         match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
             Ok(()) | Err(nix::errno::Errno::EPERM) => true,
             Err(_) => false,
-        }
-    }
-
-    pub(super) fn converge_legacy_cli_after_process_exit(
-        &self,
-        instance_id: ProjectInstanceId,
-        pid: u32,
-    ) {
-        let manager = self.clone();
-        tokio::spawn(async move {
-            // Historical `project attach --source cli` is a one-shot command,
-            // while historical `up` keeps the same process alive and follows
-            // immediately with Start. A bounded exit watch preserves the
-            // otherwise wire-identical standalone command without retaining a
-            // task for the lifetime of a log-following owner.
-            for _ in 0..40 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                if manager.is_shutting_down() {
-                    return;
-                }
-                if Self::legacy_pid_alive(pid) {
-                    continue;
-                }
-                if let Err(error) = manager
-                    .converge_managed_instance_automatic(instance_id, None, false, false)
-                    .await
-                    && !manager.is_shutting_down()
-                {
-                    warn!(
-                        "Failed to converge field-less CLI attachment for project instance {instance_id} after process {pid} exited: {error:#}"
-                    );
-                }
-                return;
-            }
-        });
-    }
-
-    pub(crate) async fn reconcile_legacy_attachment_owners(&self) -> Result<()> {
-        if self.is_shutting_down() {
-            return Ok(());
-        }
-        let effective_at = self.availability.now();
-        let project_paths = {
-            let snapshot = self.attachments.snapshot().await;
-            // Do not canonicalize every saved locator merely to enumerate
-            // maintenance work. Pending and unowned legacy records are retained
-            // until their own verification or an explicit lifecycle action.
-            let instances = snapshot
-                .instance_owners
-                .values()
-                .copied()
-                .filter(|instance| !self.project_verification_pending(*instance))
-                .collect::<BTreeSet<_>>();
-            instances
-                .into_iter()
-                .flat_map(|instance| {
-                    snapshot
-                        .owned_compatibility_evidence_at(
-                            instance,
-                            effective_at,
-                            Self::legacy_pid_alive,
-                        )
-                        .into_iter()
-                        .map(|evidence| evidence.project_path)
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let mut failures = Vec::new();
-        for path in project_paths {
-            if let Err(error) = self.reconcile_legacy_attachment_project(path.clone()).await {
-                failures.push(format!("`{}`: {error:#}", path.display()));
-            }
-        }
-        if !failures.is_empty() {
-            anyhow::bail!(
-                "failed to reconcile {} legacy attachment project(s): {}",
-                failures.len(),
-                failures.join("; ")
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) async fn reconcile_legacy_attachment_owners_for_instances(
-        &self,
-        instance_ids: &HashSet<ProjectInstanceId>,
-    ) -> HashSet<ProjectInstanceId> {
-        if self.is_shutting_down() || instance_ids.is_empty() {
-            return HashSet::new();
-        }
-        let project_paths = {
-            let attachments = self.attachments.lock().await;
-            let snapshot = attachments.snapshot();
-            snapshot
-                .instance_owners
-                .iter()
-                .filter(|(_, instance_id)| {
-                    instance_ids.contains(instance_id)
-                        && !self.project_verification_pending(**instance_id)
-                })
-                .map(|(project_path, instance_id)| (*instance_id, project_path.clone()))
-                .collect::<Vec<_>>()
-        };
-
-        let mut failed_instances = HashSet::new();
-        for (instance_id, path) in project_paths {
-            if let Err(error) = self.reconcile_legacy_attachment_project(path.clone()).await {
-                failed_instances.insert(instance_id);
-                warn!(
-                    "Failed to revalidate due-retry project attachment `{}`: {error:#}",
-                    path.display()
-                );
-            }
-        }
-        failed_instances
-    }
-
-    pub async fn reap_and_stop_orphans(&self) {
-        if let Err(error) = self.reconcile_legacy_attachment_owners().await {
-            warn!("Failed to reconcile legacy project attachments: {error:#}");
         }
     }
 
@@ -2163,10 +1139,8 @@ impl ProcessManager {
         let CataloguedStartRequest {
             event_tx,
             verbose,
-            legacy_cli_peer_pid,
             trusted_launch_path,
         } = request;
-        let transition_guard = self.attachments.lock_transition().await;
         self.ensure_accepting_lifecycle_requests()?;
         let coordinator = self.availability.coordinator(instance_id).await;
         let availability_guard = coordinator.runtime.lock().await;
@@ -2213,73 +1187,16 @@ impl ProcessManager {
                 }
             }
         };
-        let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
         let effective_at = self.availability.now();
-        let include_deferred = !self.availability.record_exists(instance_id).await?;
-        let attachment_base = self.attachments.snapshot().await;
-        let mut attachment_target = attachment_base.clone();
-        for path in &lifecycle_paths {
-            if !(Self::attachment_path_is_owned_by_target(&attachment_base, &target, path)
-                || include_deferred
-                    && Self::attachment_path_can_initialize_target(&attachment_base, &target, path))
-            {
-                if path == &requested_path {
-                    attachment_target.replace_project(path, Vec::new(), false);
-                }
-                continue;
-            }
-            let compatibility = attachment_target.project(path);
-            attachment_target.replace_project(path, compatibility.attachments, false);
-        }
-        let legacy_cli_demand = legacy_cli_peer_pid
-            .and_then(|peer_pid| {
-                lifecycle_paths
-                    .iter()
-                    .filter(|path| {
-                        Self::attachment_path_is_owned_by_target(&attachment_base, &target, path)
-                            || include_deferred
-                                && Self::attachment_path_can_initialize_target(
-                                    &attachment_base,
-                                    &target,
-                                    path,
-                                )
-                    })
-                    .flat_map(|path| attachment_base.project(path).attachments)
-                    .find_map(|attachment| match attachment.source {
-                        AttachmentSource::CLI { pid } if pid == peer_pid => {
-                            Some(AttachmentSource::CLI { pid })
-                        }
-                        AttachmentSource::Editor { .. }
-                        | AttachmentSource::CLI { .. }
-                        | AttachmentSource::Runtime
-                        | AttachmentSource::Pin => None,
-                    })
-            })
-            .map(|source| availability_demand_for_attachment_source(&source))
-            .transpose()?
-            .flatten();
         let mut batch = AvailabilityBatch::new(effective_at);
         if let Some(path) = trusted_launch_path {
             batch.push(AvailabilityBatchOperation::SetTrustedLaunchPath(Some(path)));
         }
-        if let Some(demand) = legacy_cli_demand {
-            // A pre-session CLI already published its process attachment on a
-            // preceding connection. Kernel peer provenance lets this streamed
-            // Start renew that exact owner instead of creating an ownerless
-            // four-hour Manual demand that its legacy Detach cannot release.
-            batch.push(AvailabilityBatchOperation::EnsureDemand(demand));
-        } else {
-            batch.push(AvailabilityBatchOperation::EnsureDemand(
-                DemandKey::manual_cli(),
-            ));
-        }
+        batch.push(AvailabilityBatchOperation::EnsureDemand(
+            DemandKey::manual_cli(),
+        ));
         let transaction = self
-            .prepare_project_lifecycle_transaction(
-                *target,
-                &batch,
-                (attachment_base != attachment_target)
-                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
-            )
+            .prepare_project_lifecycle_transaction(*target, &batch, None)
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
@@ -2288,7 +1205,6 @@ impl ProcessManager {
             .await;
         drop(publication_guard);
         drop(availability_guard);
-        drop(transition_guard);
 
         if let Some(path) = self.active_path_for_instance(instance_id).await {
             self.watch_config(path).await;
@@ -2304,26 +1220,11 @@ impl ProcessManager {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use std::time::{Duration, UNIX_EPOCH};
 
     fn test_instance_id(n: u128) -> ProjectInstanceId {
         format!("00000000-0000-0000-0000-{n:012x}")
             .parse()
             .expect("valid test ProjectInstanceId")
-    }
-
-    fn attachment_source_strategy() -> impl Strategy<Value = AttachmentSource> {
-        prop_oneof![
-            Just(AttachmentSource::Pin),
-            Just(AttachmentSource::Runtime),
-            (1u32..=10_000).prop_map(|pid| AttachmentSource::CLI { pid }),
-            (
-                "[a-z]{1,6}",
-                "[a-z0-9]{1,6}",
-                proptest::option::of(1u32..=10_000)
-            )
-                .prop_map(|(name, id, pid)| AttachmentSource::Editor { name, id, pid }),
-        ]
     }
 
     proptest! {
@@ -2354,10 +1255,6 @@ mod tests {
                 _ => LifecycleTargetIdentity::Ambiguous,
             };
             prop_assert_eq!(resolution.identity(), expected_identity);
-            prop_assert_eq!(
-                resolution.catalogued_instance_id(),
-                (variant == 0).then_some(instance_id)
-            );
 
             match resolution.into_mutation_target(&path, &op) {
                 Ok(Some(target)) => {
@@ -2374,42 +1271,12 @@ mod tests {
         }
 
         #[test]
-        fn prop_compatibility_display_section_and_target_path_ownership(
-            sources in proptest::collection::vec(attachment_source_strategy(), 0..=8),
+        fn prop_target_path_ownership_matches_instance_owner(
             owner_matches in any::<bool>(),
             has_owner in any::<bool>(),
             id_seed in 1u128..=32,
         ) {
             let path = PathBuf::from(format!("/tmp/compat-section-{id_seed}"));
-            let attachments: Vec<Attachment> = sources
-                .iter()
-                .enumerate()
-                .map(|(idx, source)| Attachment {
-                    project_path: path.clone(),
-                    source: source.clone(),
-                    created_at: UNIX_EPOCH + Duration::from_secs(idx as u64 + 1),
-                })
-                .collect();
-
-            let has_active_session = sources.iter().any(|s| {
-                matches!(
-                    s,
-                    AttachmentSource::Editor { .. } | AttachmentSource::CLI { .. }
-                )
-            });
-            let has_pin = sources.iter().any(|s| matches!(s, AttachmentSource::Pin));
-            let expected_section = if has_active_session {
-                ProjectSection::Active
-            } else if has_pin {
-                ProjectSection::AlwaysOn
-            } else {
-                ProjectSection::Recent
-            };
-            prop_assert_eq!(
-                ProcessManager::compatibility_section_for_display(&attachments),
-                expected_section
-            );
-
             let instance_id = test_instance_id(id_seed);
             let other_id = test_instance_id(id_seed + 100);
             let target = CataloguedLifecycleTarget {

@@ -890,13 +890,7 @@ async fn explicit_cli_start_persists_replaces_and_reuses_trusted_path_on_reload(
 
     let first_path = "/Users/example/.proto/shims:/usr/bin".to_owned();
     manager
-        .start_from_ipc(
-            project_path.clone(),
-            None,
-            false,
-            Some(std::process::id()),
-            Some(first_path.clone()),
-        )
+        .start_from_ipc(project_path.clone(), None, false, Some(first_path.clone()))
         .await
         .expect("start with trusted CLI PATH");
     manager.watch_cleanup.clear_watchers().await;
@@ -960,13 +954,7 @@ TOKEN = "reloaded"
 
     let replacement_path = "/Users/example/.cargo/bin:/usr/bin".to_owned();
     manager
-        .start_from_ipc(
-            project_path,
-            None,
-            false,
-            Some(std::process::id()),
-            Some(replacement_path.clone()),
-        )
+        .start_from_ipc(project_path, None, false, Some(replacement_path.clone()))
         .await
         .expect("replace trusted CLI PATH");
     assert_eq!(creates.load(Ordering::SeqCst), 3);

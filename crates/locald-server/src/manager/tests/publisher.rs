@@ -589,117 +589,6 @@ async fn publisher_resolution_rejects_non_utf8_project_locators() {
 }
 
 #[tokio::test]
-async fn owner_reconciliation_publishes_without_entering_runtime_prepare() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("publication-only-owner-project");
-    let (mut manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "publication-only-owner").await;
-    write_availability_worker_config(
-        &project_path,
-        "publication-only-owner",
-        "publication-only-owner.localhost",
-        &["web"],
-    );
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-        .await
-        .expect("seed completed migration authority");
-    let source = AttachmentSource::CLI {
-        pid: std::process::id(),
-    };
-    let demand = availability_demand_for_attachment_source(&source)
-        .expect("map live process owner")
-        .expect("CLI owner has a demand");
-    let expired_at = SystemTime::now()
-        .checked_sub(locald_core::LEGACY_PROCESS_DEMAND_TTL + std::time::Duration::from_secs(1))
-        .expect("construct expired lease time");
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load publication-only availability");
-    availability
-        .apply_batch(
-            &AvailabilityBatch::new(expired_at)
-                .with_operation(AvailabilityBatchOperation::EnsureDemand(demand.clone())),
-        )
-        .await
-        .expect("seed expired process demand");
-    {
-        let mut attachments = manager.attachments.lock().await;
-        attachments.replace_project(
-            &project_path,
-            vec![Attachment {
-                project_path: project_path.clone(),
-                source,
-                created_at: expired_at,
-            }],
-            false,
-        );
-        attachments.set_instance_owner(&project_path, instance_id);
-    }
-    let prepare_entered = Arc::new(tokio::sync::Notify::new());
-    let release_prepare = Arc::new(tokio::sync::Notify::new());
-    manager.factories.insert(
-        0,
-        MockServiceFactory::blocking_prepare(
-            prepare_entered.clone(),
-            release_prepare.clone(),
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-        ),
-    );
-
-    tokio::time::timeout(
-        TEST_STARTUP_BOUNDARY_TIMEOUT,
-        manager.reconcile_legacy_attachment_owners(),
-    )
-    .await
-    .expect("owner publication returns before runtime prepare")
-    .expect("owner publication succeeds");
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            prepare_entered.notified()
-        )
-        .await
-        .is_err()
-    );
-    let renewed = availability
-        .snapshot()
-        .await
-        .expect("read publication-only renewal");
-    assert!(
-        renewed
-            .demands()
-            .iter()
-            .find(|lease| lease.key() == &demand)
-            .and_then(locald_core::DemandLease::expires_at)
-            .is_some_and(|expiry| expiry > SystemTime::now())
-    );
-
-    let convergence = tokio::spawn({
-        let manager = manager.clone();
-        async move {
-            manager
-                .converge_managed_instance(instance_id, None, false, true)
-                .await
-        }
-    });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        prepare_entered.notified(),
-    )
-    .await
-    .expect("explicit convergence enters runtime prepare");
-    release_prepare.notify_one();
-    convergence
-        .await
-        .expect("convergence task joins")
-        .expect("convergence completes after prepare release");
-}
-
-#[tokio::test]
 async fn cold_v1_migration_backs_up_and_publishes_one_restart_stable_authority() {
     let dir = tempdir().expect("create temporary directory");
     let project_path = dir.path().join("cold-v1-project");
@@ -830,9 +719,6 @@ async fn cold_v1_migration_backs_up_and_publishes_one_restart_stable_authority()
     assert_eq!(snapshot.trusted_launch_path(), None);
     for expected in [
         DemandKey::manual_cli(),
-        availability_demand_for_attachment_source(&cli_source)
-            .expect("map cold v1 CLI")
-            .expect("cold v1 CLI has demand"),
         availability_demand_for_attachment_source(&editor_source)
             .expect("map cold v1 editor")
             .expect("cold v1 editor has demand"),
@@ -1112,26 +998,9 @@ async fn last_owner_release_cancels_inflight_readiness_and_enters_cooldown() {
         "release-readiness.localhost",
         &["web"],
     );
-    let source = AttachmentSource::Editor {
-        name: "Code".to_owned(),
-        id: "window-a".to_owned(),
-        pid: None,
-    };
-    let demand = availability_demand_for_attachment_source(&source)
-        .expect("derive editor demand")
-        .expect("editor has an availability demand");
-    {
-        let mut attachments = manager.attachments.lock().await;
-        attachments
-            .attach(Attachment {
-                project_path: project_path.clone(),
-                source: source.clone(),
-                created_at: SystemTime::now(),
-            })
-            .expect("seed editor attachment");
-        attachments.set_instance_owner(&project_path, instance_id);
-        attachments.save().await.expect("persist editor attachment");
-    }
+    let editor = EditorSession::new("window-a".to_owned(), std::process::id())
+        .expect("construct editor session");
+    let demand = editor.demand_key().expect("derive editor demand");
     let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
         .await
         .expect("load release-readiness availability");
@@ -1167,8 +1036,8 @@ async fn last_owner_release_cancels_inflight_readiness_and_enters_cooldown() {
     let detach = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();
-        let source = source.clone();
-        async move { manager.project_detach(project_path, Some(source)).await }
+        let editor = editor.clone();
+        async move { manager.editor_release_project(project_path, &editor).await }
     });
     tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, async {
         loop {
@@ -1219,85 +1088,6 @@ async fn last_owner_release_cancels_inflight_readiness_and_enters_cooldown() {
             .get_service_controller("release-readiness:web")
             .await
             .is_some()
-    );
-}
-
-#[tokio::test]
-async fn legacy_force_stop_publishes_pause_during_in_flight_start() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("force-stop-race-project");
-    let (mut manager, _instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "force-stop-race").await;
-    write_unready_availability_worker_config(
-        &project_path,
-        "force-stop-race",
-        "force-stop-race.localhost",
-        &["web"],
-    );
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let stop_count = Arc::new(AtomicUsize::new(0));
-    manager.factories.insert(
-        0,
-        MockServiceFactory::unready_start(entered.clone(), None, stop_count.clone()),
-    );
-
-    let start = tokio::spawn({
-        let manager = manager.clone();
-        let project_path = project_path.clone();
-        async move { manager.start(project_path, None, false).await }
-    });
-    tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, entered.notified())
-        .await
-        .expect("startup reaches blocking readiness");
-
-    let stop = tokio::spawn({
-        let manager = manager.clone();
-        let project_path = project_path.clone();
-        async move { manager.project_force_stop(project_path).await }
-    });
-    let instance_id = manager
-        .availability_instance_for_path(&project_path)
-        .await
-        .expect("resolve force-stop project")
-        .0;
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load force-stop availability");
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        loop {
-            if availability
-                .snapshot()
-                .await
-                .expect("observe force-stop availability")
-                .is_paused()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("legacy force stop publishes pause promptly");
-
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let (start_result, stop_result) = tokio::join!(start, stop);
-        start_result
-            .expect("start task joins")
-            .expect("superseded start converges to stop");
-        stop_result
-            .expect("stop task joins")
-            .expect("legacy force stop converges");
-    })
-    .await
-    .expect("force stop cancels startup promptly");
-
-    assert_eq!(stop_count.load(Ordering::SeqCst), 1);
-    assert!(manager.attachments.lock().await.is_stopped(&project_path));
-    assert!(
-        manager
-            .get_service_controller("force-stop-race:web")
-            .await
-            .is_none()
     );
 }
 
@@ -1468,7 +1258,7 @@ async fn registry_unpin_publishes_always_on_disable_during_prepare() {
     let unpin = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();
-        async move { manager.registry_unpin(&project_path).await }
+        async move { manager.project_set_always_on(&project_path, false).await }
     });
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
@@ -1597,127 +1387,6 @@ async fn released_demand_during_prepare_prevents_service_spawn() {
         .await
         .expect("reload released cooldown");
     assert!(snapshot.shutdown_cooldown_until().is_some());
-}
-
-#[tokio::test]
-async fn legacy_detach_publishes_last_owner_release_during_prepare() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("detach-prepare-project");
-    let (mut manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "detach-prepare").await;
-    write_availability_worker_config(
-        &project_path,
-        "detach-prepare",
-        "detach-prepare.localhost",
-        &["web"],
-    );
-    let source = AttachmentSource::Editor {
-        name: "Code".to_owned(),
-        id: "window-a".to_owned(),
-        pid: None,
-    };
-    let demand = availability_demand_for_attachment_source(&source)
-        .expect("derive editor demand")
-        .expect("editor has an availability demand");
-    {
-        let mut attachments = manager.attachments.lock().await;
-        attachments
-            .attach(Attachment {
-                project_path: project_path.clone(),
-                source: source.clone(),
-                created_at: SystemTime::now(),
-            })
-            .expect("seed editor attachment");
-        attachments.set_instance_owner(&project_path, instance_id);
-        attachments.save().await.expect("persist editor attachment");
-    }
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load detach availability");
-    availability
-        .ensure_demand(demand)
-        .await
-        .expect("seed editor demand");
-
-    let prepare_entered = Arc::new(tokio::sync::Notify::new());
-    let release_prepare = Arc::new(tokio::sync::Notify::new());
-    let start_count = Arc::new(AtomicUsize::new(0));
-    let stop_count = Arc::new(AtomicUsize::new(0));
-    manager.factories.insert(
-        0,
-        MockServiceFactory::blocking_prepare(
-            prepare_entered.clone(),
-            release_prepare.clone(),
-            start_count.clone(),
-            stop_count.clone(),
-        ),
-    );
-
-    let convergence = tokio::spawn({
-        let manager = manager.clone();
-        async move {
-            manager
-                .converge_managed_instance(instance_id, None, false, true)
-                .await
-        }
-    });
-    tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, prepare_entered.notified())
-        .await
-        .expect("convergence reaches blocking prepare");
-
-    let detach = tokio::spawn({
-        let manager = manager.clone();
-        let project_path = project_path.clone();
-        let source = source.clone();
-        async move { manager.project_detach(project_path, Some(source)).await }
-    });
-    tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, async {
-        loop {
-            let detached = manager
-                .attachments
-                .lock()
-                .await
-                .attachments_for(&project_path)
-                .is_empty();
-            let released = availability
-                .snapshot()
-                .await
-                .expect("observe detached availability")
-                .demands()
-                .is_empty();
-            if detached && released {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("detach publishes attachment and demand release promptly");
-    release_prepare.notify_one();
-
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        convergence
-            .await
-            .expect("convergence task joins")
-            .expect("released owner supersedes startup");
-        detach
-            .await
-            .expect("detach task joins")
-            .expect("detach converges released owner");
-    })
-    .await
-    .expect("detach and convergence finish promptly");
-
-    assert_eq!(start_count.load(Ordering::SeqCst), 0);
-    assert_eq!(stop_count.load(Ordering::SeqCst), 1);
-    assert!(
-        availability
-            .snapshot()
-            .await
-            .expect("load detach cooldown")
-            .shutdown_cooldown_until()
-            .is_some()
-    );
 }
 
 #[tokio::test]

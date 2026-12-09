@@ -18,238 +18,6 @@ use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 #[tokio::test]
-async fn standalone_cli_attach_converges_immediately() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("standalone-cli-attach-project");
-    let (mut manager, _instance_id, _availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "standalone-cli-attach").await;
-    write_availability_worker_config(
-        &project_path,
-        "standalone-cli-attach",
-        "standalone-cli-attach.localhost",
-        &["web"],
-    );
-    manager.factories.insert(
-        0,
-        MockServiceFactory::retry_prepare(
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicUsize::new(0)),
-        ),
-    );
-
-    manager
-        .project_attach_from_ipc(
-            project_path,
-            AttachmentSource::CLI {
-                pid: std::process::id(),
-            },
-            true,
-        )
-        .await
-        .expect("standalone CLI attach converges its demand");
-
-    assert!(
-        manager
-            .get_service_controller("standalone-cli-attach:web")
-            .await
-            .is_some()
-    );
-}
-
-#[tokio::test]
-async fn fieldless_cli_attach_converges_after_an_unpaired_owner_exits() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("fieldless-cli-attach-project");
-    let (mut manager, instance_id, _availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "fieldless-cli-attach").await;
-    write_availability_worker_config(
-        &project_path,
-        "fieldless-cli-attach",
-        "fieldless-cli-attach.localhost",
-        &["web"],
-    );
-    manager.factories.insert(
-        0,
-        MockServiceFactory::retry_prepare(
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicUsize::new(0)),
-        ),
-    );
-    let prior_owner = AttachmentSource::Editor {
-        name: "Code".to_owned(),
-        id: "prior-window".to_owned(),
-        pid: None,
-    };
-
-    manager
-        .project_attach(project_path.clone(), prior_owner.clone())
-        .await
-        .expect("start project under prior owner");
-    manager
-        .stop("fieldless-cli-attach:web")
-        .await
-        .expect("stop service under prior owner");
-    manager
-        .project_detach(project_path.clone(), Some(prior_owner))
-        .await
-        .expect("release prior owner");
-    assert!(
-        manager
-            .availability
-            .service_stop_suppressions()
-            .lock()
-            .await
-            .contains(&test_service_key(instance_id, "fieldless-cli-attach:web"))
-    );
-
-    manager
-        .project_attach_from_ipc(project_path, AttachmentSource::CLI { pid: u32::MAX }, false)
-        .await
-        .expect("publish field-less CLI attachment");
-    assert!(
-        manager
-            .get_service_controller("fieldless-cli-attach:web")
-            .await
-            .is_none(),
-        "field-less attachment initially reserves startup for a paired Start"
-    );
-    assert!(
-        !manager
-            .availability
-            .service_stop_suppressions()
-            .lock()
-            .await
-            .contains(&test_service_key(instance_id, "fieldless-cli-attach:web")),
-        "new field-less owner resumes automatic service management at publication"
-    );
-
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if manager
-                .get_service_controller("fieldless-cli-attach:web")
-                .await
-                .is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("an exited unpaired owner triggers standalone convergence");
-}
-
-#[tokio::test]
-async fn generic_cli_detach_preserves_an_independently_owned_manual_demand() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("generic-cli-detach-project");
-    let (mut manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "generic-cli-detach").await;
-    write_availability_worker_config(
-        &project_path,
-        "generic-cli-detach",
-        "generic-cli-detach.localhost",
-        &["web"],
-    );
-    manager.factories.insert(
-        0,
-        MockServiceFactory::retry_prepare(
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicUsize::new(0)),
-        ),
-    );
-    let source = AttachmentSource::CLI {
-        pid: std::process::id(),
-    };
-
-    manager
-        .start(project_path.clone(), None, false)
-        .await
-        .expect("legacy Start acquires an independent Manual demand");
-    manager
-        .project_attach(project_path.clone(), source.clone())
-        .await
-        .expect("attach generic compatibility CLI owner");
-    manager
-        .project_detach(project_path, Some(source))
-        .await
-        .expect("detach generic compatibility owner");
-
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load generic CLI availability");
-    let detached = availability
-        .snapshot()
-        .await
-        .expect("read availability after generic CLI detach");
-    assert!(
-        detached
-            .demands()
-            .iter()
-            .any(|demand| demand.key() == &DemandKey::manual_cli())
-    );
-    assert!(
-        detached.demands().iter().all(|demand| {
-            demand.key().kind() != locald_core::DemandKind::LegacyProcessAttachment
-        })
-    );
-}
-
-#[tokio::test]
-async fn editor_attach_and_detach_project_exact_availability_owner() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("editor-owner-project");
-    let (mut manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "editor-owner").await;
-    write_availability_worker_config(
-        &project_path,
-        "editor-owner",
-        "editor-owner.localhost",
-        &["web"],
-    );
-    manager.factories.insert(
-        0,
-        MockServiceFactory::retry_prepare(
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicUsize::new(0)),
-        ),
-    );
-    let source = AttachmentSource::Editor {
-        name: "Code".to_owned(),
-        id: "window-a".to_owned(),
-        pid: None,
-    };
-
-    manager
-        .project_attach(project_path.clone(), source.clone())
-        .await
-        .expect("attach editor owner");
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load editor availability");
-    assert!(
-        availability
-            .snapshot()
-            .await
-            .expect("read editor demand")
-            .demands()
-            .iter()
-            .any(|demand| demand.key().kind() == locald_core::DemandKind::VsCodeWindow)
-    );
-
-    manager
-        .project_detach(project_path.clone(), Some(source))
-        .await
-        .expect("detach exact editor owner");
-    let detached = availability
-        .snapshot()
-        .await
-        .expect("read detached availability");
-    assert!(detached.demands().is_empty());
-    assert!(detached.shutdown_cooldown_until().is_some());
-}
-
-#[tokio::test]
 async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
     let dir = tempdir().expect("create temporary directory");
     let project_path = dir.path().join("semantic-editor-project");
@@ -553,407 +321,6 @@ async fn releasing_one_editor_owner_preserves_another() {
 }
 
 #[tokio::test]
-async fn startup_revalidates_an_expired_live_owner_without_crossing_pause() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("startup-owner-revalidation-project");
-    let (manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "startup-owner-revalidation").await;
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-        .await
-        .expect("seed completed migration authority");
-    let source = AttachmentSource::CLI {
-        pid: std::process::id(),
-    };
-    let demand = availability_demand_for_attachment_source(&source)
-        .expect("map live process owner")
-        .expect("CLI owner has a demand");
-    let expired_at = SystemTime::now()
-        .checked_sub(locald_core::LEGACY_PROCESS_DEMAND_TTL + std::time::Duration::from_secs(1))
-        .expect("construct expired lease time");
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load startup owner availability");
-    availability
-        .apply_batch(
-            &AvailabilityBatch::new(expired_at)
-                .with_operation(AvailabilityBatchOperation::EnsureDemand(demand.clone())),
-        )
-        .await
-        .expect("seed expired process demand");
-    availability
-        .pause_project()
-        .await
-        .expect("pause startup owner generation");
-    let before = availability
-        .snapshot()
-        .await
-        .expect("read paused expired demand");
-    assert!(before.is_paused());
-    assert!(before.live_demands_at(SystemTime::now()).next().is_none());
-    {
-        let mut attachments = manager.attachments.lock().await;
-        attachments.replace_project(
-            &project_path,
-            vec![Attachment {
-                project_path: project_path.clone(),
-                source,
-                created_at: expired_at,
-            }],
-            true,
-        );
-        attachments.set_instance_owner(&project_path, instance_id);
-    }
-
-    manager
-        .revalidate_previous_attachment_owners(instance_id)
-        .await
-        .expect("revalidate this project's live owner before its first sweep");
-    manager.converge_all_project_availability().await;
-
-    let after = availability
-        .snapshot()
-        .await
-        .expect("read revalidated paused demand");
-    assert_eq!(after.activity_generation(), before.activity_generation());
-    assert!(after.is_paused());
-    assert!(!after.desired_up_at(SystemTime::now()));
-    let lease = after
-        .demands()
-        .iter()
-        .find(|lease| lease.key() == &demand)
-        .expect("revalidated demand remains present");
-    assert!(
-        lease
-            .expires_at()
-            .is_some_and(|expiry| expiry > SystemTime::now())
-    );
-}
-
-#[tokio::test]
-async fn due_retry_dispatch_preserves_unrelated_live_owner_for_revalidation() {
-    let dir = tempdir().expect("create retry and compatibility-owner directory");
-    let retry_path = dir.path().join("due-retry-project");
-    let owner_path = dir.path().join("live-owner-project");
-    let clock = FakeAvailabilityClock::new(TEST_AVAILABILITY_START_SECONDS);
-    let (manager, retry_instance, availability_data_dir) = availability_manager_with_clock(
-        dir.path(),
-        &retry_path,
-        "due-retry",
-        SharedAvailabilityClock::new(clock.clone()),
-    )
-    .await;
-    std::fs::create_dir_all(&owner_path).expect("create live-owner project");
-    let owner_instance = {
-        let mut registry = manager.publication.registry().lock().await;
-        let instance_id = registry
-            .register_project(
-                Registry::discover(
-                    std::fs::canonicalize(&owner_path).expect("canonical live-owner project"),
-                )
-                .await
-                .expect("discover live-owner project"),
-                Some("live-owner".to_owned()),
-            )
-            .expect("register live-owner project");
-        registry.save().await.expect("save live-owner catalog");
-        instance_id
-    };
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
-        .await
-        .expect("seed completed migration authority");
-
-    let mut retry_availability = AvailabilityStore::load_with_clock(
-        &availability_data_dir,
-        retry_instance,
-        SharedAvailabilityClock::new(clock.clone()),
-    )
-    .await
-    .expect("load due-retry availability");
-    retry_availability
-        .ensure_demand(DemandKey::manual_cli())
-        .await
-        .expect("demand retry project");
-    retry_availability
-        .record_convergence_error("seed due retry".to_owned())
-        .await
-        .expect("seed due retry failure");
-    manager.availability.record_retry_failure(retry_instance);
-
-    let source = AttachmentSource::CLI {
-        pid: std::process::id(),
-    };
-    let demand = availability_demand_for_attachment_source(&source)
-        .expect("map live process owner")
-        .expect("CLI owner has a demand");
-    let expired_at = clock
-        .time()
-        .checked_sub(locald_core::LEGACY_PROCESS_DEMAND_TTL + Duration::from_secs(1))
-        .expect("construct expired owner lease time");
-    let mut owner_availability = AvailabilityStore::load_with_clock(
-        &availability_data_dir,
-        owner_instance,
-        SharedAvailabilityClock::new(clock.clone()),
-    )
-    .await
-    .expect("load live-owner availability");
-    owner_availability
-        .apply_batch(
-            &AvailabilityBatch::new(expired_at)
-                .with_operation(AvailabilityBatchOperation::EnsureDemand(demand.clone())),
-        )
-        .await
-        .expect("seed expired live-owner demand");
-    {
-        let mut attachments = manager.attachments.lock().await;
-        attachments.replace_project(
-            &owner_path,
-            vec![Attachment {
-                project_path: owner_path.clone(),
-                source,
-                created_at: expired_at,
-            }],
-            false,
-        );
-        attachments.set_instance_owner(&owner_path, owner_instance);
-    }
-
-    clock.advance(Duration::from_secs(30));
-    manager.converge_due_project_availability_retries().await;
-
-    let before_revalidation = owner_availability
-        .snapshot()
-        .await
-        .expect("read untouched live-owner demand");
-    assert!(
-        before_revalidation
-            .demands()
-            .iter()
-            .any(|lease| lease.key() == &demand),
-        "dispatching an unrelated due retry does not sweep the live owner's expired lease"
-    );
-    manager
-        .reconcile_legacy_attachment_owners()
-        .await
-        .expect("revalidate live compatibility owner");
-    let renewed = owner_availability
-        .snapshot()
-        .await
-        .expect("read renewed live-owner demand");
-    assert!(
-        renewed
-            .demands()
-            .iter()
-            .find(|lease| lease.key() == &demand)
-            .and_then(locald_core::DemandLease::expires_at)
-            .is_some_and(|expiry| expiry > clock.time()),
-        "the reaper renews the live owner before the later global lifecycle sweep"
-    );
-}
-
-#[tokio::test]
-async fn due_retry_dispatch_revalidates_its_own_live_owner_before_convergence() {
-    let dir = tempdir().expect("create due-retry owner directory");
-    let project_path = dir.path().join("due-retry-live-owner-project");
-    let clock = FakeAvailabilityClock::new(TEST_AVAILABILITY_START_SECONDS);
-    let (manager, instance_id, availability_data_dir) = availability_manager_with_clock(
-        dir.path(),
-        &project_path,
-        "due-retry-live-owner",
-        SharedAvailabilityClock::new(clock.clone()),
-    )
-    .await;
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
-        .await
-        .expect("seed completed migration authority");
-
-    let source = AttachmentSource::CLI {
-        pid: std::process::id(),
-    };
-    let process_demand = availability_demand_for_attachment_source(&source)
-        .expect("map live process owner")
-        .expect("CLI owner has a demand");
-    let expired_at = clock
-        .time()
-        .checked_sub(locald_core::LEGACY_PROCESS_DEMAND_TTL + Duration::from_secs(1))
-        .expect("construct expired owner lease time");
-    let mut availability = AvailabilityStore::load_with_clock(
-        &availability_data_dir,
-        instance_id,
-        SharedAvailabilityClock::new(clock.clone()),
-    )
-    .await
-    .expect("load due-retry owner availability");
-    availability
-        .apply_batch(&AvailabilityBatch::new(expired_at).with_operation(
-            AvailabilityBatchOperation::EnsureDemand(process_demand.clone()),
-        ))
-        .await
-        .expect("seed expired live-owner demand");
-    availability
-        .ensure_demand(DemandKey::manual_cli())
-        .await
-        .expect("retain independent desired-up demand");
-    availability
-        .record_convergence_error("seed due retry".to_owned())
-        .await
-        .expect("seed due retry failure");
-    manager.availability.record_retry_failure(instance_id);
-    {
-        let mut attachments = manager.attachments.lock().await;
-        attachments.replace_project(
-            &project_path,
-            vec![Attachment {
-                project_path: project_path.clone(),
-                source,
-                created_at: expired_at,
-            }],
-            false,
-        );
-        attachments.set_instance_owner(&project_path, instance_id);
-    }
-
-    clock.advance(Duration::from_secs(30));
-    let dispatch = manager.converge_due_project_availability_retries().await;
-
-    let renewed = availability
-        .snapshot()
-        .await
-        .expect("read due-retry owner availability");
-    assert!(
-        renewed
-            .demands()
-            .iter()
-            .find(|lease| lease.key() == &process_demand)
-            .and_then(locald_core::DemandLease::expires_at)
-            .is_some_and(|expiry| expiry > clock.time()),
-        "the due project's live owner is renewed before retry convergence can sweep it"
-    );
-    drop(dispatch);
-}
-
-#[tokio::test]
-async fn failed_owner_revalidation_does_not_defer_an_unrelated_due_retry() {
-    let dir = tempdir().expect("create isolated owner-revalidation directory");
-    let broken_path = dir.path().join("broken-owner-retry-project");
-    let healthy_path = dir.path().join("healthy-retry-project");
-    std::fs::create_dir_all(&broken_path).expect("create broken retry project");
-    std::fs::create_dir_all(&healthy_path).expect("create healthy retry project");
-    let mut catalog = Registry::with_path(dir.path().join("catalog.json"));
-    let broken_instance = catalog
-        .register_project(
-            Registry::discover(
-                std::fs::canonicalize(&broken_path).expect("canonical broken retry project"),
-            )
-            .await
-            .expect("discover broken retry project"),
-            Some("broken-owner-retry".to_owned()),
-        )
-        .expect("register broken retry project");
-    let healthy_instance = catalog
-        .register_project(
-            Registry::discover(
-                std::fs::canonicalize(&healthy_path).expect("canonical healthy retry project"),
-            )
-            .await
-            .expect("discover healthy retry project"),
-            Some("healthy-retry".to_owned()),
-        )
-        .expect("register healthy retry project");
-    catalog.save().await.expect("save retry catalog");
-    let availability_data_dir = dir.path().join("availability-data");
-    let clock = FakeAvailabilityClock::new(TEST_AVAILABILITY_START_SECONDS);
-    let mut manager = ProcessManager::new_with_availability_data_dir_and_clock(
-        dir.path().join("notify.sock"),
-        Arc::new(StateManager::with_path(dir.path().join("state.json"))),
-        Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
-        None,
-        availability_data_dir.clone(),
-        SharedAvailabilityClock::new(clock.clone()),
-    )
-    .expect("create isolated owner-revalidation manager");
-    manager.set_host_syncer(MockHostSetWriter::noop());
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
-        .await
-        .expect("seed completed migration authority");
-
-    for instance_id in [broken_instance, healthy_instance] {
-        let mut availability = AvailabilityStore::load_with_clock(
-            &availability_data_dir,
-            instance_id,
-            SharedAvailabilityClock::new(clock.clone()),
-        )
-        .await
-        .expect("load isolated retry availability");
-        availability
-            .ensure_demand(DemandKey::manual_cli())
-            .await
-            .expect("seed isolated retry demand");
-        availability
-            .record_convergence_error("seed isolated retry failure".to_owned())
-            .await
-            .expect("seed isolated retry failure");
-        manager.availability.record_retry_failure(instance_id);
-    }
-
-    let source = AttachmentSource::CLI {
-        pid: std::process::id(),
-    };
-    {
-        let mut attachments = manager.attachments.lock().await;
-        attachments.replace_project(
-            &broken_path,
-            vec![Attachment {
-                project_path: broken_path.clone(),
-                source,
-                created_at: clock.time(),
-            }],
-            false,
-        );
-        attachments.set_instance_owner(&broken_path, broken_instance);
-    }
-    std::fs::write(
-        availability_path(&availability_data_dir, broken_instance),
-        "{invalid",
-    )
-    .expect("make one due retry's availability unreadable");
-    std::fs::remove_dir_all(&healthy_path).expect("make healthy retry fail promptly");
-    clock.advance(Duration::from_secs(30));
-
-    let dispatch = manager.converge_due_project_availability_retries().await;
-
-    let retries = manager
-        .availability
-        .retries()
-        .lock()
-        .expect("retry state mutex poisoned");
-    assert_eq!(retries[&healthy_instance].failure_count, 2);
-    assert_eq!(retries[&broken_instance].failure_count, 1);
-    assert_eq!(retries[&broken_instance].next_attempt_at, None);
-    drop(retries);
-    drop(dispatch);
-    assert_eq!(
-        manager.availability.retry_deadline(broken_instance),
-        Some(clock.time() + AVAILABILITY_BUSY_RETRY_DELAY),
-        "only the failed owner revalidation is deferred after maintenance"
-    );
-}
-
-#[tokio::test]
 async fn queued_retry_deadline_stays_withheld_through_global_sweep() {
     let dir = tempdir().expect("create queued retry dispatch directory");
     let first_path = dir.path().join("first-retry-project");
@@ -1140,8 +507,10 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
     )
     .await
     .expect("write deferred v1 registry");
-    let cli_source = AttachmentSource::CLI {
-        pid: std::process::id(),
+    let editor_source = AttachmentSource::Editor {
+        name: "Code".to_owned(),
+        id: "deferred-window".to_owned(),
+        pid: Some(std::process::id()),
     };
     let mut legacy_attachments = AttachmentStore::new(paths.legacy_attachments.clone());
     legacy_attachments.replace_project(
@@ -1159,7 +528,7 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
             },
             Attachment {
                 project_path: project_path.clone(),
-                source: cli_source.clone(),
+                source: editor_source.clone(),
                 created_at: SystemTime::now(),
             },
         ],
@@ -1230,7 +599,7 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         assert!(
             deferred
                 .iter()
-                .any(|attachment| attachment.source == cli_source)
+                .any(|attachment| attachment.source == editor_source)
         );
         assert!(
             deferred
@@ -1286,7 +655,7 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         probe_evidence
             .attachments
             .iter()
-            .any(|item| item.attachment.source == cli_source && item.alive)
+            .any(|item| item.attachment.source == editor_source && item.alive)
     );
     assert!(probe_evidence.attachments.iter().any(|item| {
         matches!(item.attachment.source, AttachmentSource::Runtime) && !item.alive
@@ -1308,9 +677,9 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         .snapshot()
         .await
         .expect("read materialized deferred availability");
-    let cli_demand = availability_demand_for_attachment_source(&cli_source)
-        .expect("map deferred CLI owner")
-        .expect("deferred CLI owner has a demand");
+    let editor_demand = availability_demand_for_attachment_source(&editor_source)
+        .expect("map deferred editor owner")
+        .expect("deferred editor owner has a demand");
     assert!(materialized.always_on());
     assert!(materialized.is_paused(), "{materialized:#?}");
     assert_eq!(materialized.trusted_launch_path(), None);
@@ -1318,7 +687,7 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         materialized
             .demands()
             .iter()
-            .any(|lease| lease.key() == &cli_demand)
+            .any(|lease| lease.key() == &editor_demand)
     );
     assert!(
         !materialized
@@ -1334,7 +703,7 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
             .project(&project_path)
             .attachments
             .iter()
-            .any(|attachment| attachment.source == cli_source)
+            .any(|attachment| attachment.source == editor_source)
     );
     assert!(
         !attachments
@@ -1356,7 +725,7 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
     drop(pending);
 
     manager
-        .project_force_start(project_path.clone())
+        .start(project_path.clone(), None, false)
         .await
         .expect("resume materialized deferred project");
     let resumed = availability
@@ -1376,11 +745,8 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         resumed
             .demands()
             .iter()
-            .any(|lease| lease.key() == &cli_demand)
+            .any(|lease| lease.key() == &editor_demand)
     );
-    let attachments = manager.attachments.lock().await.snapshot();
-    assert!(!attachments.project(&project_path).manually_stopped);
-    assert_eq!(attachments.instance_owner(&project_path), Some(instance_id));
 }
 
 #[tokio::test]
@@ -3752,22 +3118,18 @@ async fn detach_preserves_a_surviving_owner_retry_and_stops_the_final_owner_imme
             Arc::new(AtomicUsize::new(0)),
         ),
     );
-    let first_owner = AttachmentSource::Editor {
-        name: "Code".to_owned(),
-        id: "window-a".to_owned(),
-        pid: None,
-    };
-    let second_owner = AttachmentSource::Editor {
-        name: "Code".to_owned(),
-        id: "window-b".to_owned(),
-        pid: None,
-    };
+    manager.set_http_port(Some(80)).await;
+    manager.set_https_port(Some(443)).await;
+    let first_owner = EditorSession::new("window-a".to_owned(), std::process::id())
+        .expect("construct first editor session");
+    let second_owner = EditorSession::new("window-b".to_owned(), std::process::id())
+        .expect("construct second editor session");
     manager
-        .project_attach(project_path.clone(), first_owner.clone())
+        .editor_ensure_project(project_path.clone(), &first_owner)
         .await
         .expect("attach first owner");
     manager
-        .project_attach(project_path.clone(), second_owner.clone())
+        .editor_ensure_project(project_path.clone(), &second_owner)
         .await
         .expect("attach second owner");
     assert!(
@@ -3794,7 +3156,7 @@ async fn detach_preserves_a_surviving_owner_retry_and_stops_the_final_owner_imme
     };
 
     manager
-        .project_detach(project_path.clone(), Some(first_owner))
+        .editor_release_project(project_path.clone(), &first_owner)
         .await
         .expect("detach intermediate owner");
     assert_eq!(
@@ -3835,7 +3197,7 @@ async fn detach_preserves_a_surviving_owner_retry_and_stops_the_final_owner_imme
     );
 
     manager
-        .project_detach(project_path.clone(), Some(second_owner))
+        .editor_release_project(project_path.clone(), &second_owner)
         .await
         .expect("detach final owner");
     assert!(
@@ -4422,7 +3784,6 @@ PATH = "/usr/bin:/bin"
             project_path.clone(),
             None,
             false,
-            Some(std::process::id()),
             Some("/usr/bin:/bin".to_owned()),
         )
         .await
@@ -4761,11 +4122,11 @@ async fn explicit_availability_actions_resume_a_named_service_stop() {
     manager
         .stop("availability-service-stop:web")
         .await
-        .expect("stop service before compatibility pin");
+        .expect("stop service before enabling Always On");
     manager
-        .registry_pin(&project_path)
+        .project_set_always_on(&project_path, true)
         .await
-        .expect("compatibility pin resumes service management");
+        .expect("enabling Always On resumes service management");
     assert!(
         manager
             .get_service_controller("availability-service-stop:web")
@@ -5073,7 +4434,6 @@ async fn availability_convergence_stale_start_cannot_reregister_removed_instance
             CataloguedStartRequest {
                 event_tx: None,
                 verbose: false,
-                legacy_cli_peer_pid: None,
                 trusted_launch_path: None,
             },
         )
@@ -6099,89 +5459,6 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
             .services
             .is_empty()
     );
-}
-
-#[tokio::test]
-async fn test_project_attach_reaps_stale_editor_before_first_attach() {
-    let dir = tempdir().unwrap();
-    let notify_path = dir.path().join("notify.sock");
-    let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let registry = Arc::new(Mutex::new(Registry::with_path(
-        dir.path().join("catalog.json"),
-    )));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
-
-    let mut manager = ProcessManager::new(
-        notify_path,
-        state_manager,
-        registry,
-        attachments.clone(),
-        None,
-    )
-    .expect("Failed to create ProcessManager");
-    manager.set_host_syncer(MockHostSetWriter::noop());
-
-    let project_path = dir.path().join("project");
-    std::fs::create_dir(&project_path).unwrap();
-    std::fs::write(
-        project_path.join("locald.toml"),
-        r#"
-[project]
-name = "attached"
-
-[services.web]
-type = "worker"
-command = "sleep 30"
-
-[services.web.env]
-PATH = "/usr/bin:/bin"
-"#,
-    )
-    .unwrap();
-
-    {
-        let mut store = attachments.lock().await;
-        store
-            .attach(Attachment {
-                project_path: project_path.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_string(),
-                    id: "stale".to_string(),
-                    pid: None,
-                },
-                created_at: SystemTime::now() - std::time::Duration::from_secs(31 * 60),
-            })
-            .expect("attach stale editor");
-    }
-
-    manager
-        .project_attach(
-            project_path.clone(),
-            AttachmentSource::Editor {
-                name: "vscode".to_string(),
-                id: "fresh".to_string(),
-                pid: Some(std::process::id()),
-            },
-        )
-        .await
-        .unwrap();
-
-    let services = manager.services.lock().await;
-    assert!(services.get_display("attached:web").is_some());
-    drop(services);
-
-    let store = attachments.lock().await;
-    let remaining = store.attachments_for(&project_path);
-    assert_eq!(remaining.len(), 1);
-    assert!(matches!(
-        remaining[0].source,
-        AttachmentSource::Editor { ref id, .. } if id == "fresh"
-    ));
-    drop(store);
-
-    manager.stop_project(&project_path).await.unwrap();
 }
 
 #[tokio::test]
