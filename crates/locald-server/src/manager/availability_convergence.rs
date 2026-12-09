@@ -5,9 +5,10 @@ use super::availability_runtime::{
     AvailabilityRuntimeIdentity, AvailabilityStartSuperseded, SharedAvailabilityClock,
 };
 use super::config_apply::ConfigApplyOptions;
+use super::lifecycle_transactions::ProjectReadProjection;
 use super::{
-    BACKGROUND_SERVICE_READINESS_TIMEOUT, DaemonShuttingDown, LifecycleTargetResolution,
-    ProcessManager, SERVICE_READINESS_TIMEOUT, ServiceRuntime,
+    BACKGROUND_SERVICE_READINESS_TIMEOUT, DaemonShuttingDown, ProcessManager,
+    SERVICE_READINESS_TIMEOUT, ServiceRuntime,
 };
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
@@ -350,23 +351,27 @@ impl ProcessManager {
             // This grants no new physical identity. Decreasing authority (Pause)
             // must remain possible while the exact saved locator is being checked.
             return match resolution {
-                LifecycleTargetResolution::Catalogued(target) => {
-                    Some((target.instance_id, target.path))
+                ProjectReadProjection::Catalogued(record) => {
+                    Some((record.instance_id, record.path))
                 }
-                LifecycleTargetResolution::Ambiguous
-                | LifecycleTargetResolution::UnregisteredPhysical { .. }
-                | LifecycleTargetResolution::UnresolvedLegacy => None,
+                ProjectReadProjection::Ambiguous
+                | ProjectReadProjection::UnregisteredPhysical
+                | ProjectReadProjection::UnresolvedLegacy => None,
             };
         }
         let canonical = Self::canonicalize_path(path);
         if let Ok(discovery) = Registry::discover(canonical.clone()).await {
             let registry = self.publication.registry().lock().await;
-            let mut candidate = registry.clone();
-            let instance_id = candidate.register_project(discovery, None).ok()?;
-            return registry
-                .instances
-                .contains_key(&instance_id)
-                .then_some((instance_id, canonical));
+            let instance_id = match &discovery {
+                locald_core::ProjectDiscovery::Git { resolved, .. } => {
+                    let id = resolved.identity.project_instance_id;
+                    registry.instances.contains_key(&id).then_some(id)
+                }
+                locald_core::ProjectDiscovery::NonGit { project_root } => {
+                    registry.find_non_git_instance(project_root)
+                }
+            };
+            return instance_id.map(|id| (id, canonical));
         }
 
         let registry = self.publication.registry().lock().await;

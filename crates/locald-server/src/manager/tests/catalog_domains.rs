@@ -2057,14 +2057,54 @@ async fn registry_pin_projects_always_on_without_pin_attachment() {
             .always_on()
     );
     assert!(!dir.path().join("attachments.json").exists());
+    let canonical = ProcessManager::canonicalize_path(&project_path);
     let entry = manager
         .project_list(None)
         .await
         .expect("list pinned project")
         .into_iter()
-        .find(|entry| entry.project_path == ProcessManager::canonicalize_path(&project_path))
+        .find(|entry| entry.project_path == canonical)
         .expect("pinned project entry");
     assert_eq!(entry.section, ProjectSection::AlwaysOn);
+    assert!(
+        manager
+            .registry_list()
+            .await
+            .expect("list pinned project in registry")
+            .into_iter()
+            .find(|entry| entry.path == canonical)
+            .expect("pinned registry entry")
+            .pinned
+    );
+
+    let catalog_bytes_before =
+        std::fs::read(dir.path().join("catalog.json")).expect("read catalog before disable");
+    manager
+        .project_set_always_on(&project_path, false)
+        .await
+        .expect("disable Always On policy directly in availability");
+    assert_eq!(
+        std::fs::read(dir.path().join("catalog.json")).expect("read catalog after disable"),
+        catalog_bytes_before,
+        "steady-state Always On toggle must not rewrite catalog.json"
+    );
+    assert!(
+        !availability
+            .snapshot()
+            .await
+            .expect("read disabled Always On policy")
+            .always_on()
+    );
+    assert!(
+        !manager
+            .registry_list()
+            .await
+            .expect("list disabled project in registry")
+            .into_iter()
+            .find(|entry| entry.path == canonical)
+            .expect("disabled registry entry")
+            .pinned
+    );
 }
 
 #[tokio::test]

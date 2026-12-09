@@ -16,12 +16,13 @@ use locald_core::attachments::{
     Attachment, AttachmentCompatibilityEvidence, AttachmentSource, AttachmentStore,
     AttachmentStoreSnapshot,
 };
-use locald_core::ipc::{BootEvent, EnsureProjectResult};
+use locald_core::ipc::EnsureProjectResult;
 use locald_core::project::EditorSession;
 use locald_core::registry::Registry;
 use locald_core::{
-    AvailabilityBatch, AvailabilityBatchOperation, AvailabilityError, DemandKey,
-    ProjectAvailability, ProjectDiscovery, ProjectInstanceId, availability_path,
+    AvailabilityBatch, AvailabilityBatchOperation, AvailabilityError, CatalogPresence,
+    ProjectAvailability, ProjectDiscovery, ProjectInstanceId, ProjectInstanceRecord,
+    availability_path,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -91,10 +92,45 @@ impl LifecycleTargetResolution {
     }
 }
 
-pub(super) struct CataloguedStartRequest {
-    pub(super) event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-    pub(super) verbose: bool,
-    pub(super) trusted_launch_path: Option<String>,
+/// Lightweight read-only snapshot of one resolved catalog instance.
+///
+/// Read paths (`project_list`, `project_status`, `registry_list`,
+/// `availability_instance_for_path`) use this instead of cloning the full
+/// `ProjectCatalog` twice into `CataloguedLifecycleTarget`.
+#[derive(Debug)]
+pub(super) struct ProjectReadRecord {
+    pub(super) instance_id: ProjectInstanceId,
+    pub(super) path: PathBuf,
+    pub(super) display_name: Option<String>,
+    pub(super) presence: CatalogPresence,
+    pub(super) pinned: bool,
+    pub(super) last_seen: SystemTime,
+}
+
+impl ProjectReadRecord {
+    pub(super) fn from_catalog_record(
+        instance_id: ProjectInstanceId,
+        path: PathBuf,
+        record: &ProjectInstanceRecord,
+        presence: CatalogPresence,
+    ) -> Self {
+        Self {
+            instance_id,
+            path,
+            display_name: record.display_name.clone(),
+            presence,
+            pinned: record.pinned,
+            last_seen: record.last_seen,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ProjectReadProjection {
+    Catalogued(ProjectReadRecord),
+    UnregisteredPhysical,
+    UnresolvedLegacy,
+    Ambiguous,
 }
 
 impl ProcessManager {
@@ -103,8 +139,8 @@ impl ProcessManager {
     pub(super) async fn pending_catalog_projection_for_path(
         &self,
         path: &Path,
-    ) -> Option<LifecycleTargetResolution> {
-        let catalog = self.publication.registry().lock().await.clone();
+    ) -> Option<ProjectReadProjection> {
+        let catalog = self.publication.registry().lock().await;
         let candidates = catalog
             .instances
             .iter()
@@ -120,22 +156,23 @@ impl ProcessManager {
             return None;
         }
         let [instance] = candidates.as_slice() else {
-            return Some(LifecycleTargetResolution::Ambiguous);
+            return Some(ProjectReadProjection::Ambiguous);
         };
-        Some(LifecycleTargetResolution::Catalogued(Box::new(
-            CataloguedLifecycleTarget {
-                instance_id: *instance,
-                path: path.to_path_buf(),
-                catalog_target: catalog.clone(),
-                catalog_base: catalog,
-            },
-        )))
+        let record = catalog.instances.get(instance)?;
+        Some(ProjectReadProjection::Catalogued(
+            ProjectReadRecord::from_catalog_record(
+                *instance,
+                path.to_path_buf(),
+                record,
+                record.presence,
+            ),
+        ))
     }
 
     pub(super) async fn project_read_projection(
         &self,
         path: &Path,
-    ) -> (PathBuf, LifecycleTargetResolution) {
+    ) -> (PathBuf, ProjectReadProjection) {
         if let Some(pending) = self.pending_catalog_projection_for_path(path).await {
             return (path.to_path_buf(), pending);
         }
@@ -151,29 +188,107 @@ impl ProcessManager {
     pub(super) async fn resolve_lifecycle_projection(
         &self,
         project_path: &Path,
-    ) -> LifecycleTargetResolution {
+    ) -> ProjectReadProjection {
         if let Some(pending) = self.pending_catalog_projection_for_path(project_path).await {
             return pending;
         }
-        match self.resolve_lifecycle_target(project_path).await {
-            Ok(resolution) => resolution,
-            Err(error) => {
-                let path = Self::canonicalize_path(project_path);
+        let path = Self::canonicalize_path(project_path);
+        let discovery = match Registry::discover(path.clone()).await {
+            Ok(discovery) => Some(discovery),
+            Err(error) if path.exists() => {
                 warn!(
                     "Failed to refresh project identity for read-only projection at {}: {error}",
                     path.display()
                 );
-                self.catalog_projection_for_path(path).await
+                return self.catalog_projection_for_path(path).await;
+            }
+            Err(_) => None,
+        };
+        if let Some(discovery) = discovery {
+            let needs_full_reconcile = {
+                let registry = self.publication.registry().lock().await;
+                match &discovery {
+                    ProjectDiscovery::Git { resolved, .. } => {
+                        let instance_id = resolved.identity.project_instance_id;
+                        match registry.instances.get(&instance_id) {
+                            Some(record)
+                                if record.current_path.as_deref()
+                                    == Some(resolved.project_root.as_path())
+                                    || record.current_path.is_none() =>
+                            {
+                                return ProjectReadProjection::Catalogued(
+                                    ProjectReadRecord::from_catalog_record(
+                                        instance_id,
+                                        path,
+                                        record,
+                                        CatalogPresence::Active,
+                                    ),
+                                );
+                            }
+                            Some(_) => true,
+                            None => {
+                                return ProjectReadProjection::UnregisteredPhysical;
+                            }
+                        }
+                    }
+                    ProjectDiscovery::NonGit { project_root } => {
+                        if let Some(instance_id) = registry.find_non_git_instance(project_root)
+                            && let Some(record) = registry.instances.get(&instance_id)
+                        {
+                            return ProjectReadProjection::Catalogued(
+                                ProjectReadRecord::from_catalog_record(
+                                    instance_id,
+                                    path,
+                                    record,
+                                    CatalogPresence::Active,
+                                ),
+                            );
+                        }
+                        return ProjectReadProjection::UnresolvedLegacy;
+                    }
+                }
+            };
+            if needs_full_reconcile {
+                return match self.resolve_lifecycle_target(&path).await {
+                    Ok(LifecycleTargetResolution::Catalogued(target)) => {
+                        if let Some(record) =
+                            target.catalog_target.instances.get(&target.instance_id)
+                        {
+                            ProjectReadProjection::Catalogued(
+                                ProjectReadRecord::from_catalog_record(
+                                    target.instance_id,
+                                    target.path,
+                                    record,
+                                    record.presence,
+                                ),
+                            )
+                        } else {
+                            ProjectReadProjection::UnresolvedLegacy
+                        }
+                    }
+                    Ok(LifecycleTargetResolution::UnregisteredPhysical { .. }) => {
+                        ProjectReadProjection::UnregisteredPhysical
+                    }
+                    Ok(LifecycleTargetResolution::UnresolvedLegacy) => {
+                        ProjectReadProjection::UnresolvedLegacy
+                    }
+                    Ok(LifecycleTargetResolution::Ambiguous) => ProjectReadProjection::Ambiguous,
+                    Err(error) => {
+                        warn!(
+                            "Failed to refresh project identity for read-only projection at {}: {error}",
+                            path.display()
+                        );
+                        self.catalog_projection_for_path(path).await
+                    }
+                };
             }
         }
+        self.catalog_projection_for_path(path).await
     }
 
-    pub(super) async fn catalog_projection_for_path(
-        &self,
-        path: PathBuf,
-    ) -> LifecycleTargetResolution {
-        let catalog_base = self.publication.registry().lock().await.clone();
-        let mut candidates = catalog_base
+    pub(super) async fn catalog_projection_for_path(&self, path: PathBuf) -> ProjectReadProjection {
+        let catalog = self.publication.registry().lock().await;
+        let mut candidates = catalog
             .instances
             .iter()
             .filter_map(|(id, record)| {
@@ -182,21 +297,27 @@ impl ProcessManager {
                     .then_some(*id)
             })
             .collect::<BTreeSet<_>>();
-        if let Some(instance_id) = catalog_base.legacy_paths.get(&path) {
+        if let Some(instance_id) = catalog.legacy_paths.get(&path) {
             candidates.insert(*instance_id);
         }
         match candidates.len() {
-            0 => LifecycleTargetResolution::UnresolvedLegacy,
-            1 => LifecycleTargetResolution::Catalogued(Box::new(CataloguedLifecycleTarget {
-                instance_id: candidates
+            0 => ProjectReadProjection::UnresolvedLegacy,
+            1 => {
+                let instance_id = candidates
                     .into_iter()
                     .next()
-                    .expect("one projection candidate exists"),
-                path,
-                catalog_target: catalog_base.clone(),
-                catalog_base,
-            })),
-            _ => LifecycleTargetResolution::Ambiguous,
+                    .expect("one projection candidate exists");
+                let Some(record) = catalog.instances.get(&instance_id) else {
+                    return ProjectReadProjection::UnresolvedLegacy;
+                };
+                ProjectReadProjection::Catalogued(ProjectReadRecord::from_catalog_record(
+                    instance_id,
+                    path,
+                    record,
+                    record.presence,
+                ))
+            }
+            _ => ProjectReadProjection::Ambiguous,
         }
     }
 
@@ -360,7 +481,7 @@ impl ProcessManager {
 
     pub(super) async fn prepare_project_lifecycle_transaction(
         &self,
-        mut target: CataloguedLifecycleTarget,
+        target: CataloguedLifecycleTarget,
         availability_batch: &AvailabilityBatch,
     ) -> Result<LifecycleTransaction> {
         let retires = availability_batch
@@ -401,18 +522,11 @@ impl ProcessManager {
                     .is_some_and(|record| record.pinned);
             let mut combined = AvailabilityBatch::new(availability_batch.effective_at())
                 .with_operation(AvailabilityBatchOperation::Initialize);
-            let mut final_always_on = inherited_always_on;
             if inherited_always_on {
                 combined.push(AvailabilityBatchOperation::SetAlwaysOn(true));
             }
             for operation in availability_batch.operations() {
-                if let AvailabilityBatchOperation::SetAlwaysOn(enabled) = operation {
-                    final_always_on = *enabled;
-                }
                 combined.push(operation.clone());
-            }
-            if let Some(record) = target.catalog_target.instances.get_mut(&target.instance_id) {
-                record.pinned = final_always_on;
             }
             combined
         };
@@ -1073,90 +1187,6 @@ impl ProcessManager {
             Ok(()) | Err(nix::errno::Errno::EPERM) => true,
             Err(_) => false,
         }
-    }
-
-    pub(super) async fn start_catalogued_instance(
-        &self,
-        instance_id: ProjectInstanceId,
-        requested_path: PathBuf,
-        request: CataloguedStartRequest,
-    ) -> Result<()> {
-        let CataloguedStartRequest {
-            event_tx,
-            verbose,
-            trusted_launch_path,
-        } = request;
-        self.ensure_accepting_lifecycle_requests()?;
-        let coordinator = self.availability.coordinator(instance_id).await;
-        let availability_guard = coordinator.runtime.lock().await;
-        let publication_guard = self.publication.lock().await;
-        self.ensure_lifecycle_publication_available()?;
-        let requested_path = Self::canonicalize_path(&requested_path);
-        let target = match self.resolve_lifecycle_target(&requested_path).await? {
-            LifecycleTargetResolution::Catalogued(target) if target.instance_id == instance_id => {
-                target
-            }
-            LifecycleTargetResolution::Catalogued(target) => anyhow::bail!(
-                "project identity changed during start: expected {instance_id}, discovered {}",
-                target.instance_id
-            ),
-            LifecycleTargetResolution::UnregisteredPhysical {
-                instance_id: discovered,
-            } => anyhow::bail!(
-                "project identity changed during start: expected {instance_id}, discovered unregistered physical instance {discovered}"
-            ),
-            LifecycleTargetResolution::UnresolvedLegacy | LifecycleTargetResolution::Ambiguous => {
-                let active_path = self
-                    .active_path_for_instance(instance_id)
-                    .await
-                    .context("catalogued project instance has no active path")?;
-                match self.resolve_lifecycle_target(&active_path).await? {
-                    LifecycleTargetResolution::Catalogued(target)
-                        if target.instance_id == instance_id =>
-                    {
-                        target
-                    }
-                    LifecycleTargetResolution::Catalogued(target) => anyhow::bail!(
-                        "catalogued project instance {instance_id} resolves to {} at its active path",
-                        target.instance_id
-                    ),
-                    LifecycleTargetResolution::UnregisteredPhysical {
-                        instance_id: discovered,
-                    } => anyhow::bail!(
-                        "catalogued project instance {instance_id} was replaced by unregistered physical instance {discovered} at its active path"
-                    ),
-                    LifecycleTargetResolution::UnresolvedLegacy
-                    | LifecycleTargetResolution::Ambiguous => anyhow::bail!(
-                        "catalogued project instance {instance_id} cannot be resolved at its active path"
-                    ),
-                }
-            }
-        };
-        let effective_at = self.availability.now();
-        let mut batch = AvailabilityBatch::new(effective_at);
-        if let Some(path) = trusted_launch_path {
-            batch.push(AvailabilityBatchOperation::SetTrustedLaunchPath(Some(path)));
-        }
-        batch.push(AvailabilityBatchOperation::EnsureDemand(
-            DemandKey::manual_cli(),
-        ));
-        let transaction = self
-            .prepare_project_lifecycle_transaction(*target, &batch)
-            .await?;
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-            .await?;
-        self.availability
-            .clear_service_stop_suppressions(instance_id)
-            .await;
-        drop(publication_guard);
-        drop(availability_guard);
-
-        if let Some(path) = self.active_path_for_instance(instance_id).await {
-            self.watch_config(path).await;
-        }
-        self.converge_managed_instance(instance_id, event_tx, verbose, true)
-            .await?;
-        Ok(())
     }
 }
 

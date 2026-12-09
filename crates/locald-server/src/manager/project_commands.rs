@@ -1,8 +1,8 @@
 use super::availability_runtime::{
-    AvailabilityRetryMode, AvailabilityRuntime, AvailabilityRuntimeIdentity,
-    AvailabilityStartSuperseded,
+    AvailabilityManagementState, AvailabilityRetryMode, AvailabilityRuntime,
+    AvailabilityRuntimeIdentity, AvailabilityStartSuperseded,
 };
-use super::lifecycle_transactions::LifecycleTargetResolution;
+use super::lifecycle_transactions::{CataloguedLifecycleTarget, ProjectReadProjection};
 use super::{
     PROXY_READINESS_TIMEOUT, ProcessManager, SERVICE_READINESS_TIMEOUT, ServiceStatusListSnapshot,
     domain_target_remains_compatible,
@@ -12,19 +12,19 @@ use crate::lifecycle_transaction::{
 };
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
+#[cfg(test)]
+use locald_core::EnsureDemandResult;
 use locald_core::ipc::{
     BootEvent, EnsureProjectResult, EnsureProjectState, EnsureProjectSuperseded,
     EnsuredServiceStatus, ServiceStatus,
 };
 use locald_core::project::{ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo};
-#[cfg(test)]
-use locald_core::registry::Registry;
 use locald_core::state::{HealthStatus, ServiceState};
 use locald_core::{
     AgentConversationKey, AvailabilityBatch, AvailabilityBatchOperation, AvailabilityDemandStatus,
     AvailabilityReason, CatalogPresence, ConvergenceDecision, DemandKey, DemandKind, DomainName,
-    DomainTarget, EnsureDemandResult, ProjectAvailability, ProjectAvailabilityStatus,
-    ProjectInstanceId, ProjectLifecycleState, RenewDemandResult, availability_path,
+    DomainTarget, ProjectAvailability, ProjectAvailabilityStatus, ProjectInstanceId,
+    ProjectLifecycleState, RenewDemandResult, availability_path,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -45,33 +45,54 @@ const fn demand_kind_code(kind: DemandKind) -> &'static str {
 }
 
 impl ProcessManager {
+    async fn availability_always_on_or(
+        &self,
+        instance_id: ProjectInstanceId,
+        fallback_pinned: bool,
+    ) -> Result<bool> {
+        let availability_file = availability_path(self.availability.data_dir(), instance_id);
+        let availability_exists = tokio::fs::try_exists(&availability_file)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to inspect availability state `{}`",
+                    availability_file.display()
+                )
+            })?;
+        if availability_exists {
+            let mut availability = self.availability.load(instance_id).await?;
+            Ok(availability.snapshot().await?.always_on())
+        } else {
+            Ok(fallback_pinned)
+        }
+    }
+
     pub async fn registry_list(&self) -> Result<Vec<locald_core::registry::ProjectEntry>> {
         let projects = self.publication.registry().lock().await.project_entries();
         let mut resolved = Vec::with_capacity(projects.len());
         for project in projects {
             let (canonical, resolution) = self.project_read_projection(&project.path).await;
             let entry = match resolution {
-                LifecycleTargetResolution::Catalogued(target) => {
-                    let record = target
-                        .catalog_target
-                        .instances
-                        .get(&target.instance_id)
-                        .context("resolved catalog instance is missing from its target image")?;
+                ProjectReadProjection::Catalogued(record) => {
+                    let pinned = self
+                        .availability_always_on_or(record.instance_id, record.pinned)
+                        .await?;
                     locald_core::registry::ProjectEntry {
                         path: canonical,
-                        name: record.display_name.clone(),
-                        pinned: record.pinned,
+                        name: record.display_name,
+                        pinned,
                         last_seen: record.last_seen,
                     }
                 }
-                LifecycleTargetResolution::UnresolvedLegacy => project,
-                LifecycleTargetResolution::UnregisteredPhysical { .. }
-                | LifecycleTargetResolution::Ambiguous => locald_core::registry::ProjectEntry {
-                    path: canonical,
-                    name: None,
-                    pinned: false,
-                    last_seen: project.last_seen,
-                },
+                ProjectReadProjection::UnresolvedLegacy => project,
+                ProjectReadProjection::UnregisteredPhysical | ProjectReadProjection::Ambiguous => {
+                    locald_core::registry::ProjectEntry {
+                        path: canonical,
+                        name: None,
+                        pinned: false,
+                        last_seen: project.last_seen,
+                    }
+                }
             };
             resolved.push(entry);
         }
@@ -197,6 +218,52 @@ impl ProcessManager {
         .await
     }
 
+    /// Return `true` when `target.catalog_target` differs from
+    /// `target.catalog_base` only by `last_seen` on `target.instance_id`.
+    ///
+    /// Steady-state availability transitions (`ensure_project`, `start`,
+    /// `project_set_always_on`) do not need a journaled catalog + hosts
+    /// transaction merely to bump `last_seen`.
+    fn catalog_unchanged_except_last_seen(target: &CataloguedLifecycleTarget) -> bool {
+        if target.catalog_base == target.catalog_target {
+            return true;
+        }
+        let Some(base_last_seen) = target
+            .catalog_base
+            .instances
+            .get(&target.instance_id)
+            .map(|record| record.last_seen)
+        else {
+            return false;
+        };
+        let mut normalized = target.catalog_target.clone();
+        if let Some(record) = normalized.instances.get_mut(&target.instance_id) {
+            record.last_seen = base_last_seen;
+        }
+        normalized == target.catalog_base
+    }
+
+    pub(super) async fn ensure_project_for_start(
+        &self,
+        project_path: PathBuf,
+        trusted_launch_path: Option<String>,
+        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
+        verbose: bool,
+    ) -> Result<()> {
+        let canonical = Self::canonicalize_path(&project_path);
+        self.admit_and_converge_project(
+            canonical,
+            EnsureProjectIntent::Demand(DemandKey::manual_cli()),
+            trusted_launch_path,
+            event_tx,
+            verbose,
+            None,
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub(super) async fn ensure_project_with_intent(
         &self,
         project_path: PathBuf,
@@ -208,133 +275,160 @@ impl ProcessManager {
     ) -> Result<EnsureProjectResult> {
         let canonical = Self::normalize_ensure_project_root(project_path).await?;
         self.wait_for_https_proxy_listener().await?;
-        self.run_admitted_availability_transition(|| async {
-            self.ensure_accepting_lifecycle_requests()?;
-            let (instance_id, pending_initial) = self
-                .resolve_or_register_ensure_project(&canonical, agent_conversation.as_ref())
-                .await?;
-            if matches!(&intent, EnsureProjectIntent::Demand(demand)
-                if demand.kind() == DemandKind::StoppedPageResume)
-            {
-                // Only an explicit Resume repeats uncertain previous-process
-                // cleanup. Background convergence retains its first result.
-                self.retry_previous_runtime_for_instance(instance_id)
-                    .await?;
-                self.ensure_project_verified(instance_id).await?;
-            }
-            if let Some(conversation) = &agent_conversation {
-                self.bind_agent_conversation(conversation, instance_id)
-                    .await?;
-            }
-
-            // Runtime convergence owns the outer per-instance lock and may
-            // briefly acquire lifecycle publication while it is held. Every
-            // publication-first lifecycle path releases publication before it
-            // waits here, preserving one-way nesting. Retain this guard through
-            // final status and authorization so a service stop cannot invalidate
-            // a Ready response before it is returned.
-            let coordinator = self.availability.coordinator(instance_id).await;
-            let _runtime_guard = coordinator.runtime.lock().await;
-            self.ensure_accepting_lifecycle_requests()?;
-            let publication_guard = self.publication.lock().await;
-            self.ensure_lifecycle_publication_available()?;
-            let target = self
-                .resolve_lifecycle_target(&canonical)
-                .await?
-                .into_catalogued()
-                .context("validated project registration did not produce a catalog instance")?;
-            anyhow::ensure!(
-                target.instance_id == instance_id,
-                "project identity changed during ensure: expected {instance_id}, discovered {}",
-                target.instance_id
-            );
-            let mut batch = AvailabilityBatch::new(self.availability.now());
-            let trusted_launch_path = if agent_conversation.is_some()
-                && self
-                    .trusted_launch_path_if_present(instance_id)
-                    .await?
-                    .is_some()
-            {
-                None
-            } else {
-                trusted_launch_path
-            };
-            if let Some(path) = trusted_launch_path {
-                batch.push(AvailabilityBatchOperation::SetTrustedLaunchPath(Some(path)));
-            }
-            batch.push(match intent {
-                EnsureProjectIntent::KeepAvailable => AvailabilityBatchOperation::SetAlwaysOn(true),
-                EnsureProjectIntent::Demand(demand) => {
-                    AvailabilityBatchOperation::EnsureDemand(demand)
-                }
-            });
-            let durability_error = if target.catalog_base == target.catalog_target {
-                let mut availability = self.availability.load(instance_id).await?;
-                let was_paused = availability.snapshot().await?.is_paused();
-                let (_, durability_error) = AvailabilityRuntime::capture_availability_publication(
-                    availability.apply_batch(&batch).await,
-                )?;
-                self.publish_publisher_pause_transition(instance_id, was_paused, false)
-                    .await?;
-                durability_error
-            } else {
-                // Discovery reactivates a catalogued instance in the target
-                // image. Publish that reactivation and the new demand through
-                // one replayable transaction before runtime convergence.
-                let transaction = self
-                    .prepare_project_lifecycle_transaction(target, &batch)
-                    .await?;
-                self.create_and_apply_lifecycle_transaction_locked(
-                    &publication_guard,
-                    &transaction,
-                )
-                .await?;
-                None
-            };
-            anyhow::ensure!(
-                self.active_path_for_instance(instance_id).await.is_some(),
-                "project instance {instance_id} is no longer active"
-            );
-            drop(publication_guard);
-
-            self.availability
-                .clear_service_stop_suppressions(instance_id)
-                .await;
-            let convergence = self
-                .converge_managed_instance_outcome_locked(
-                    instance_id,
-                    event_tx,
-                    verbose,
-                    true,
-                    SERVICE_READINESS_TIMEOUT,
-                    AvailabilityRetryMode::Explicit,
-                )
-                .await;
-            let outcome = AvailabilityRuntime::surface_availability_durability(
-                convergence,
-                durability_error,
-            )?;
-            if !matches!(outcome.decision, ConvergenceDecision::EnsureUp) {
-                return Err(Self::availability_start_superseded(
-                    instance_id,
-                    outcome.decision,
-                    &outcome.availability,
-                    self.availability.now(),
-                )
-                .into());
-            }
-
-            self.sync_hosts()
-                .await
-                .context("failed to synchronize ensured project domain claims")?;
-            let result = self.ensure_project_result(instance_id).await?;
-            let _publication_guard = self.publication.lock().await;
-            self.availability_authorizes_start_locked(instance_id)
-                .await?;
-            drop(pending_initial);
-            Ok(result)
+        self.run_admitted_availability_transition(|| {
+            self.admit_and_converge_project(
+                canonical,
+                intent,
+                trusted_launch_path,
+                event_tx,
+                verbose,
+                agent_conversation,
+                true,
+            )
         })
-        .await
+        .await?
+        .context("ensured project did not build a status projection")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_and_converge_project(
+        &self,
+        canonical: PathBuf,
+        intent: EnsureProjectIntent,
+        trusted_launch_path: Option<String>,
+        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
+        verbose: bool,
+        agent_conversation: Option<AgentConversationKey>,
+        require_ready_projection: bool,
+    ) -> Result<Option<EnsureProjectResult>> {
+        self.ensure_accepting_lifecycle_requests()?;
+        let (instance_id, pending_initial) = self
+            .resolve_or_register_ensure_project(&canonical, agent_conversation.as_ref())
+            .await?;
+        if matches!(&intent, EnsureProjectIntent::Demand(demand)
+            if demand.kind() == DemandKind::StoppedPageResume)
+        {
+            // Only an explicit Resume repeats uncertain previous-process
+            // cleanup. Background convergence retains its first result.
+            self.retry_previous_runtime_for_instance(instance_id)
+                .await?;
+            self.ensure_project_verified(instance_id).await?;
+        }
+        if let Some(conversation) = &agent_conversation {
+            self.bind_agent_conversation(conversation, instance_id)
+                .await?;
+        }
+
+        // Runtime convergence owns the outer per-instance lock and may
+        // briefly acquire lifecycle publication while it is held. Every
+        // publication-first lifecycle path releases publication before it
+        // waits here, preserving one-way nesting. Retain this guard through
+        // final status and authorization so a service stop cannot invalidate
+        // a Ready response before it is returned.
+        let coordinator = self.availability.coordinator(instance_id).await;
+        let _runtime_guard = coordinator.runtime.lock().await;
+        self.ensure_accepting_lifecycle_requests()?;
+        let publication_guard = self.publication.lock().await;
+        self.ensure_lifecycle_publication_available()?;
+        let target = self
+            .resolve_lifecycle_target(&canonical)
+            .await?
+            .into_catalogued()
+            .context("validated project registration did not produce a catalog instance")?;
+        anyhow::ensure!(
+            target.instance_id == instance_id,
+            "project identity changed during ensure: expected {instance_id}, discovered {}",
+            target.instance_id
+        );
+        let mut batch = AvailabilityBatch::new(self.availability.now());
+        let trusted_launch_path = if agent_conversation.is_some()
+            && self
+                .trusted_launch_path_if_present(instance_id)
+                .await?
+                .is_some()
+        {
+            None
+        } else {
+            trusted_launch_path
+        };
+        if let Some(path) = trusted_launch_path {
+            batch.push(AvailabilityBatchOperation::SetTrustedLaunchPath(Some(path)));
+        }
+        batch.push(match intent {
+            EnsureProjectIntent::KeepAvailable => AvailabilityBatchOperation::SetAlwaysOn(true),
+            EnsureProjectIntent::Demand(demand) => AvailabilityBatchOperation::EnsureDemand(demand),
+        });
+        let availability_managed = matches!(
+            self.availability_management_state(instance_id).await?,
+            AvailabilityManagementState::Managed
+        );
+        let durability_error = if Self::catalog_unchanged_except_last_seen(&target)
+            && availability_managed
+        {
+            let mut availability = self.availability.load(instance_id).await?;
+            let was_paused = availability.snapshot().await?.is_paused();
+            let (_, durability_error) = AvailabilityRuntime::capture_availability_publication(
+                availability.apply_batch(&batch).await,
+            )?;
+            self.publish_publisher_pause_transition(instance_id, was_paused, false)
+                .await?;
+            durability_error
+        } else {
+            // Discovery reactivates a catalogued instance in the target
+            // image, or initial availability has not been published yet.
+            // Publish both through one replayable transaction before
+            // runtime convergence.
+            let transaction = self
+                .prepare_project_lifecycle_transaction(target, &batch)
+                .await?;
+            self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
+                .await?;
+            None
+        };
+        anyhow::ensure!(
+            self.active_path_for_instance(instance_id).await.is_some(),
+            "project instance {instance_id} is no longer active"
+        );
+        drop(publication_guard);
+
+        self.availability
+            .clear_service_stop_suppressions(instance_id)
+            .await;
+        let convergence = self
+            .converge_managed_instance_outcome_locked(
+                instance_id,
+                event_tx,
+                verbose,
+                true,
+                SERVICE_READINESS_TIMEOUT,
+                AvailabilityRetryMode::Explicit,
+            )
+            .await;
+        let outcome =
+            AvailabilityRuntime::surface_availability_durability(convergence, durability_error)?;
+        if !require_ready_projection {
+            drop(pending_initial);
+            return Ok(None);
+        }
+        if !matches!(outcome.decision, ConvergenceDecision::EnsureUp) {
+            return Err(Self::availability_start_superseded(
+                instance_id,
+                outcome.decision,
+                &outcome.availability,
+                self.availability.now(),
+            )
+            .into());
+        }
+
+        self.sync_hosts()
+            .await
+            .context("failed to synchronize ensured project domain claims")?;
+        let result = self.ensure_project_result(instance_id).await?;
+        let _publication_guard = self.publication.lock().await;
+        self.availability_authorizes_start_locked(instance_id)
+            .await?;
+        drop(pending_initial);
+        Ok(Some(result))
     }
 
     pub(super) async fn normalize_ensure_project_root(project_path: PathBuf) -> Result<PathBuf> {
@@ -622,6 +716,7 @@ impl ProcessManager {
     ///
     /// This is the daemon-owned primitive used by compatibility and future
     /// lifecycle IPC. Public readiness semantics are layered on it separately.
+    #[cfg(test)]
     pub async fn project_ensure_availability(
         &self,
         project_path: &Path,
@@ -792,6 +887,7 @@ impl ProcessManager {
     /// Re-evaluate one availability-managed project from authoritative state.
     ///
     /// Returns `None` while the project still uses the legacy lifecycle model.
+    #[cfg(test)]
     pub async fn converge_project_availability(
         &self,
         project_path: &Path,
@@ -1291,19 +1387,19 @@ impl ProcessManager {
     }
 
     pub(super) fn unresolved_project_availability_reason(
-        resolution: &LifecycleTargetResolution,
+        resolution: &ProjectReadProjection,
     ) -> Option<(&'static str, &'static str)> {
         match resolution {
-            LifecycleTargetResolution::Catalogued(_) => None,
-            LifecycleTargetResolution::UnresolvedLegacy => Some((
+            ProjectReadProjection::Catalogued(_) => None,
+            ProjectReadProjection::UnresolvedLegacy => Some((
                 "unresolved_legacy_identity",
                 "This legacy project identity has not resolved; run `locald up` from its worktree to reconcile it.",
             )),
-            LifecycleTargetResolution::UnregisteredPhysical { .. } => Some((
+            ProjectReadProjection::UnregisteredPhysical => Some((
                 "unregistered",
                 "This project is not registered; run `locald up` to make it available.",
             )),
-            LifecycleTargetResolution::Ambiguous => Some((
+            ProjectReadProjection::Ambiguous => Some((
                 "ambiguous_identity",
                 "This project path is ambiguous; run `locald up` from the intended worktree.",
             )),
@@ -1314,20 +1410,12 @@ impl ProcessManager {
         let (canonical, resolution) = self.project_read_projection(project_path).await;
         let unresolved_reason = Self::unresolved_project_availability_reason(&resolution);
         let (project_name, instance_id, presence) = match &resolution {
-            LifecycleTargetResolution::Catalogued(target) => (
-                target
-                    .catalog_target
-                    .instances
-                    .get(&target.instance_id)
-                    .and_then(|record| record.display_name.clone()),
-                Some(target.instance_id),
-                target
-                    .catalog_target
-                    .instances
-                    .get(&target.instance_id)
-                    .map_or(CatalogPresence::Missing, |record| record.presence),
+            ProjectReadProjection::Catalogued(record) => (
+                record.display_name.clone(),
+                Some(record.instance_id),
+                record.presence,
             ),
-            LifecycleTargetResolution::UnresolvedLegacy => {
+            ProjectReadProjection::UnresolvedLegacy => {
                 let registry = self.publication.registry().lock().await;
                 (
                     registry
@@ -1338,8 +1426,9 @@ impl ProcessManager {
                     CatalogPresence::Missing,
                 )
             }
-            LifecycleTargetResolution::UnregisteredPhysical { .. }
-            | LifecycleTargetResolution::Ambiguous => (None, None, CatalogPresence::Missing),
+            ProjectReadProjection::UnregisteredPhysical | ProjectReadProjection::Ambiguous => {
+                (None, None, CatalogPresence::Missing)
+            }
         };
 
         let service_snapshot = match instance_id {
@@ -1449,17 +1538,14 @@ impl ProcessManager {
         for path in all_projects {
             let (canonical, resolution) = self.project_read_projection(&path).await;
             let unresolved_reason = Self::unresolved_project_availability_reason(&resolution);
-            let (instance_id, project_name, pinned, presence) = match resolution {
-                LifecycleTargetResolution::Catalogued(target) => {
-                    let record = target.catalog_target.instances.get(&target.instance_id);
-                    (
-                        Some(target.instance_id),
-                        record.and_then(|record| record.display_name.clone()),
-                        record.is_some_and(|record| record.pinned),
-                        record.map_or(CatalogPresence::Missing, |record| record.presence),
-                    )
-                }
-                LifecycleTargetResolution::UnresolvedLegacy => {
+            let (instance_id, project_name, fallback_pinned, presence) = match resolution {
+                ProjectReadProjection::Catalogued(record) => (
+                    Some(record.instance_id),
+                    record.display_name,
+                    record.pinned,
+                    record.presence,
+                ),
+                ProjectReadProjection::UnresolvedLegacy => {
                     let record = registry
                         .unresolved_legacy
                         .get(&canonical)
@@ -1471,8 +1557,7 @@ impl ProcessManager {
                         CatalogPresence::Missing,
                     )
                 }
-                LifecycleTargetResolution::UnregisteredPhysical { .. }
-                | LifecycleTargetResolution::Ambiguous => {
+                ProjectReadProjection::UnregisteredPhysical | ProjectReadProjection::Ambiguous => {
                     (None, None, false, CatalogPresence::Missing)
                 }
             };
@@ -1483,7 +1568,7 @@ impl ProcessManager {
                     .unwrap_or_default(),
                 None => Vec::new(),
             };
-            let availability = match instance_id {
+            let (availability, has_authoritative_availability) = match instance_id {
                 Some(instance_id) => {
                     let runtime_identity = runtime_identities
                         .get(&instance_id)
@@ -1493,25 +1578,33 @@ impl ProcessManager {
                             attempt_generation: 0,
                             service_runtimes: BTreeMap::new(),
                         });
-                    self.project_availability_status_with_runtime_identity(
-                        instance_id,
-                        presence,
-                        &service_details,
-                        &runtime_identity,
-                    )
-                    .await?
-                    .or_else(|| {
-                        Some(Self::inactive_project_availability(
+                    match self
+                        .project_availability_status_with_runtime_identity(
+                            instance_id,
                             presence,
-                            "no_availability_state",
-                            "No availability demand or policy has been recorded; run `locald up` to start the project."
-                                .to_owned(),
-                        ))
-                    })
+                            &service_details,
+                            &runtime_identity,
+                        )
+                        .await?
+                    {
+                        Some(status) => (Some(status), true),
+                        None => (
+                            Some(Self::inactive_project_availability(
+                                presence,
+                                "no_availability_state",
+                                "No availability demand or policy has been recorded; run `locald up` to start the project."
+                                    .to_owned(),
+                            )),
+                            false,
+                        ),
+                    }
                 }
-                None => unresolved_reason.map(|(code, reason)| {
-                    Self::inactive_project_availability(presence, code, reason.to_owned())
-                }),
+                None => (
+                    unresolved_reason.map(|(code, reason)| {
+                        Self::inactive_project_availability(presence, code, reason.to_owned())
+                    }),
+                    false,
+                ),
             };
             let has_live_demand = availability
                 .as_ref()
@@ -1526,13 +1619,16 @@ impl ProcessManager {
                         | ProjectLifecycleState::CoolingDown
                 )
             });
+            let is_always_on = if has_authoritative_availability {
+                availability
+                    .as_ref()
+                    .is_some_and(|availability| availability.always_on)
+            } else {
+                fallback_pinned
+            };
             let section = if has_live_demand {
                 ProjectSection::Active
-            } else if availability
-                .as_ref()
-                .is_some_and(|availability| availability.always_on)
-                || pinned
-            {
+            } else if is_always_on {
                 ProjectSection::AlwaysOn
             } else if runtime_is_active {
                 ProjectSection::Active
@@ -1619,26 +1715,47 @@ impl ProcessManager {
                 resolution.identity() == expected_resolution,
                 "project identity changed during Always On update"
             );
-            let mut target = resolution
+            let target = resolution
                 .into_mutation_target(&canonical, "Always On update")?
                 .context("Project not found in registry")?;
-            let changed = if enabled {
-                target.catalog_target.pin_project(&canonical)
-            } else {
-                target.catalog_target.unpin_project(&canonical)
-            };
-            anyhow::ensure!(changed, "Project not found in registry");
             let instance_id = target.instance_id;
             let effective_at = self.availability.now();
             let batch = AvailabilityBatch::new(effective_at)
                 .with_operation(AvailabilityBatchOperation::SetAlwaysOn(enabled));
-            let transaction = self
-                .prepare_project_lifecycle_transaction(target, &batch)
-                .await?;
-            self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-                .await?;
+            let availability_managed = matches!(
+                self.availability_management_state(instance_id).await?,
+                AvailabilityManagementState::Managed
+            );
+            let durability_error =
+                if Self::catalog_unchanged_except_last_seen(&target) && availability_managed {
+                    let mut availability = self.availability.load(instance_id).await?;
+                    let was_paused = availability.snapshot().await?.is_paused();
+                    let (applied, durability_error) =
+                        AvailabilityRuntime::capture_availability_publication(
+                            availability.apply_batch(&batch).await,
+                        )?;
+                    let is_paused = applied.as_ref().map_or(!enabled && was_paused, |result| {
+                        result
+                            .target()
+                            .availability()
+                            .is_some_and(ProjectAvailability::is_paused)
+                    });
+                    self.publish_publisher_pause_transition(instance_id, was_paused, is_paused)
+                        .await?;
+                    durability_error
+                } else {
+                    let transaction = self
+                        .prepare_project_lifecycle_transaction(target, &batch)
+                        .await?;
+                    self.create_and_apply_lifecycle_transaction_locked(
+                        &publication_guard,
+                        &transaction,
+                    )
+                    .await?;
+                    None
+                };
             drop(publication_guard);
-            if enabled {
+            let convergence = if enabled {
                 let coordinator = self.availability.coordinator(instance_id).await;
                 let _runtime_guard = coordinator.runtime.lock().await;
                 self.availability
@@ -1651,11 +1768,12 @@ impl ProcessManager {
                     false,
                     SERVICE_READINESS_TIMEOUT,
                 )
-                .await?;
+                .await
             } else {
                 self.converge_managed_instance_automatic(instance_id, None, false, false)
-                    .await?;
-            }
+                    .await
+            };
+            AvailabilityRuntime::surface_availability_durability(convergence, durability_error)?;
             Ok(())
         })
     }
@@ -1707,29 +1825,16 @@ impl ProcessManager {
         );
 
         let mut catalog_target = catalog_base.clone();
+        let mut retained_always_on = BTreeSet::new();
         for (instance_id, record) in &catalog_base.instances {
-            let availability_file = availability_path(self.availability.data_dir(), *instance_id);
-            let availability_exists = tokio::fs::try_exists(&availability_file)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to inspect availability state `{}`",
-                        availability_file.display()
-                    )
-                })?;
-            let always_on = if availability_exists {
-                let mut availability = self.availability.load(*instance_id).await?;
-                availability.snapshot().await?.always_on()
-            } else {
-                record.pinned
-            };
-            catalog_target
-                .instances
-                .get_mut(instance_id)
-                .expect("catalog target contains every base instance")
-                .pinned = always_on;
+            if self
+                .availability_always_on_or(*instance_id, record.pinned)
+                .await?
+            {
+                retained_always_on.insert(*instance_id);
+            }
         }
-        let count = catalog_target.prune_missing_projects()?;
+        let count = catalog_target.prune_missing_projects_retaining(&retained_always_on)?;
         let removed_instance_ids = catalog_base
             .instances
             .keys()
@@ -1871,17 +1976,19 @@ mod tests {
             let instance_id = test_instance_id(id_seed);
             let path = PathBuf::from(format!("/tmp/unresolved-{id_seed}"));
             let resolution = match variant {
-                0 => LifecycleTargetResolution::Catalogued(Box::new(
-                    super::super::lifecycle_transactions::CataloguedLifecycleTarget {
+                0 => ProjectReadProjection::Catalogued(
+                    super::super::lifecycle_transactions::ProjectReadRecord {
                         instance_id,
-                        path: path.clone(),
-                        catalog_base: Registry::with_path(path.join("catalog.json")),
-                        catalog_target: Registry::with_path(path.join("catalog.json")),
+                        path,
+                        display_name: None,
+                        presence: CatalogPresence::Active,
+                        pinned: false,
+                        last_seen: UNIX_EPOCH,
                     },
-                )),
-                1 => LifecycleTargetResolution::UnresolvedLegacy,
-                2 => LifecycleTargetResolution::UnregisteredPhysical { instance_id },
-                _ => LifecycleTargetResolution::Ambiguous,
+                ),
+                1 => ProjectReadProjection::UnresolvedLegacy,
+                2 => ProjectReadProjection::UnregisteredPhysical,
+                _ => ProjectReadProjection::Ambiguous,
             };
             let unresolved = ProcessManager::unresolved_project_availability_reason(&resolution);
             match variant {

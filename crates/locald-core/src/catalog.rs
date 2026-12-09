@@ -1578,27 +1578,25 @@ impl ProjectCatalog {
         Ok(project_instance_id)
     }
 
-    fn apply_non_git_discovery(
-        &mut self,
-        project_root: PathBuf,
-        display_name: Option<String>,
-        pinned: bool,
-        last_seen: SystemTime,
-    ) -> Result<ProjectInstanceId, CatalogError> {
-        let current_non_git = self.current_instance_at(&project_root).filter(|id| {
+    /// Find an already-catalogued non-Git instance for `project_root` using
+    /// the same precedence as [`Self::register_project`], without mutating or
+    /// cloning the catalog.
+    #[must_use]
+    pub fn find_non_git_instance(&self, project_root: &Path) -> Option<ProjectInstanceId> {
+        let current_non_git = self.current_instance_at(project_root).filter(|id| {
             matches!(
                 self.instances.get(id).map(|record| record.origin),
                 Some(ProjectInstanceOrigin::NonGit)
             )
         });
-        let aliased_non_git = self.legacy_paths.get(&project_root).copied().filter(|id| {
+        let aliased_non_git = self.legacy_paths.get(project_root).copied().filter(|id| {
             self.instances.get(id).is_some_and(|record| {
                 matches!(record.origin, ProjectInstanceOrigin::NonGit)
                     && record.current_path.is_none()
                     && record.last_known_path == project_root
             })
         });
-        let existing_id = current_non_git.or(aliased_non_git).or_else(|| {
+        current_non_git.or(aliased_non_git).or_else(|| {
             self.instances
                 .iter()
                 .filter(|(_, record)| {
@@ -1608,7 +1606,17 @@ impl ProjectCatalog {
                 })
                 .max_by_key(|(id, record)| (record.last_seen, **id))
                 .map(|(id, _)| *id)
-        });
+        })
+    }
+
+    fn apply_non_git_discovery(
+        &mut self,
+        project_root: PathBuf,
+        display_name: Option<String>,
+        pinned: bool,
+        last_seen: SystemTime,
+    ) -> Result<ProjectInstanceId, CatalogError> {
+        let existing_id = self.find_non_git_instance(&project_root);
         if let Some(existing_id) = existing_id {
             self.retire_path_claims(&project_root, existing_id);
             let record = self
@@ -1877,11 +1885,29 @@ impl ProjectCatalog {
     /// Project resources remain intact. A legacy locator that has reappeared is
     /// retained for identity discovery the next time the project is opened.
     pub fn prune_missing_projects(&mut self) -> Result<usize, CatalogError> {
+        let retained_always_on = self
+            .instances
+            .iter()
+            .filter_map(|(id, record)| record.pinned.then_some(*id))
+            .collect::<BTreeSet<_>>();
+        self.prune_missing_projects_retaining(&retained_always_on)
+    }
+
+    /// Refresh filesystem presence and forget missing records whose instance ID
+    /// is not in `retained_always_on`.
+    ///
+    /// Callers with authoritative `AvailabilityStore` state pass the set of
+    /// Always On instance IDs here instead of mirroring policy back into
+    /// `ProjectInstanceRecord.pinned`.
+    pub fn prune_missing_projects_retaining(
+        &mut self,
+        retained_always_on: &BTreeSet<ProjectInstanceId>,
+    ) -> Result<usize, CatalogError> {
         self.reconcile_missing()?;
         let mut missing = Vec::new();
         for (id, record) in &self.instances {
             if record.presence != CatalogPresence::Missing
-                || record.pinned
+                || retained_always_on.contains(id)
                 || self
                     .agent_bindings
                     .values()

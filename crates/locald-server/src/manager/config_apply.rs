@@ -610,6 +610,7 @@ impl ProcessManager {
         })
     }
 
+    #[cfg(test)]
     pub async fn apply_config(
         &self,
         path: PathBuf,
