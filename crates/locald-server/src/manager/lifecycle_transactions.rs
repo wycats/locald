@@ -9,13 +9,15 @@ use crate::lifecycle_migration::{
 use crate::lifecycle_transaction::{
     AttachmentTransactionImages, CatalogTransactionImages, LegacyV1File, LifecycleTransaction,
     LifecycleTransactionKind, LifecycleTransactionPhase,
+    load_attachment_store_for_lifecycle_recovery,
 };
 use anyhow::{Context, Result};
 use locald_core::attachments::{
     Attachment, AttachmentCompatibilityEvidence, AttachmentSource, AttachmentStore,
-    AttachmentStoreSnapshot, EditorSession,
+    AttachmentStoreSnapshot,
 };
 use locald_core::ipc::{BootEvent, EnsureProjectResult};
+use locald_core::project::EditorSession;
 use locald_core::registry::Registry;
 use locald_core::{
     AvailabilityBatch, AvailabilityBatchOperation, AvailabilityError, DemandKey,
@@ -23,38 +25,8 @@ use locald_core::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::SystemTime;
-use tokio::sync::{Mutex, MutexGuard};
 use tracing::warn;
-
-/// Owns the legacy attachment compatibility store and its serialization lock.
-#[derive(Clone, Debug)]
-pub(super) struct LifecycleAttachments {
-    store: Arc<Mutex<AttachmentStore>>,
-    transition_lock: Arc<Mutex<()>>,
-}
-
-impl LifecycleAttachments {
-    pub(super) fn new(store: Arc<Mutex<AttachmentStore>>) -> Self {
-        Self {
-            store,
-            transition_lock: Arc::new(Mutex::new(())),
-        }
-    }
-
-    pub(super) async fn lock(&self) -> MutexGuard<'_, AttachmentStore> {
-        self.store.lock().await
-    }
-
-    pub(super) async fn snapshot(&self) -> AttachmentStoreSnapshot {
-        self.store.lock().await.snapshot()
-    }
-
-    pub(super) async fn lock_transition(&self) -> MutexGuard<'_, ()> {
-        self.transition_lock.lock().await
-    }
-}
 
 #[derive(Debug)]
 pub(super) struct CataloguedLifecycleTarget {
@@ -323,63 +295,6 @@ impl ProcessManager {
             .collect()
     }
 
-    pub(super) fn catalog_maps_legacy_path_to_instance(
-        catalog: &Registry,
-        project_path: &Path,
-        instance_id: ProjectInstanceId,
-    ) -> bool {
-        let project_path = Self::canonicalize_path(project_path);
-        catalog.legacy_paths.get(&project_path) == Some(&instance_id)
-    }
-
-    pub(super) fn attachment_path_is_owned_by_target(
-        snapshot: &AttachmentStoreSnapshot,
-        target: &CataloguedLifecycleTarget,
-        project_path: &Path,
-    ) -> bool {
-        snapshot.instance_owner(project_path) == Some(target.instance_id)
-    }
-
-    pub(super) fn attachment_path_can_initialize_target(
-        snapshot: &AttachmentStoreSnapshot,
-        target: &CataloguedLifecycleTarget,
-        project_path: &Path,
-    ) -> bool {
-        Self::attachment_path_is_owned_by_target(snapshot, target, project_path)
-            || (snapshot.instance_owner(project_path).is_none()
-                && (Self::catalog_maps_legacy_path_to_instance(
-                    &target.catalog_base,
-                    project_path,
-                    target.instance_id,
-                ) || Self::catalog_maps_legacy_path_to_instance(
-                    &target.catalog_target,
-                    project_path,
-                    target.instance_id,
-                )))
-    }
-
-    pub(super) fn compatibility_evidence_for_target(
-        snapshot: &AttachmentStoreSnapshot,
-        target: &CataloguedLifecycleTarget,
-        effective_at: SystemTime,
-    ) -> AttachmentCompatibilityEvidence {
-        let mut combined = AttachmentCompatibilityEvidence {
-            project_path: Self::canonicalize_path(&target.path),
-            attachments: Vec::new(),
-            manually_stopped: false,
-        };
-        for path in Self::catalogued_lifecycle_paths(target) {
-            if !Self::attachment_path_can_initialize_target(snapshot, target, &path) {
-                continue;
-            }
-            let evidence =
-                snapshot.compatibility_evidence_at(&path, effective_at, Self::legacy_pid_alive);
-            combined.attachments.extend(evidence.attachments);
-            combined.manually_stopped |= evidence.manually_stopped;
-        }
-        combined
-    }
-
     pub(super) fn claim_compatibility_projection(
         snapshot: &mut AttachmentStoreSnapshot,
         project_path: &Path,
@@ -417,41 +332,6 @@ impl ProcessManager {
         }
     }
 
-    pub(super) fn retain_explicit_attachment_owners_for_initial_migration(
-        evidence: &mut AttachmentCompatibilityEvidence,
-        availability_batch: &AvailabilityBatch,
-    ) -> Result<()> {
-        let ensured_demands = availability_batch
-            .operations()
-            .iter()
-            .filter_map(|operation| match operation {
-                AvailabilityBatchOperation::EnsureDemand(demand) => Some(demand),
-                AvailabilityBatchOperation::Initialize
-                | AvailabilityBatchOperation::RenewDemand(_)
-                | AvailabilityBatchOperation::RevalidateDemand(_)
-                | AvailabilityBatchOperation::ImportDemand { .. }
-                | AvailabilityBatchOperation::ReleaseDemand(_)
-                | AvailabilityBatchOperation::SetAlwaysOn(_)
-                | AvailabilityBatchOperation::PauseProject
-                | AvailabilityBatchOperation::SetTrustedLaunchPath(_)
-                | AvailabilityBatchOperation::Retire => None,
-            })
-            .collect::<BTreeSet<_>>();
-        for item in &mut evidence.attachments {
-            if let Some(demand) =
-                availability_demand_for_attachment_source(&item.attachment.source)?
-                && ensured_demands.contains(&demand)
-            {
-                // This owner was admitted by the lifecycle request being
-                // journaled, rather than merely discovered in legacy state.
-                // Publish the owner and its demand together; the normal reaper
-                // handles a process that exits at this boundary.
-                item.alive = true;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn compatibility_projection_for_existing_availability(
         attachments: Vec<Attachment>,
         availability: &ProjectAvailability,
@@ -482,7 +362,6 @@ impl ProcessManager {
         &self,
         mut target: CataloguedLifecycleTarget,
         availability_batch: &AvailabilityBatch,
-        attachments: Option<AttachmentTransactionImages>,
     ) -> Result<LifecycleTransaction> {
         let retires = availability_batch
             .operations()
@@ -496,12 +375,12 @@ impl ProcessManager {
                     .await?,
             )
         };
-        let (effective_batch, transaction_attachments) = if retires
+        let effective_batch = if retires
             || matches!(
                 availability_state,
                 Some(AvailabilityManagementState::Managed)
             ) {
-            (availability_batch.clone(), attachments)
+            availability_batch.clone()
         } else {
             debug_assert!(matches!(
                 availability_state,
@@ -520,47 +399,12 @@ impl ProcessManager {
                     .instances
                     .get(&target.instance_id)
                     .is_some_and(|record| record.pinned);
-            let explicit_attachments = attachments.is_some();
-            let (attachment_base, mut attachment_target) = match attachments {
-                Some(images) => (images.base().clone(), images.target().clone()),
-                None => {
-                    let snapshot = self.attachments.snapshot().await;
-                    (snapshot.clone(), snapshot)
-                }
-            };
-            let mut evidence = Self::compatibility_evidence_for_target(
-                &attachment_target,
-                &target,
-                availability_batch.effective_at(),
-            );
-            Self::retain_explicit_attachment_owners_for_initial_migration(
-                &mut evidence,
-                availability_batch,
-            )?;
-            let plan = plan_project_lifecycle_migration(
-                inherited_always_on,
-                &evidence,
-                availability_batch.effective_at(),
-            )?;
-
-            for path in Self::catalogued_lifecycle_paths(&target) {
-                if Self::attachment_path_can_initialize_target(&attachment_target, &target, &path)
-                    || path == Self::canonicalize_path(&target.path)
-                {
-                    attachment_target.replace_project(&path, Vec::new(), false);
-                }
+            let mut combined = AvailabilityBatch::new(availability_batch.effective_at())
+                .with_operation(AvailabilityBatchOperation::Initialize);
+            let mut final_always_on = inherited_always_on;
+            if inherited_always_on {
+                combined.push(AvailabilityBatchOperation::SetAlwaysOn(true));
             }
-            Self::claim_compatibility_projection(
-                &mut attachment_target,
-                &target.path,
-                target.instance_id,
-                plan.compatibility_attachments,
-                plan.compatibility_manually_stopped,
-                availability_batch.effective_at(),
-            );
-
-            let mut combined = plan.availability_batch;
-            let mut final_always_on = plan.always_on;
             for operation in availability_batch.operations() {
                 if let AvailabilityBatchOperation::SetAlwaysOn(enabled) = operation {
                     final_always_on = *enabled;
@@ -570,10 +414,7 @@ impl ProcessManager {
             if let Some(record) = target.catalog_target.instances.get_mut(&target.instance_id) {
                 record.pinned = final_always_on;
             }
-            let transaction_attachments = (explicit_attachments
-                || attachment_target != attachment_base)
-                .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target));
-            (combined, transaction_attachments)
+            combined
         };
         let mut availability = self.availability.load(target.instance_id).await?;
         let prepared = availability.prepare_batch(&effective_batch).await?;
@@ -585,7 +426,7 @@ impl ProcessManager {
                 target.catalog_target,
             )?),
             vec![prepared],
-            transaction_attachments,
+            None,
         )?)
     }
 
@@ -622,10 +463,20 @@ impl ProcessManager {
 
     /// Recover a published lifecycle intent before admitting IPC, then import
     /// the legacy compatibility stores exactly once.
+    #[cfg(test)]
     pub(crate) async fn recover_and_migrate_lifecycle_state(&self) -> Result<()> {
+        self.recover_and_migrate_lifecycle_state_with_legacy_attachments(None)
+            .await
+    }
+
+    pub(crate) async fn recover_and_migrate_lifecycle_state_with_legacy_attachments(
+        &self,
+        legacy_attachments: Option<AttachmentStore>,
+    ) -> Result<()> {
         self.mark_catalog_projects_unverified().await;
         self.publication.set_lifecycle_recovery_required(true);
-        let result = Box::pin(self.recover_and_migrate_lifecycle_state_locked()).await;
+        let result =
+            Box::pin(self.recover_and_migrate_lifecycle_state_locked(legacy_attachments)).await;
         if result.is_ok() {
             // A replayed transaction may add instances to the authoritative
             // catalog. They need the same gate as instances in its base image.
@@ -636,9 +487,11 @@ impl ProcessManager {
         result
     }
 
-    pub(super) async fn recover_and_migrate_lifecycle_state_locked(&self) -> Result<()> {
+    pub(super) async fn recover_and_migrate_lifecycle_state_locked(
+        &self,
+        mut legacy_attachments: Option<AttachmentStore>,
+    ) -> Result<()> {
         let lock_timing = locald_utils::startup::Timing::begin("lifecycle.recovery_locks");
-        let _transition_guard = self.attachments.lock_transition().await;
         let publication_guard = self.publication.lock().await;
         lock_timing.complete();
         let preflight = locald_utils::startup::measure_async(
@@ -646,10 +499,29 @@ impl ProcessManager {
             self.publication.lifecycle_journal().preflight(),
         )
         .await?;
+        if legacy_attachments.is_none() && preflight.needs_legacy_attachments() {
+            let legacy_path = {
+                let registry = self.publication.registry().lock().await;
+                registry
+                    .storage_path()
+                    .parent()
+                    .map(|parent| parent.join("attachments.json"))
+                    .unwrap_or_else(AttachmentStore::path)
+            };
+            let mut store = AttachmentStore::new(legacy_path);
+            load_attachment_store_for_lifecycle_recovery(&mut store, &preflight)
+                .await
+                .context("Failed to initialize lifecycle compatibility state")?;
+            legacy_attachments = Some(store);
+        }
         let (transaction, marker) = preflight.into_parts();
         if let Some(transaction) = transaction {
-            self.replay_pending_lifecycle_transaction_locked(&publication_guard, transaction)
-                .await?;
+            self.replay_pending_lifecycle_transaction_locked(
+                &publication_guard,
+                transaction,
+                legacy_attachments.as_mut(),
+            )
+            .await?;
         }
         let migration_complete = marker.is_some()
             || self
@@ -669,7 +541,10 @@ impl ProcessManager {
             return Ok(());
         }
 
-        self.perform_initial_v1_lifecycle_migration_locked(&publication_guard)
+        let attachment_store = legacy_attachments
+            .as_mut()
+            .context("legacy attachment store missing for initial v1 lifecycle migration")?;
+        self.perform_initial_v1_lifecycle_migration_locked(&publication_guard, attachment_store)
             .await
     }
 
@@ -677,6 +552,7 @@ impl ProcessManager {
         &self,
         publication_guard: &PublicationGuard<'_>,
         mut transaction: LifecycleTransaction,
+        legacy_attachments: Option<&mut AttachmentStore>,
     ) -> Result<()> {
         let catalog_path = self
             .publication
@@ -688,7 +564,11 @@ impl ProcessManager {
         transaction.normalize_catalog_storage_path(&catalog_path);
         Box::pin(locald_utils::startup::measure_async(
             "lifecycle.transaction_replay",
-            self.apply_lifecycle_transaction_locked(publication_guard, &transaction),
+            self.apply_lifecycle_transaction_with_legacy_attachments_locked(
+                publication_guard,
+                &transaction,
+                legacy_attachments,
+            ),
         ))
         .await
     }
@@ -696,20 +576,17 @@ impl ProcessManager {
     async fn perform_initial_v1_lifecycle_migration_locked(
         &self,
         publication_guard: &PublicationGuard<'_>,
+        attachment_store: &mut AttachmentStore,
     ) -> Result<()> {
         let effective_at = self.availability.now();
         let (catalog_base, catalog_path) = {
             let registry = self.publication.registry().lock().await;
             (registry.clone(), registry.storage_path().to_path_buf())
         };
-        let (attachment_base, attachment_path, evidence) = {
-            let attachments = self.attachments.lock().await;
-            (
-                attachments.snapshot(),
-                attachments.storage_path().to_path_buf(),
-                attachments.compatibility_evidence_at(effective_at, Self::legacy_pid_alive),
-            )
-        };
+        let attachment_base = attachment_store.snapshot();
+        let attachment_path = attachment_store.storage_path().to_path_buf();
+        let evidence =
+            attachment_store.compatibility_evidence_at(effective_at, Self::legacy_pid_alive);
 
         self.publication
             .lifecycle_journal()
@@ -875,8 +752,12 @@ impl ProcessManager {
                 attachment_target,
             )),
         )?;
-        self.create_and_apply_lifecycle_transaction_locked(publication_guard, &transaction)
-            .await?;
+        self.create_and_apply_lifecycle_transaction_with_legacy_attachments_locked(
+            publication_guard,
+            &transaction,
+            Some(attachment_store),
+        )
+        .await?;
         self.sync_hosts()
             .await
             .context("failed to reconcile domain claims after lifecycle migration")
@@ -895,6 +776,35 @@ impl ProcessManager {
         .into_result()
     }
 
+    async fn create_and_apply_lifecycle_transaction_with_legacy_attachments_locked(
+        &self,
+        publication: &PublicationGuard<'_>,
+        transaction: &LifecycleTransaction,
+        legacy_attachments: Option<&mut AttachmentStore>,
+    ) -> Result<()> {
+        if let Err(error) = self
+            .publication
+            .lifecycle_journal()
+            .create(transaction)
+            .await
+        {
+            self.publication.set_lifecycle_recovery_required(true);
+            return Err(error.into());
+        }
+        self.publication.set_lifecycle_recovery_required(true);
+        let completion = self
+            .apply_lifecycle_transaction_with_legacy_attachments_locked(
+                publication,
+                transaction,
+                legacy_attachments,
+            )
+            .await;
+        if completion.is_ok() {
+            self.publication.set_lifecycle_recovery_required(false);
+        }
+        completion
+    }
+
     pub(super) async fn create_and_apply_lifecycle_transaction_with_catalog_outcome_locked(
         &self,
         publication: &PublicationGuard<'_>,
@@ -911,7 +821,7 @@ impl ProcessManager {
         }
         self.publication.set_lifecycle_recovery_required(true);
         let outcome = self
-            .apply_lifecycle_transaction_with_catalog_outcome_locked(publication, transaction)
+            .apply_lifecycle_transaction_with_catalog_outcome_locked(publication, transaction, None)
             .await;
         let (completion, published_domain_index) = outcome.into_parts();
         if completion.is_ok() {
@@ -920,27 +830,50 @@ impl ProcessManager {
         catalog_publication_outcome(completion, published_domain_index)
     }
 
+    #[cfg(test)]
     pub(super) async fn apply_lifecycle_transaction_locked(
         &self,
         publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
     ) -> Result<()> {
-        self.apply_lifecycle_transaction_with_catalog_outcome_locked(publication, transaction)
-            .await
-            .into_result()
+        self.apply_lifecycle_transaction_with_legacy_attachments_locked(
+            publication,
+            transaction,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn apply_lifecycle_transaction_with_legacy_attachments_locked(
+        &self,
+        publication: &PublicationGuard<'_>,
+        transaction: &LifecycleTransaction,
+        legacy_attachments: Option<&mut AttachmentStore>,
+    ) -> Result<()> {
+        self.apply_lifecycle_transaction_with_catalog_outcome_locked(
+            publication,
+            transaction,
+            legacy_attachments,
+        )
+        .await
+        .into_result()
     }
 
     pub(super) async fn apply_lifecycle_transaction_with_catalog_outcome_locked(
         &self,
         publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
+        mut legacy_attachments: Option<&mut AttachmentStore>,
     ) -> CatalogPublicationOutcome {
         let mut published_domain_index = None;
         let completion: Result<()> = async {
         let id = transaction.id();
         let mut phase = transaction.phase();
-        self.verify_completed_lifecycle_transaction_phases(transaction)
-            .await?;
+        self.verify_completed_lifecycle_transaction_phases(
+            transaction,
+            legacy_attachments.as_deref(),
+        )
+        .await?;
 
         if phase == LifecycleTransactionPhase::Prepared {
             if let Some(images) = transaction.catalog() {
@@ -1008,7 +941,11 @@ impl ProcessManager {
 
         if phase == LifecycleTransactionPhase::AvailabilityPublished {
             if let Some(images) = transaction.attachments() {
-                let mut attachments = self.attachments.lock().await;
+                let attachments = legacy_attachments.as_deref_mut().with_context(|| {
+                    format!(
+                        "lifecycle transaction {id} requires legacy attachment authority during replay"
+                    )
+                })?;
                 let current = attachments.snapshot();
                 anyhow::ensure!(
                     current == *images.base() || current == *images.target(),
@@ -1056,6 +993,7 @@ impl ProcessManager {
     pub(super) async fn verify_completed_lifecycle_transaction_phases(
         &self,
         transaction: &LifecycleTransaction,
+        legacy_attachments: Option<&AttachmentStore>,
     ) -> Result<()> {
         let phase = transaction.phase();
 
@@ -1089,7 +1027,14 @@ impl ProcessManager {
         if phase.requires_compatibility_target()
             && let Some(images) = transaction.attachments()
         {
-            let current = self.attachments.snapshot().await;
+            let current = legacy_attachments
+                .with_context(|| {
+                    format!(
+                        "lifecycle transaction {} requires legacy attachment authority to verify phase {phase:?}",
+                        transaction.id()
+                    )
+                })?
+                .snapshot();
             anyhow::ensure!(
                 current == *images.target(),
                 "lifecycle transaction {} is at phase {phase:?}, but its compatibility target is not authoritative",
@@ -1196,7 +1141,7 @@ impl ProcessManager {
             DemandKey::manual_cli(),
         ));
         let transaction = self
-            .prepare_project_lifecycle_transaction(*target, &batch, None)
+            .prepare_project_lifecycle_transaction(*target, &batch)
             .await?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
@@ -1271,31 +1216,15 @@ mod tests {
         }
 
         #[test]
-        fn prop_target_path_ownership_matches_instance_owner(
-            owner_matches in any::<bool>(),
-            has_owner in any::<bool>(),
-            id_seed in 1u128..=32,
-        ) {
+        fn prop_catalogued_lifecycle_paths_includes_target_path(id_seed in 1u128..=32) {
             let path = PathBuf::from(format!("/tmp/compat-section-{id_seed}"));
             let instance_id = test_instance_id(id_seed);
-            let other_id = test_instance_id(id_seed + 100);
             let target = CataloguedLifecycleTarget {
                 instance_id,
                 path: path.clone(),
                 catalog_base: Registry::with_path(path.join("catalog.json")),
                 catalog_target: Registry::with_path(path.join("catalog.json")),
             };
-            let mut snapshot = AttachmentStoreSnapshot::default();
-            if has_owner {
-                snapshot.set_instance_owner(
-                    &path,
-                    if owner_matches { instance_id } else { other_id },
-                );
-            }
-            prop_assert_eq!(
-                ProcessManager::attachment_path_is_owned_by_target(&snapshot, &target, &path),
-                has_owner && owner_matches
-            );
             let paths = ProcessManager::catalogued_lifecycle_paths(&target);
             prop_assert!(paths.contains(&ProcessManager::canonicalize_path(&path)));
         }

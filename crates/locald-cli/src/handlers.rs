@@ -1,9 +1,9 @@
 use anyhow::Context;
 use crossterm::style::Stylize;
-use locald_core::attachments::{
+use locald_core::ipc::{EnsureProjectResult, EnsureProjectSuperseded, PublicationState};
+use locald_core::project::{
     EditorSession, ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo,
 };
-use locald_core::ipc::{EnsureProjectResult, EnsureProjectSuperseded, PublicationState};
 use locald_core::{DemandKey, IpcRequest, IpcResponse, LocaldConfig, ProjectAvailabilityStatus};
 use serde::Serialize;
 use std::io::IsTerminal;

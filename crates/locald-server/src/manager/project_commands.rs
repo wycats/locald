@@ -12,13 +12,11 @@ use crate::lifecycle_transaction::{
 };
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
-use locald_core::attachments::{
-    ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo,
-};
 use locald_core::ipc::{
     BootEvent, EnsureProjectResult, EnsureProjectState, EnsureProjectSuperseded,
     EnsuredServiceStatus, ServiceStatus,
 };
+use locald_core::project::{ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo};
 #[cfg(test)]
 use locald_core::registry::Registry;
 use locald_core::state::{HealthStatus, ServiceState};
@@ -284,7 +282,7 @@ impl ProcessManager {
                 // image. Publish that reactivation and the new demand through
                 // one replayable transaction before runtime convergence.
                 let transaction = self
-                    .prepare_project_lifecycle_transaction(target, &batch, None)
+                    .prepare_project_lifecycle_transaction(target, &batch)
                     .await?;
                 self.create_and_apply_lifecycle_transaction_locked(
                     &publication_guard,
@@ -856,7 +854,7 @@ impl ProcessManager {
 
         let mut retired_paths = transition_paths.iter().cloned().collect::<HashSet<_>>();
         let effective_at = self.availability.now();
-        let transaction = if let Some(mut target) = target {
+        if let Some(mut target) = target {
             target.catalog_target.unregister_project(&canonical)?;
             let surviving_paths = Self::catalog_paths(&target.catalog_target);
             retired_paths.retain(|path| !surviving_paths.contains(path));
@@ -864,8 +862,11 @@ impl ProcessManager {
                 .await?;
             let batch = AvailabilityBatch::new(effective_at)
                 .with_operation(AvailabilityBatchOperation::Retire);
-            self.prepare_project_lifecycle_transaction(target, &batch, None)
-                .await?
+            let transaction = self
+                .prepare_project_lifecycle_transaction(target, &batch)
+                .await?;
+            self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
+                .await?;
         } else {
             let (catalog_base, mut catalog_target) = {
                 let registry = self.publication.registry().lock().await;
@@ -875,16 +876,14 @@ impl ProcessManager {
             let surviving_paths = Self::catalog_paths(&catalog_target);
             retired_paths.retain(|path| !surviving_paths.contains(path));
             self.stop_project_locked(&canonical).await?;
-            LifecycleTransaction::new(
-                LifecycleTransactionKind::LifecycleMutation,
-                effective_at,
-                Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
-                Vec::new(),
-                None,
-            )?
-        };
-        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-            .await?;
+            self.publish_catalog_transition_locked(
+                &publication_guard,
+                catalog_base,
+                catalog_target,
+            )
+            .await
+            .into_result()?;
+        }
         if let Some(instance_id) = expected_instance {
             self.availability
                 .clear_service_stop_suppressions(instance_id)
@@ -1603,18 +1602,13 @@ impl ProcessManager {
                     catalog_target.unpin_project(&canonical)
                 };
                 anyhow::ensure!(changed, "Project not found in registry");
-                let transaction = LifecycleTransaction::new(
-                    LifecycleTransactionKind::LifecycleMutation,
-                    self.availability.now(),
-                    Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
-                    Vec::new(),
-                    None,
-                )?;
-                self.create_and_apply_lifecycle_transaction_locked(
+                self.publish_catalog_transition_locked(
                     &publication_guard,
-                    &transaction,
+                    catalog_base,
+                    catalog_target,
                 )
-                .await?;
+                .await
+                .into_result()?;
                 drop(publication_guard);
                 return Ok(());
             };
@@ -1639,7 +1633,7 @@ impl ProcessManager {
             let batch = AvailabilityBatch::new(effective_at)
                 .with_operation(AvailabilityBatchOperation::SetAlwaysOn(enabled));
             let transaction = self
-                .prepare_project_lifecycle_transaction(target, &batch, None)
+                .prepare_project_lifecycle_transaction(target, &batch)
                 .await?;
             self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
                 .await?;

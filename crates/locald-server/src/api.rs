@@ -528,7 +528,6 @@ mod tests {
     use super::*;
     use crate::state::StateManager;
     use locald_core::ProjectCatalog;
-    use locald_core::attachments::AttachmentStore;
     use locald_core::ipc::LogStream;
     use locald_core::service::ServiceKey;
     use tokio::sync::Mutex;
@@ -568,9 +567,6 @@ mod tests {
             directory.path().join("notify.sock"),
             Arc::new(StateManager::with_path(directory.path().join("state.json"))),
             Arc::new(Mutex::new(ProjectCatalog::default())),
-            Arc::new(Mutex::new(AttachmentStore::new(
-                directory.path().join("attachments.json"),
-            ))),
             None,
         )
         .expect("create lag recovery manager");

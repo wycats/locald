@@ -248,7 +248,6 @@ mod tests {
         PublisherSocketConfig, PublisherSocketServer, publisher_spawn_barrier,
     };
     use crate::state::StateManager;
-    use locald_core::attachments::AttachmentStore;
     use locald_core::ipc::PublicationState as CorePublicationState;
     use locald_core::registry::Registry;
     use locald_publisher_client::{PublisherTransport as _, UnixPublisherTransport};
@@ -473,9 +472,6 @@ health_check = { type = "http", path = "/api/health" }
             directory.path().join("notify.sock"),
             Arc::new(StateManager::with_path(directory.path().join("state.json"))),
             registry.clone(),
-            Arc::new(Mutex::new(AttachmentStore::new(
-                directory.path().join("attachments.json"),
-            ))),
             None,
         )
         .expect("create publication manager");

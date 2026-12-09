@@ -1,7 +1,7 @@
 use super::project_commands::EnsureProjectIntent;
 use super::{ConfigLoader, ProcessManager, Registry, ServiceRuntime};
 use anyhow::{Context, Result, ensure};
-use locald_core::{attachments::DraftInfo, config::LocaldConfig, ipc::EnsureProjectResult};
+use locald_core::{config::LocaldConfig, ipc::EnsureProjectResult, project::DraftInfo};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -258,7 +258,6 @@ mod tests {
         manager::{HostSet, HostSetWriter},
         state::StateManager,
     };
-    use locald_core::attachments::AttachmentStore;
     use std::sync::Arc;
     use tokio::sync::Mutex;
     struct NoHosts;
@@ -283,9 +282,6 @@ mod tests {
             root.join("notify.sock"),
             Arc::new(StateManager::with_path(root.join("state.json"))),
             Arc::new(Mutex::new(catalog)),
-            Arc::new(Mutex::new(AttachmentStore::new(
-                root.join("attachments.json"),
-            ))),
             None,
             root.join("availability"),
             SharedAvailabilityClock::system(),

@@ -620,104 +620,7 @@ fn validate_macos_standard_preflight(ca_trusted: bool, helper_probe: Result<()>)
     )
 }
 
-async fn load_attachment_store_for_lifecycle_recovery(
-    store: &mut locald_core::attachments::AttachmentStore,
-    preflight: &lifecycle_transaction::LifecycleRecoveryPreflight,
-) -> Result<()> {
-    if let Some(images) = preflight.pending_legacy_attachment_images() {
-        let exact_error = match store
-            .load_exact_transaction_image(images.base(), images.target())
-            .await
-        {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
-        };
-
-        let compatibility_path = store.storage_path();
-        let legacy_input = if path_entry_exists(compatibility_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to inspect lifecycle compatibility state `{}` after exact v2 parsing failed",
-                    compatibility_path.display()
-                )
-            })?
-        {
-            Some(tokio::fs::read(compatibility_path).await.with_context(|| {
-                format!(
-                    "Failed to read existing lifecycle compatibility state `{}` after exact v2 parsing failed: {exact_error:#}",
-                    compatibility_path.display()
-                )
-            })?)
-        } else {
-            None
-        };
-        let declares_exact_v2 = legacy_input.as_ref().is_some_and(|content| {
-            serde_json::from_slice::<serde_json::Value>(content).is_ok_and(|value| {
-                value
-                    .as_object()
-                    .is_some_and(|object| object.contains_key("instance_owners"))
-            })
-        });
-        if declares_exact_v2 {
-            return Err(exact_error).with_context(|| {
-                format!(
-                    "Lifecycle compatibility state `{}` declares exact v2 shape and cannot fall back to legacy parsing",
-                    compatibility_path.display()
-                )
-            });
-        }
-
-        let mut legacy =
-            locald_core::attachments::AttachmentStore::new(store.storage_path().to_path_buf());
-        legacy.load().await.with_context(|| {
-            format!(
-                "Failed to parse legacy lifecycle compatibility state `{}` after exact v2 parsing failed: {exact_error:#}",
-                store.storage_path().display()
-            )
-        })?;
-        match legacy_input {
-            Some(expected) => {
-                let current = tokio::fs::read(store.storage_path()).await.with_context(|| {
-                    format!(
-                        "Failed to re-read lifecycle compatibility state `{}` after legacy parsing",
-                        store.storage_path().display()
-                    )
-                })?;
-                anyhow::ensure!(
-                    current == expected,
-                    "lifecycle compatibility state `{}` changed while legacy recovery was loading it",
-                    store.storage_path().display()
-                );
-            }
-            None => {
-                anyhow::ensure!(
-                    !path_entry_exists(store.storage_path()).await.with_context(|| {
-                        format!(
-                            "Failed to re-inspect absent lifecycle compatibility state `{}` after legacy parsing",
-                            store.storage_path().display()
-                        )
-                    })?,
-                    "lifecycle compatibility state `{}` appeared while legacy recovery was loading it",
-                    store.storage_path().display()
-                );
-            }
-        }
-        anyhow::ensure!(
-            legacy.snapshot() == *images.base(),
-            "compatibility state `{}` is not exact v2 and its permissive legacy projection does not match the journal base; exact v2 parsing failed: {exact_error:#}",
-            store.storage_path().display()
-        );
-        *store = legacy;
-        return Ok(());
-    }
-
-    if preflight.requires_exact_attachment_authority() {
-        store.load_exact().await
-    } else {
-        store.load().await
-    }
-}
+use lifecycle_transaction::load_attachment_store_for_lifecycle_recovery;
 
 #[allow(clippy::similar_names)]
 async fn async_main(
@@ -845,32 +748,29 @@ async fn async_main(
             })
             .await?;
 
-            progress.stage("loading project attachments");
-            let attachments = locald_utils::startup::measure_async("catalog.attachments", async {
-                let mut attachment_store = locald_core::attachments::AttachmentStore::new(
-                    locald_core::attachments::AttachmentStore::path(),
-                );
-                load_attachment_store_for_lifecycle_recovery(
-                    &mut attachment_store,
-                    &lifecycle_preflight,
-                )
-                .await
-                .context("Failed to initialize lifecycle compatibility state")?;
-                Ok::<_, anyhow::Error>(std::sync::Arc::new(tokio::sync::Mutex::new(
-                    attachment_store,
-                )))
-            })
-            .await?;
+            let legacy_attachments = if lifecycle_preflight.needs_legacy_attachments() {
+                progress.stage("loading legacy lifecycle state");
+                let store = locald_utils::startup::measure_async("catalog.attachments", async {
+                    let mut attachment_store = locald_core::attachments::AttachmentStore::new(
+                        locald_core::attachments::AttachmentStore::path(),
+                    );
+                    load_attachment_store_for_lifecycle_recovery(
+                        &mut attachment_store,
+                        &lifecycle_preflight,
+                    )
+                    .await
+                    .context("Failed to initialize lifecycle compatibility state")?;
+                    Ok::<_, anyhow::Error>(attachment_store)
+                })
+                .await?;
+                Some(store)
+            } else {
+                None
+            };
 
             progress.stage("constructing service manager");
             let mut manager = locald_utils::startup::measure("catalog.manager", || {
-                ProcessManager::new(
-                    notify_path.clone(),
-                    state_manager,
-                    registry,
-                    attachments,
-                    Some(log_tx),
-                )
+                ProcessManager::new(notify_path.clone(), state_manager, registry, Some(log_tx))
             })?;
             if config.server.is_sandbox() {
                 manager.use_sandbox_host_set_writer();
@@ -887,9 +787,13 @@ async fn async_main(
             Box::pin(locald_utils::startup::measure_async(
                 "catalog.lifecycle_migration",
                 async {
-                    Box::pin(manager.recover_and_migrate_lifecycle_state())
-                        .await
-                        .context("Failed to recover or migrate lifecycle authority")
+                    Box::pin(
+                        manager.recover_and_migrate_lifecycle_state_with_legacy_attachments(
+                            legacy_attachments,
+                        ),
+                    )
+                    .await
+                    .context("Failed to recover or migrate lifecycle authority")
                 },
             ))
             .await?;
@@ -2233,6 +2137,80 @@ mod lifecycle_startup_tests {
                 .expect("read preserved dangling compatibility-state link"),
             missing_target
         );
+    }
+
+    #[tokio::test]
+    async fn post_migration_preflight_skips_legacy_attachments_unless_journal_requires_them() {
+        let directory = tempfile::tempdir().expect("create preflight quarantine directory");
+        let journal = LifecycleJournal::at(directory.path());
+
+        let pre_migration = journal
+            .preflight()
+            .await
+            .expect("preflight before v1 migration");
+        assert!(pre_migration.needs_legacy_attachments());
+
+        journal
+            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
+            .await
+            .expect("write v1 migration marker");
+        let steady_state = journal
+            .preflight()
+            .await
+            .expect("preflight after v1 migration");
+        assert!(!steady_state.needs_legacy_attachments());
+
+        let catalog = ProjectCatalog::with_path(directory.path().join("catalog.json"));
+        let steady_tx = LifecycleTransaction::new(
+            LifecycleTransactionKind::LifecycleMutation,
+            SystemTime::now(),
+            Some(
+                CatalogTransactionImages::new(catalog.clone(), catalog.clone())
+                    .expect("prepare steady catalog images"),
+            ),
+            Vec::new(),
+            None,
+        )
+        .expect("prepare steady-state lifecycle transaction");
+        journal
+            .create(&steady_tx)
+            .await
+            .expect("write steady-state lifecycle journal");
+        let steady_journal_preflight = journal
+            .preflight()
+            .await
+            .expect("preflight steady-state journal");
+        assert!(!steady_journal_preflight.needs_legacy_attachments());
+
+        let legacy_dir = tempfile::tempdir().expect("create legacy journal preflight directory");
+        let legacy_journal = LifecycleJournal::at(legacy_dir.path());
+        legacy_journal
+            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
+            .await
+            .expect("write legacy v1 migration marker");
+        let legacy_tx = LifecycleTransaction::new(
+            LifecycleTransactionKind::LifecycleMutation,
+            SystemTime::now(),
+            Some(
+                CatalogTransactionImages::new(catalog.clone(), catalog)
+                    .expect("prepare legacy catalog images"),
+            ),
+            Vec::new(),
+            Some(AttachmentTransactionImages::new(
+                AttachmentStoreSnapshot::default(),
+                AttachmentStoreSnapshot::default(),
+            )),
+        )
+        .expect("prepare v0.1.1 legacy attachment transaction");
+        legacy_journal
+            .create(&legacy_tx)
+            .await
+            .expect("write v0.1.1 legacy attachment journal");
+        let legacy_journal_preflight = legacy_journal
+            .preflight()
+            .await
+            .expect("preflight v0.1.1 legacy attachment journal");
+        assert!(legacy_journal_preflight.needs_legacy_attachments());
     }
 }
 

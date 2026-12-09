@@ -710,7 +710,6 @@ impl ProcessManager {
 mod tests {
     use super::*;
     use crate::state::StateManager;
-    use locald_core::attachments::AttachmentStore;
     use locald_core::config::LocaldConfig;
     use locald_core::state::{HealthSource, HealthStatus, ServerState, ServiceState};
     use locald_core::{AvailabilityStore, ProjectDiscovery};
@@ -738,9 +737,6 @@ mod tests {
             root.join("notify.sock"),
             Arc::new(StateManager::with_path(root.join("state.json"))),
             Arc::new(Mutex::new(catalog)),
-            Arc::new(Mutex::new(AttachmentStore::new(
-                root.join("attachments.json"),
-            ))),
             None,
             root.join("availability"),
         )

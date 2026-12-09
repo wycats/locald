@@ -1495,7 +1495,6 @@ impl ProcessManager {
                     self.prepare_project_lifecycle_transaction(
                         target,
                         &AvailabilityBatch::new(self.availability.now()),
-                        None,
                     ),
                 )
                 .await??;

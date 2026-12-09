@@ -31,8 +31,7 @@ use config_apply::{ConfigApplyOptions, ConfigIdentityExpectation, ConfigPhysical
 #[cfg(test)]
 use config_apply::{ConfigTransitionPlan, PrepublicationStopOptions};
 use lifecycle_transactions::{
-    CataloguedLifecycleTarget, CataloguedStartRequest, LifecycleAttachments,
-    LifecycleTargetResolution,
+    CataloguedLifecycleTarget, CataloguedStartRequest, LifecycleTargetResolution,
 };
 pub(crate) use log_hub::InstanceLogEntry;
 #[cfg(test)]
@@ -88,15 +87,16 @@ use crate::state::StateManager;
 use anyhow::{Context, Result};
 #[cfg(test)]
 use locald_core::Clock;
-use locald_core::attachments::AttachmentStore;
 #[cfg(test)]
-use locald_core::attachments::{Attachment, AttachmentStoreSnapshot, EditorSession};
-#[cfg(test)]
-use locald_core::attachments::{AttachmentSource, ProjectFilter, ProjectSection};
+use locald_core::attachments::{
+    Attachment, AttachmentSource, AttachmentStore, AttachmentStoreSnapshot,
+};
 use locald_core::config::{LocaldConfig, ServiceConfig, TypedServiceConfig};
 use locald_core::ipc::{BootEvent, Event, LogEntry};
 #[cfg(test)]
 use locald_core::ipc::{EnsureProjectState, PublicationState};
+#[cfg(test)]
+use locald_core::project::{EditorSession, ProjectFilter, ProjectSection};
 use locald_core::registry::Registry;
 use locald_core::resolver::ServiceResolver;
 #[cfg(test)]
@@ -241,7 +241,6 @@ pub struct ProcessManager {
     watch_cleanup: WatchAndCleanup,
     publication: PublicationStore,
     publisher: PublisherRuntime,
-    attachments: LifecycleAttachments,
     availability: AvailabilityRuntime,
     health_monitor: HealthMonitor,
     factories: Vec<Arc<dyn ServiceFactory>>,
@@ -374,7 +373,6 @@ impl ProcessManager {
         notify_socket_path: PathBuf,
         state_manager: Arc<StateManager>,
         registry: Arc<Mutex<Registry>>,
-        attachments: Arc<Mutex<AttachmentStore>>,
         external_log_sender: Option<broadcast::Sender<LogEntry>>,
     ) -> Result<Self> {
         #[cfg(test)]
@@ -389,7 +387,6 @@ impl ProcessManager {
             notify_socket_path,
             state_manager,
             registry,
-            attachments,
             external_log_sender,
             availability_data_dir,
         )
@@ -399,7 +396,6 @@ impl ProcessManager {
         notify_socket_path: PathBuf,
         state_manager: Arc<StateManager>,
         registry: Arc<Mutex<Registry>>,
-        attachments: Arc<Mutex<AttachmentStore>>,
         external_log_sender: Option<broadcast::Sender<LogEntry>>,
         availability_data_dir: PathBuf,
     ) -> Result<Self> {
@@ -407,7 +403,6 @@ impl ProcessManager {
             notify_socket_path,
             state_manager,
             registry,
-            attachments,
             external_log_sender,
             availability_data_dir,
             SharedAvailabilityClock::system(),
@@ -418,7 +413,6 @@ impl ProcessManager {
         notify_socket_path: PathBuf,
         state_manager: Arc<StateManager>,
         registry: Arc<Mutex<Registry>>,
-        attachments: Arc<Mutex<AttachmentStore>>,
         external_log_sender: Option<broadcast::Sender<LogEntry>>,
         availability_data_dir: PathBuf,
         availability_clock: SharedAvailabilityClock,
@@ -464,7 +458,6 @@ impl ProcessManager {
             watch_cleanup: WatchAndCleanup::new(),
             publication,
             publisher,
-            attachments: LifecycleAttachments::new(attachments),
             availability,
             health_monitor,
             factories,

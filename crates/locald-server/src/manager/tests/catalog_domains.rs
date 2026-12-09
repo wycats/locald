@@ -860,14 +860,10 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
             .expect("record paired recovery domain claim");
 
         let state_manager = Arc::new(StateManager::with_path(directory.path().join("state.json")));
-        let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        )));
         let mut manager = ProcessManager::new(
             directory.path().join("notify.sock"),
             state_manager,
             Arc::new(Mutex::new(catalog_base.clone())),
-            attachments.clone(),
             None,
         )
         .expect("create paired recovery manager");
@@ -1146,7 +1142,6 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(paths.legacy_runtime_state.clone())),
         Arc::new(Mutex::new(catalog.clone())),
-        Arc::new(Mutex::new(legacy_attachments)),
         None,
         availability_data_dir.clone(),
     )
@@ -1162,7 +1157,7 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
         )
         .await
         .expect("prepare cold v1 availability target");
-    let attachments = manager.attachments.snapshot().await;
+    let attachments = legacy_attachments.snapshot();
     let transaction = LifecycleTransaction::new(
         LifecycleTransactionKind::LegacyV1Migration,
         effective_at,
@@ -1236,14 +1231,13 @@ async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
         dir.path().join("fresh-notify.sock"),
         Arc::new(StateManager::with_path(paths.legacy_runtime_state.clone())),
         Arc::new(Mutex::new(exact_catalog_base)),
-        Arc::new(Mutex::new(attachments)),
         None,
         availability_data_dir.clone(),
     )
     .expect("create fresh prepared cold v1 manager");
     fresh.set_host_syncer(MockHostSetWriter::noop());
     fresh
-        .recover_and_migrate_lifecycle_state()
+        .recover_and_migrate_lifecycle_state_with_legacy_attachments(Some(attachments))
         .await
         .expect("replay Prepared cold v1 transaction");
 
@@ -1316,7 +1310,7 @@ async fn migration_preserves_existing_availability_as_lifecycle_authority() {
             .expect("persist conflicting catalog pin");
     }
     {
-        let mut attachments = manager.attachments.lock().await;
+        let mut attachments = AttachmentStore::new(dir.path().join("attachments.json"));
         attachments.replace_project(
             &project_path,
             vec![
@@ -1340,6 +1334,10 @@ async fn migration_preserves_existing_availability_as_lifecycle_authority() {
             ],
             true,
         );
+        attachments
+            .save()
+            .await
+            .expect("persist conflicting legacy attachments");
     }
 
     manager
@@ -1365,7 +1363,11 @@ async fn migration_preserves_existing_availability_as_lifecycle_authority() {
             .expect("catalogued instance after migration")
             .pinned
     );
-    let attachments = manager.attachments.lock().await;
+    let mut attachments = AttachmentStore::new(dir.path().join("attachments.json"));
+    attachments
+        .load_exact()
+        .await
+        .expect("reload migrated attachments");
     assert!(attachments.attachments_for(&project_path).is_empty());
     assert!(attachments.is_stopped(&project_path));
     assert_eq!(
@@ -1396,7 +1398,6 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
     let malformed = b"{ malformed availability";
     std::fs::write(&availability_file, malformed).expect("write malformed availability");
     let catalog_before = manager.publication.registry().lock().await.clone();
-    let attachments_before = manager.attachments.snapshot().await;
 
     manager
         .recover_and_migrate_lifecycle_state()
@@ -1414,7 +1415,6 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
             .is_err()
     );
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert_eq!(manager.attachments.snapshot().await, attachments_before);
     assert_eq!(
         std::fs::read(availability_file).expect("read preserved malformed availability"),
         malformed
@@ -1428,7 +1428,8 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
     let (manager, _instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "compatibility-phase").await;
     let catalog = manager.publication.registry().lock().await.clone();
-    let attachment_base = manager.attachments.snapshot().await;
+    let mut legacy_attachments = AttachmentStore::new(dir.path().join("attachments.json"));
+    let attachment_base = legacy_attachments.snapshot();
     let mut attachment_target = attachment_base.clone();
     attachment_target.replace_project(
         &project_path,
@@ -1459,12 +1460,16 @@ async fn complete_replay_requires_the_compatibility_target_before_clear() {
 
     let publication_guard = manager.publication.lock().await;
     let error = manager
-        .apply_lifecycle_transaction_locked(&publication_guard, &replay)
+        .apply_lifecycle_transaction_with_legacy_attachments_locked(
+            &publication_guard,
+            &replay,
+            Some(&mut legacy_attachments),
+        )
         .await
         .expect_err("rolled-back compatibility state must block journal clear");
 
     assert!(format!("{error:#}").contains("compatibility target is not authoritative"));
-    assert_eq!(manager.attachments.snapshot().await, attachment_base);
+    assert_eq!(legacy_attachments.snapshot(), attachment_base);
     assert_eq!(
         manager
             .publication
@@ -1573,7 +1578,6 @@ PATH = "/usr/bin:/bin"
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(attachment_store)),
         None,
         availability_data_dir.clone(),
     )
@@ -1623,10 +1627,7 @@ PATH = "/usr/bin:/bin"
         snapshot.demands()[0].key().kind(),
         locald_core::DemandKind::ManualCli
     );
-    let attachments = manager.attachments.lock().await;
-    assert!(attachments.attachments_for(&canonical).is_empty());
-    assert!(!attachments.is_stopped(&canonical));
-    assert_eq!(attachments.snapshot().instance_owner(&canonical), None);
+    assert!(!dir.path().join("attachments.json").exists());
 }
 
 #[tokio::test]
@@ -1671,9 +1672,6 @@ async fn initial_config_publication_rejects_a_recreated_worktree() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         dir.path().join("availability-data"),
     )
@@ -1748,7 +1746,6 @@ async fn initial_config_publication_journals_catalog_with_idle_availability() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(Registry::with_path(catalog_path.clone()))),
-        Arc::new(Mutex::new(AttachmentStore::new(attachments_path.clone()))),
         None,
         availability_data_dir.clone(),
     )
@@ -1794,12 +1791,10 @@ async fn initial_config_publication_journals_catalog_with_idle_availability() {
     )
     .await
     .expect("reload exact initial catalog");
-    let attachments = AttachmentStore::new(attachments_path);
     let mut fresh = ProcessManager::new_with_availability_data_dir(
         dir.path().join("fresh-notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(attachments)),
         None,
         availability_data_dir.clone(),
     )
@@ -1837,7 +1832,6 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
         .await
         .expect("publish completed migration marker");
     let catalog_before = manager.publication.registry().lock().await.clone();
-    let attachments_before = manager.attachments.snapshot().await;
 
     manager
         .recover_and_migrate_lifecycle_state()
@@ -1857,7 +1851,6 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
     assert!(format!("{recovery_error:#}").contains("availability policy is missing"));
     assert!(format!("{recovery_error:#}").contains(&instance_id.to_string()));
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert_eq!(manager.attachments.snapshot().await, attachments_before);
     assert!(manager.services.lock().await.is_empty());
 }
 
@@ -1874,7 +1867,6 @@ async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_author
         .await
         .expect("publish completed migration marker");
     let catalog_before = manager.publication.registry().lock().await.clone();
-    let attachments_before = manager.attachments.snapshot().await;
 
     let error = manager
         .project_set_always_on(&project_path, true)
@@ -1884,7 +1876,6 @@ async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_author
     assert!(message.contains("missing availability state after lifecycle-v2 migration"));
     assert!(message.contains(&instance_id.to_string()));
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert_eq!(manager.attachments.snapshot().await, attachments_before);
     assert!(!availability_path(&availability_data_dir, instance_id).exists());
     assert!(
         manager
@@ -1957,9 +1948,6 @@ async fn registry_list_preserves_saved_entries_when_git_discovery_fails() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create registry-list manager");
@@ -2068,14 +2056,7 @@ async fn registry_pin_projects_always_on_without_pin_attachment() {
             .expect("read pin policy")
             .always_on()
     );
-    let attachments = manager.attachments.lock().await;
-    assert!(
-        !attachments
-            .attachments_for(&project_path)
-            .iter()
-            .any(|attachment| matches!(&attachment.source, AttachmentSource::Pin))
-    );
-    drop(attachments);
+    assert!(!dir.path().join("attachments.json").exists());
     let entry = manager
         .project_list(None)
         .await
@@ -2484,9 +2465,6 @@ command = "unused-by-test-factory"
         dir.path().join("notify.sock"),
         state_manager,
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         dir.path().join("availability-data"),
     )
@@ -2850,9 +2828,6 @@ PATH = "/usr/bin:/bin"
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create process manager");
@@ -3181,10 +3156,7 @@ async fn test_registry_clean_skips_persistence_when_catalog_is_unchanged() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::with_path(catalog_path.clone())));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
-    let manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("create process manager");
 
     assert_eq!(
@@ -3214,14 +3186,10 @@ async fn test_registry_clean_persists_reconciliation_without_pruning() {
     catalog.save().await.expect("persist active pinned project");
     let registry = Arc::new(Mutex::new(catalog));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry,
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -3271,14 +3239,10 @@ async fn registry_clean_preserves_claim_and_controller_when_stop_fails() {
 
     let registry = Arc::new(Mutex::new(catalog));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry.clone(),
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -3356,7 +3320,6 @@ command = "sleep 30"
     .expect("write registration config");
 
     let availability_data_dir = dir.path().join("availability-data");
-    let attachments_path = dir.path().join("attachments.json");
     let blocked_availability_instances = availability_data_dir.join("instances");
 
     let registry = Arc::new(Mutex::new(Registry::with_path(
@@ -3366,7 +3329,6 @@ command = "sleep 30"
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(attachments_path))),
         None,
         availability_data_dir.clone(),
     )
@@ -3450,17 +3412,8 @@ async fn test_catalog_persistence_failure_prevents_service_mutation() {
     let catalog_path = dir.path().join("catalog.json");
     std::fs::create_dir(&catalog_path).expect("create blocking catalog directory");
     let registry = Arc::new(Mutex::new(Registry::with_path(catalog_path)));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
-    let mut manager = ProcessManager::new(
-        notify_path,
-        state_manager,
-        registry.clone(),
-        attachments,
-        None,
-    )
-    .expect("create process manager");
+    let mut manager = ProcessManager::new(notify_path, state_manager, registry.clone(), None)
+        .expect("create process manager");
     manager.set_host_syncer(MockHostSetWriter::noop());
 
     let project_path = dir.path().join("project");
@@ -3498,9 +3451,6 @@ async fn invalid_service_name_fails_before_catalog_and_domain_publication() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create process manager");
@@ -3604,14 +3554,10 @@ PATH = "/usr/bin:/bin"
 
     let registry = Arc::new(Mutex::new(catalog));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry.clone(),
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -3784,14 +3730,10 @@ domain = "reload.localhost"
 
     let registry = Arc::new(Mutex::new(catalog));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry.clone(),
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -3918,9 +3860,6 @@ async fn removing_unresolved_legacy_project_retires_only_instances_without_survi
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create unresolved removal manager");
@@ -4051,14 +3990,8 @@ async fn test_catalog_persistence_failure_restores_attachments_on_remove() {
         .expect("persist original attachments");
     let attachments = Arc::new(Mutex::new(attachment_store));
 
-    let mut manager = ProcessManager::new(
-        notify_path,
-        state_manager,
-        registry.clone(),
-        attachments.clone(),
-        None,
-    )
-    .expect("create process manager");
+    let mut manager = ProcessManager::new(notify_path, state_manager, registry.clone(), None)
+        .expect("create process manager");
     manager.set_host_syncer(MockHostSetWriter::noop());
 
     manager
@@ -4264,9 +4197,6 @@ async fn prepublication_plan_reuses_runtime_for_alias_only_domain_changes() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(Registry::default())),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create process manager");
@@ -4353,10 +4283,7 @@ async fn exact_index_drives_status_inspection_routing_and_hosts() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
-    let mut manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let mut manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("create process manager");
     let calls = Arc::new(StdMutex::new(Vec::new()));
     manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
@@ -4411,11 +4338,8 @@ async fn test_resolve_service_by_domain_uses_the_exact_index_owner() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
 
-    let manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
     let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
@@ -4472,9 +4396,6 @@ async fn test_resolve_service_by_domain_uses_one_label_wildcard_owner() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(Registry::default())),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create process manager");
@@ -4546,11 +4467,8 @@ async fn test_resolve_service_by_domain_uses_only_a_running_owner_port() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
 
-    let manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
     let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
@@ -4613,11 +4531,8 @@ async fn test_resolve_service_by_domain_preserves_building_state() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
 
-    let manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
     let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
@@ -4676,11 +4591,8 @@ async fn test_resolve_service_by_domain_returns_stopped() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
 
-    let manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
     let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
@@ -4721,11 +4633,8 @@ async fn test_resolve_service_by_domain_preserves_legacy_ownership() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
 
-    let manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("create process manager");
     install_legacy_test_claim(&manager, "legacy.localhost");
 
@@ -4746,11 +4655,8 @@ async fn test_resolve_service_by_domain_requires_loaded_service_context() {
     let notify_path = dir.path().join("notify.sock");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
 
-    let manager = ProcessManager::new(notify_path, state_manager, registry, attachments, None)
+    let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("create process manager");
     install_test_claim(&manager, "restored.localhost", "restored:web");
 

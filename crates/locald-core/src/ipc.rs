@@ -1,9 +1,8 @@
-use crate::attachments::{
-    AttachmentSource, EditorSession, ProjectFilter, ProjectListEntry, ProjectStatusInfo,
-};
+use crate::attachments::AttachmentSource;
 use crate::availability::{AvailabilityReason, DemandKey, ProjectLifecycleState};
 use crate::config::{ServiceConfig, TypedServiceConfig};
 use crate::identity::ProjectInstanceId;
+use crate::project::{EditorSession, ProjectFilter, ProjectListEntry, ProjectStatusInfo};
 use crate::state::{HealthSource, HealthStatus, ServiceState};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -861,8 +860,9 @@ mod tests {
         AGENT_ADAPTER_PROTOCOL_VERSION, AgentConversationKey, AgentProjectRegistration,
         AgentProjectStatus, AgentServiceStatus, AgentWorkspaceContext,
     };
-    use crate::attachments::{AttachmentSource, EditorSession};
+    use crate::attachments::AttachmentSource;
     use crate::availability::{AvailabilityReason, DemandKey, ProjectLifecycleState};
+    use crate::project::EditorSession;
     use crate::state::{HealthStatus, ServiceState};
     use std::path::PathBuf;
 

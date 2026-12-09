@@ -1653,7 +1653,6 @@ impl ProcessManager {
         // readers observe `shutting_down` before entering the admitted scope.
         let availability_shutdown_guard = self.availability.transition_gate().write().await;
         drop(availability_shutdown_guard);
-        let _attachment_transition_guard = self.attachments.lock_transition().await;
         // Availability convergence deliberately avoids the global runtime
         // projection lock so unrelated projects can stop independently. Drain
         // every coordinator that existed when shutdown began before taking the

@@ -330,9 +330,6 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         root.join("notify.sock"),
         Arc::new(StateManager::with_path(root.join("state.json"))),
         Arc::new(Mutex::new(Registry::with_path(root.join("catalog.json")))),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            root.join("attachments.json"),
-        ))),
         None,
         root.join("availability-data"),
         SharedAvailabilityClock::new(clock.clone()),
