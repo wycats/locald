@@ -3,6 +3,7 @@ use super::availability_runtime::{
     AvailabilityRuntimeIdentity, AvailabilityStartSuperseded,
 };
 use super::lifecycle_transactions::{CataloguedLifecycleTarget, ProjectReadProjection};
+use super::service_projection::format_routed_domain_url;
 use super::{
     PROXY_READINESS_TIMEOUT, ProcessManager, SERVICE_READINESS_TIMEOUT, ServiceStatusListSnapshot,
     domain_target_remains_compatible,
@@ -559,11 +560,7 @@ impl ProcessManager {
             }
             let routed_url = if status.url.is_some() {
                 status.domain.as_ref().map(|domain| {
-                    if advertised_https_port == 443 {
-                        format!("https://{domain}")
-                    } else {
-                        format!("https://{domain}:{advertised_https_port}")
-                    }
+                    format_routed_domain_url(domain, (None, Some(advertised_https_port)))
                 })
             } else {
                 None

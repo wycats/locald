@@ -23,8 +23,33 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, OwnedRwLockReadGuard};
 use tracing::{error, info, warn};
+
+enum ReadinessStepOutcome {
+    Ready,
+    Pending,
+    Failed(String),
+    TimedOut {
+        requirement_description: String,
+        runtime_status: ServiceState,
+        controller_health: HealthStatus,
+        last_status: HealthStatus,
+        last_source: HealthSource,
+        retryable_runtime: bool,
+        readiness_changed: bool,
+    },
+}
+
+struct SelectedServiceTransition {
+    key: ServiceKey,
+    instance_id: ProjectInstanceId,
+    path: PathBuf,
+    // Drop in reverse acquisition order (runtime_projection -> transition -> availability).
+    _runtime_projection_guard: OwnedRwLockReadGuard<()>,
+    _transition_guard: OwnedMutexGuard<()>,
+    _availability_guard: OwnedMutexGuard<()>,
+}
 
 /// Owns the live service table, controller generation counter, ownership
 /// persistence boundary, and recovery snapshot state.
@@ -532,6 +557,150 @@ impl ProcessManager {
             .await
     }
 
+    async fn evaluate_service_readiness(
+        &self,
+        key: &ServiceKey,
+        name: &str,
+        instance_id: ProjectInstanceId,
+        at_deadline: bool,
+    ) -> Result<ReadinessStepOutcome> {
+        let (controller, controller_generation, requirement) = {
+            let services = self.services.lock().await;
+            let service = services
+                .get(key)
+                .with_context(|| format!("service `{name}` disappeared during readiness"))?;
+            anyhow::ensure!(
+                service.instance_id == instance_id,
+                "service `{name}` changed project instances during readiness"
+            );
+            let requirement =
+                ReadinessRequirement::for_service(&service.service_config, service.sticky_port)
+                    .with_context(|| {
+                        format!("service `{name}` has an invalid readiness contract")
+                    })?;
+            let controller = match &service.runtime_state {
+                ServiceRuntime::Controller(controller) => controller.clone(),
+                ServiceRuntime::None => {
+                    if at_deadline {
+                        anyhow::bail!("service `{name}` has no runtime at its readiness deadline");
+                    }
+                    anyhow::bail!("service `{name}` has no runtime during readiness");
+                }
+            };
+            (controller, service.controller_generation, requirement)
+        };
+        let (state, owned_process_id, has_process_identity) = {
+            let controller = controller.lock().await;
+            (
+                controller.read_state().await,
+                controller.owned_process_id(),
+                controller.process_identity().is_some(),
+            )
+        };
+        let mut services = self.services.lock().await;
+        let service = services
+            .get_mut(key)
+            .with_context(|| format!("service `{name}` disappeared during readiness"))?;
+        anyhow::ensure!(
+            service.instance_id == instance_id,
+            "service `{name}` changed project instances during readiness"
+        );
+        anyhow::ensure!(
+            service.controller_generation == controller_generation
+                && matches!(
+                    &service.runtime_state,
+                    ServiceRuntime::Controller(current) if Arc::ptr_eq(current, &controller)
+                ),
+            "service `{name}` changed controllers during readiness"
+        );
+        let current_requirement =
+            ReadinessRequirement::for_service(&service.service_config, service.sticky_port)
+                .with_context(|| format!("service `{name}` has an invalid readiness contract"))?;
+        anyhow::ensure!(
+            current_requirement == requirement,
+            "service `{name}` changed its readiness contract during readiness"
+        );
+
+        let mark_ready = |service: &mut Service| {
+            service.pending_port_guard = None;
+            if service.health_status != HealthStatus::Healthy {
+                service.health_status = HealthStatus::Healthy;
+                service.health_source = HealthSource::Explicit;
+                Self::advance_service_projection(service);
+            }
+        };
+
+        if !at_deadline {
+            if state.status == ServiceState::Stopped {
+                return Ok(ReadinessStepOutcome::Failed(format!(
+                    "runtime stopped before satisfying {}; last readiness was {} ({})",
+                    requirement.description(),
+                    service.health_status,
+                    service.health_source
+                )));
+            }
+            if Self::readiness_requires_controller_health(&requirement)
+                && state.health_status == HealthStatus::Unhealthy
+            {
+                return Ok(ReadinessStepOutcome::Failed(format!(
+                    "controller reported unhealthy before satisfying {}",
+                    requirement.description()
+                )));
+            }
+            let controller_ready = Self::readiness_is_satisfied(
+                &requirement,
+                service.health_status,
+                state.status,
+                state.health_status,
+                owned_process_id,
+            );
+            if controller_ready {
+                mark_ready(service);
+                return Ok(ReadinessStepOutcome::Ready);
+            }
+            return Ok(ReadinessStepOutcome::Pending);
+        }
+
+        let has_durable_process_ownership =
+            !Self::requires_durable_process_ownership(&service.service_config)
+                || (owned_process_id.is_some() && has_process_identity);
+        let last_status = service.health_status;
+        let last_source = service.health_source;
+        let ready = state.status != ServiceState::Stopped
+            && Self::readiness_is_satisfied(
+                &requirement,
+                service.health_status,
+                state.status,
+                state.health_status,
+                owned_process_id,
+            );
+        if ready {
+            mark_ready(service);
+            return Ok(ReadinessStepOutcome::Ready);
+        }
+        let retryable_runtime = state.status != ServiceState::Stopped
+            && (!Self::readiness_requires_controller_health(&requirement)
+                || state.health_status != HealthStatus::Unhealthy)
+            && has_durable_process_ownership;
+        let readiness_changed = !retryable_runtime
+            && (service.health_status != HealthStatus::Unhealthy
+                || service.health_source != requirement.health_source());
+        if readiness_changed {
+            service.health_status = HealthStatus::Unhealthy;
+            service.health_source = requirement.health_source();
+            Self::advance_service_projection(service);
+        }
+        Ok(ReadinessStepOutcome::TimedOut {
+            requirement_description: requirement.description(),
+            runtime_status: state.status,
+            controller_health: state.health_status,
+            last_status,
+            last_source,
+            retryable_runtime,
+            readiness_changed,
+        })
+    }
+
     pub(super) async fn wait_for_health_with_timeout(
         &self,
         name: &str,
@@ -553,237 +722,58 @@ impl ProcessManager {
             }
             self.availability_allows_inflight_transition(instance_id)
                 .await?;
-            let (controller, controller_generation, requirement) = {
-                let services = self.services.lock().await;
-                let service = services
-                    .get(&key)
-                    .with_context(|| format!("service `{name}` disappeared during readiness"))?;
-                anyhow::ensure!(
-                    service.instance_id == instance_id,
-                    "service `{name}` changed project instances during readiness"
-                );
-                let requirement =
-                    ReadinessRequirement::for_service(&service.service_config, service.sticky_port)
-                        .with_context(|| {
-                            format!("service `{name}` has an invalid readiness contract")
-                        })?;
-                let controller = match &service.runtime_state {
-                    ServiceRuntime::Controller(controller) => controller.clone(),
-                    ServiceRuntime::None => {
-                        anyhow::bail!("service `{name}` has no runtime during readiness")
-                    }
-                };
-                (controller, service.controller_generation, requirement)
-            };
-            let (state, owned_process_id) = {
-                let controller = controller.lock().await;
-                (controller.read_state().await, controller.owned_process_id())
-            };
-            let observation = {
-                let mut services = self.services.lock().await;
-                let service = services
-                    .get_mut(&key)
-                    .with_context(|| format!("service `{name}` disappeared during readiness"))?;
-                anyhow::ensure!(
-                    service.instance_id == instance_id,
-                    "service `{name}` changed project instances during readiness"
-                );
-                anyhow::ensure!(
-                    service.controller_generation == controller_generation
-                        && matches!(
-                            &service.runtime_state,
-                            ServiceRuntime::Controller(current) if Arc::ptr_eq(current, &controller)
-                        ),
-                    "service `{name}` changed controllers during readiness"
-                );
-                let current_requirement =
-                    ReadinessRequirement::for_service(&service.service_config, service.sticky_port)
-                        .with_context(|| {
-                            format!("service `{name}` has an invalid readiness contract")
-                        })?;
-                anyhow::ensure!(
-                    current_requirement == requirement,
-                    "service `{name}` changed its readiness contract during readiness"
-                );
-
-                if state.status == ServiceState::Stopped {
-                    Some(Err(format!(
-                        "runtime stopped before satisfying {}; last readiness was {} ({})",
-                        requirement.description(),
-                        service.health_status,
-                        service.health_source
-                    )))
-                } else if Self::readiness_requires_controller_health(&requirement)
-                    && state.health_status == HealthStatus::Unhealthy
-                {
-                    Some(Err(format!(
-                        "controller reported unhealthy before satisfying {}",
-                        requirement.description()
-                    )))
-                } else {
-                    let controller_ready = Self::readiness_is_satisfied(
-                        &requirement,
-                        service.health_status,
-                        state.status,
-                        state.health_status,
-                        owned_process_id,
-                    );
-                    if controller_ready {
-                        service.pending_port_guard = None;
-                        if service.health_status != HealthStatus::Healthy {
-                            service.health_status = HealthStatus::Healthy;
-                            service.health_source = HealthSource::Explicit;
-                            Self::advance_service_projection(service);
-                        }
-                        Some(Ok(()))
-                    } else {
-                        None
-                    }
-                }
-            };
-
-            match observation {
-                Some(Ok(())) => {
+            match self
+                .evaluate_service_readiness(&key, name, instance_id, false)
+                .await?
+            {
+                ReadinessStepOutcome::Ready => {
                     self.broadcast_service_update(&key).await;
                     return Ok(());
                 }
-                Some(Err(reason)) => {
+                ReadinessStepOutcome::Failed(reason) => {
                     self.mark_readiness_failed(name, instance_id).await?;
                     anyhow::bail!("service `{name}` failed readiness: {reason}");
                 }
-                None => {}
+                ReadinessStepOutcome::Pending | ReadinessStepOutcome::TimedOut { .. } => {}
             }
 
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {
-                    let (controller, controller_generation, requirement) = {
-                        let services = self.services.lock().await;
-                        let service = services
-                            .get(&key)
-                            .with_context(|| format!("service `{name}` disappeared during readiness"))?;
-                        anyhow::ensure!(
-                            service.instance_id == instance_id,
-                            "service `{name}` changed project instances during readiness"
-                        );
-                        let requirement = ReadinessRequirement::for_service(
-                            &service.service_config,
-                            service.sticky_port,
-                        )
-                        .with_context(|| format!("service `{name}` has an invalid readiness contract"))?;
-                        let controller = match &service.runtime_state {
-                            ServiceRuntime::Controller(controller) => controller.clone(),
-                            ServiceRuntime::None => {
-                                anyhow::bail!("service `{name}` has no runtime at its readiness deadline")
-                            }
-                        };
-                        (controller, service.controller_generation, requirement)
-                    };
-                    let (state, owned_process_id, has_process_identity) = {
-                        let controller = controller.lock().await;
-                        (
-                            controller.read_state().await,
-                            controller.owned_process_id(),
-                            controller.process_identity().is_some(),
-                        )
-                    };
-                    let (
-                        ready,
-                        retryable_runtime,
-                        last_status,
-                        last_source,
-                        readiness_changed,
-                    ) = {
-                        let mut services = self.services.lock().await;
-                        let service = services
-                            .get_mut(&key)
-                            .with_context(|| format!("service `{name}` disappeared during readiness"))?;
-                        anyhow::ensure!(
-                            service.instance_id == instance_id,
-                            "service `{name}` changed project instances during readiness"
-                        );
-                        anyhow::ensure!(
-                            service.controller_generation == controller_generation
-                                && matches!(
-                                    &service.runtime_state,
-                                    ServiceRuntime::Controller(current) if Arc::ptr_eq(current, &controller)
-                                ),
-                            "service `{name}` changed controllers during readiness"
-                        );
-                        let current_requirement = ReadinessRequirement::for_service(
-                            &service.service_config,
-                            service.sticky_port,
-                        )
-                        .with_context(|| format!("service `{name}` has an invalid readiness contract"))?;
-                        anyhow::ensure!(
-                            current_requirement == requirement,
-                            "service `{name}` changed its readiness contract during readiness"
-                        );
-                        let has_durable_process_ownership =
-                            !Self::requires_durable_process_ownership(&service.service_config)
-                                || (owned_process_id.is_some() && has_process_identity);
-                        let last_status = service.health_status;
-                        let last_source = service.health_source;
-                        let ready = state.status != ServiceState::Stopped
-                            && Self::readiness_is_satisfied(
-                            &requirement,
-                            service.health_status,
-                            state.status,
-                            state.health_status,
-                            owned_process_id,
-                        );
-                        let retryable_runtime = !ready
-                            && state.status != ServiceState::Stopped
-                            && (!Self::readiness_requires_controller_health(&requirement)
-                                || state.health_status != HealthStatus::Unhealthy)
-                            && has_durable_process_ownership;
-                        if ready {
-                            service.pending_port_guard = None;
-                            if service.health_status != HealthStatus::Healthy {
-                                service.health_status = HealthStatus::Healthy;
-                                service.health_source = HealthSource::Explicit;
-                                Self::advance_service_projection(service);
-                            }
+                    match self
+                        .evaluate_service_readiness(&key, name, instance_id, true)
+                        .await?
+                    {
+                        ReadinessStepOutcome::Ready => {
+                            self.broadcast_service_update(&key).await;
+                            return Ok(());
                         }
-                        let readiness_changed = !ready
-                            && !retryable_runtime
-                            && (service.health_status != HealthStatus::Unhealthy
-                                || service.health_source != requirement.health_source());
-                        if readiness_changed {
-                            service.health_status = HealthStatus::Unhealthy;
-                            service.health_source = requirement.health_source();
-                            Self::advance_service_projection(service);
-                        }
-                        (
-                            ready,
-                            retryable_runtime,
+                        ReadinessStepOutcome::TimedOut {
+                            requirement_description,
+                            runtime_status,
+                            controller_health,
                             last_status,
                             last_source,
+                            retryable_runtime,
                             readiness_changed,
-                        )
-                    };
-                    if ready {
-                        self.broadcast_service_update(&key).await;
-                        return Ok(());
-                    }
-                    let (runtime_status, controller_health) = (state.status, state.health_status);
-                    self.persist_state_checked().await?;
-                    if readiness_changed {
-                        self.broadcast_service_update(&key).await;
-                    }
-                    anyhow::bail!(
-                        "service `{name}` timed out after {}s waiting for {}; last runtime was {} with controller health {}, last readiness was {} ({}), and the owned runtime {}",
-                        readiness_timeout.as_secs(),
-                        requirement.description(),
-                        runtime_status,
-                        controller_health,
-                        last_status,
-                        last_source,
-                        if retryable_runtime {
-                            "remains in progress"
-                        } else {
-                            "requires replacement"
+                        } => {
+                            self.persist_state_checked().await?;
+                            if readiness_changed {
+                                self.broadcast_service_update(&key).await;
+                            }
+                            anyhow::bail!(
+                                "service `{name}` timed out after {}s waiting for {requirement_description}; last runtime was {runtime_status} with controller health {controller_health}, last readiness was {last_status} ({last_source}), and the owned runtime {}",
+                                readiness_timeout.as_secs(),
+                                if retryable_runtime {
+                                    "remains in progress"
+                                } else {
+                                    "requires replacement"
+                                }
+                            );
                         }
-                    );
+                        ReadinessStepOutcome::Pending | ReadinessStepOutcome::Failed(_) => {
+                            unreachable!("deadline readiness evaluation only returns Ready or TimedOut")
+                        }
+                    }
                 }
                 () = tokio::time::sleep(SERVICE_READINESS_POLL_INTERVAL) => {}
             }
@@ -1055,33 +1045,58 @@ impl ProcessManager {
         self.stop_selected_service(Some(instance_id), name).await
     }
 
+    async fn lock_selected_service_transition(
+        &self,
+        instance_id: Option<ProjectInstanceId>,
+        name: &str,
+        operation: &str,
+    ) -> Result<Option<SelectedServiceTransition>> {
+        loop {
+            let Some(key) = self.resolve_selected_service_key(instance_id, name).await? else {
+                self.reject_published_service_operation(instance_id, name, operation)
+                    .await?;
+                return Ok(None);
+            };
+            let instance_id = key.instance();
+            let coordinator = self.availability.coordinator(instance_id).await;
+            let availability_guard = coordinator.runtime.clone().lock_owned().await;
+            let Some((path, transition_guard, runtime_projection_guard)) =
+                self.lock_service_runtime_transition(&key).await
+            else {
+                return Ok(None);
+            };
+            if self.get_service_path_by_key(&key).await.is_none() {
+                continue;
+            }
+            return Ok(Some(SelectedServiceTransition {
+                key,
+                instance_id,
+                path,
+                _runtime_projection_guard: runtime_projection_guard,
+                _transition_guard: transition_guard,
+                _availability_guard: availability_guard,
+            }));
+        }
+    }
+
     pub(super) async fn stop_selected_service(
         &self,
         instance_id: Option<ProjectInstanceId>,
         name: &str,
     ) -> Result<()> {
-        loop {
-            let Some(key) = self.resolve_selected_service_key(instance_id, name).await? else {
-                self.reject_published_service_operation(instance_id, name, "stop")
-                    .await?;
-                return Ok(());
-            };
-            let instance_id = key.instance();
-            let coordinator = self.availability.coordinator(instance_id).await;
-            let _availability_guard = coordinator.runtime.lock().await;
-            let Some((path, _transition_guard, _runtime_projection_guard)) =
-                self.lock_service_runtime_transition(&key).await
-            else {
-                return Ok(());
-            };
-            if self.get_service_path_by_key(&key).await.is_none() {
-                continue;
-            }
-            self.ensure_accepting_lifecycle_requests()?;
-            self.stop_service_locked(&key, &path).await?;
-            self.availability.suppress_service_stop(key).await;
+        let Some(selected) = self
+            .lock_selected_service_transition(instance_id, name, "stop")
+            .await?
+        else {
             return Ok(());
-        }
+        };
+        self.ensure_accepting_lifecycle_requests()?;
+        self.stop_service_locked(&selected.key, &selected.path)
+            .await?;
+        self.availability
+            .suppress_service_stop(selected.key.clone())
+            .await;
+        Ok(())
     }
 
     /// Starts one explicitly selected service while preserving independent
@@ -1112,48 +1127,36 @@ impl ProcessManager {
         instance_id: Option<ProjectInstanceId>,
         name: &str,
     ) -> Result<()> {
-        loop {
-            let Some(key) = self.resolve_selected_service_key(instance_id, name).await? else {
-                self.reject_published_service_operation(instance_id, name, "start")
-                    .await?;
-                return Err(ServiceNotFoundError.into());
-            };
-            let instance_id = key.instance();
-            let coordinator = self.availability.coordinator(instance_id).await;
-            let _availability_guard = coordinator.runtime.lock().await;
-            let Some((path, _transition_guard, _runtime_projection_guard)) =
-                self.lock_service_runtime_transition(&key).await
-            else {
-                return Err(ServiceNotFoundError.into());
-            };
-            if self.get_service_path_by_key(&key).await.is_none() {
-                continue;
+        let Some(selected) = self
+            .lock_selected_service_transition(instance_id, name, "start")
+            .await?
+        else {
+            return Err(ServiceNotFoundError.into());
+        };
+        self.ensure_accepting_lifecycle_requests()?;
+        let durability_error = self
+            .ensure_service_start_availability_locked(selected.instance_id)
+            .await?;
+        self.drafts.set_terminal(&selected.path, None).await?;
+        self.watch_config(selected.path.clone()).await;
+        let start = self
+            .apply_config_locked(
+                selected.path.clone(),
+                None,
+                false,
+                Some(ConfigIdentityExpectation::Existing(selected.instance_id)),
+                ConfigApplyOptions::foreground(true, Some(name)),
+            )
+            .await
+            .map(|_| ());
+        let start = match start {
+            Ok(()) => {
+                self.finish_explicit_runtime_recovery_if_ready(selected.instance_id)
+                    .await
             }
-            self.ensure_accepting_lifecycle_requests()?;
-            let durability_error = self
-                .ensure_service_start_availability_locked(instance_id)
-                .await?;
-            self.drafts.set_terminal(&path, None).await?;
-            self.watch_config(path.clone()).await;
-            let start = self
-                .apply_config_locked(
-                    path,
-                    None,
-                    false,
-                    Some(ConfigIdentityExpectation::Existing(instance_id)),
-                    ConfigApplyOptions::foreground(true, Some(name)),
-                )
-                .await
-                .map(|_| ());
-            let start = match start {
-                Ok(()) => {
-                    self.finish_explicit_runtime_recovery_if_ready(instance_id)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            return AvailabilityRuntime::surface_availability_durability(start, durability_error);
-        }
+            Err(error) => Err(error),
+        };
+        AvailabilityRuntime::surface_availability_durability(start, durability_error)
     }
 
     pub(super) async fn stop_service_locked(
@@ -1375,50 +1378,40 @@ impl ProcessManager {
         instance_id: Option<ProjectInstanceId>,
         name: &str,
     ) -> Result<()> {
-        loop {
-            let Some(key) = self.resolve_selected_service_key(instance_id, name).await? else {
-                self.reject_published_service_operation(instance_id, name, "restart")
-                    .await?;
-                return Err(ServiceNotFoundError.into());
-            };
-            let instance_id = key.instance();
-            let coordinator = self.availability.coordinator(instance_id).await;
-            let _availability_guard = coordinator.runtime.lock().await;
-            let Some((path, _transition_guard, _runtime_projection_guard)) =
-                self.lock_service_runtime_transition(&key).await
-            else {
-                return Err(ServiceNotFoundError.into());
-            };
-            if self.get_service_path_by_key(&key).await.is_none() {
-                continue;
-            }
-            let admitted_config = self
-                .services
-                .lock()
-                .await
-                .get(&key)
-                .map(|service| service.config.clone())
-                .context("selected service lost its admitted configuration during restart")?;
-            self.ensure_accepting_lifecycle_requests()?;
-            self.availability_authorizes_start(instance_id).await?;
-            self.stop_service_locked(&key, &path).await?;
-            self.availability.clear_service_stop_suppression(&key).await;
-            self.drafts.set_terminal(&path, None).await?;
-            self.watch_config(path.clone()).await;
-            self.apply_config_locked(
-                path,
-                None,
-                false,
-                Some(ConfigIdentityExpectation::Existing(instance_id)),
-                ConfigApplyOptions::foreground(true, None)
-                    .preserving_projection_for(&admitted_config),
-            )
+        let Some(selected) = self
+            .lock_selected_service_transition(instance_id, name, "restart")
+            .await?
+        else {
+            return Err(ServiceNotFoundError.into());
+        };
+        let admitted_config = self
+            .services
+            .lock()
             .await
-            .map(|_| ())?;
-            return self
-                .finish_explicit_runtime_recovery_if_ready(instance_id)
-                .await;
-        }
+            .get(&selected.key)
+            .map(|service| service.config.clone())
+            .context("selected service lost its admitted configuration during restart")?;
+        self.ensure_accepting_lifecycle_requests()?;
+        self.availability_authorizes_start(selected.instance_id)
+            .await?;
+        self.stop_service_locked(&selected.key, &selected.path)
+            .await?;
+        self.availability
+            .clear_service_stop_suppression(&selected.key)
+            .await;
+        self.drafts.set_terminal(&selected.path, None).await?;
+        self.watch_config(selected.path.clone()).await;
+        self.apply_config_locked(
+            selected.path.clone(),
+            None,
+            false,
+            Some(ConfigIdentityExpectation::Existing(selected.instance_id)),
+            ConfigApplyOptions::foreground(true, None).preserving_projection_for(&admitted_config),
+        )
+        .await
+        .map(|_| ())?;
+        self.finish_explicit_runtime_recovery_if_ready(selected.instance_id)
+            .await
     }
 
     pub async fn restart_project(&self, project_path: &Path) -> Result<()> {
@@ -1547,36 +1540,28 @@ impl ProcessManager {
     ) -> Result<()> {
         info!("Resetting service {}", name);
 
-        let Some(key) = self.resolve_selected_service_key(instance_id, name).await? else {
-            self.reject_published_service_operation(instance_id, name, "reset")
-                .await?;
-            anyhow::bail!("Service {name} not found");
-        };
-        let instance_id = key.instance();
-        let coordinator = self.availability.coordinator(instance_id).await;
-        let _availability_guard = coordinator.runtime.lock().await;
-        let Some((path, _transition_guard, _runtime_projection_guard)) =
-            self.lock_service_runtime_transition(&key).await
+        let Some(selected) = self
+            .lock_selected_service_transition(instance_id, name, "reset")
+            .await?
         else {
             anyhow::bail!("Service {name} not found");
         };
-        anyhow::ensure!(
-            self.get_service_path_by_key(&key).await.is_some(),
-            "service `{name}` changed project instance during reset"
-        );
+        let key = &selected.key;
+        let instance_id = selected.instance_id;
+        let path = &selected.path;
         self.ensure_accepting_lifecycle_requests()?;
         self.availability_authorizes_start(instance_id).await?;
 
         let reset_data_dirs = {
             let services = self.services.lock().await;
-            let Some(service) = services.get(&key) else {
+            let Some(service) = services.get(key) else {
                 anyhow::bail!("Service {name} not found");
             };
             if matches!(
                 &service.service_config,
                 ServiceConfig::Typed(TypedServiceConfig::Postgres(_))
             ) {
-                let display_name = Self::service_display_name(&key, service);
+                let display_name = Self::service_display_name(key, service);
                 let legacy_candidate_count = services
                     .iter()
                     .filter(|(candidate_key, candidate)| {
@@ -1587,10 +1572,10 @@ impl ProcessManager {
                     })
                     .count();
                 Self::postgres_reset_data_dirs_for_paths(
-                    &key,
+                    key,
                     &display_name,
                     legacy_candidate_count,
-                    Self::postgres_data_dir(&key),
+                    Self::postgres_data_dir(key),
                     crate::service::postgres::legacy_data_dir(&display_name),
                 )?
             } else {
@@ -1599,17 +1584,17 @@ impl ProcessManager {
         };
 
         // 1. Stop the service
-        self.stop_service_locked(&key, &path).await?;
-        self.availability.clear_service_stop_suppression(&key).await;
+        self.stop_service_locked(key, path).await?;
+        self.availability.clear_service_stop_suppression(key).await;
 
         // Clear sticky port on reset
         {
             let mut services = self.services.lock().await;
-            if let Some(service) = services.get_mut(&key) {
+            if let Some(service) = services.get_mut(key) {
                 service.sticky_port = None;
             }
         }
-        self.remove_listener_runtime(&key).await;
+        self.remove_listener_runtime(key).await;
 
         // 2. Wipe data (if applicable). An exact, unambiguous reset also
         // retires the pre-instance Postgres directory so the namespaced
@@ -1633,7 +1618,7 @@ impl ProcessManager {
         // 3. Restart while retaining the same project transition boundary.
         self.watch_config(path.clone()).await;
         self.apply_config_locked(
-            path,
+            path.clone(),
             None,
             false,
             Some(ConfigIdentityExpectation::Existing(instance_id)),

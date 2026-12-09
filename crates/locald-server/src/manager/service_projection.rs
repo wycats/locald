@@ -18,6 +18,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use tracing::warn;
 
+pub(super) fn format_routed_domain_url(
+    domain: &str,
+    proxy_ports: (Option<u16>, Option<u16>),
+) -> String {
+    let (proxy_http, proxy_https) = proxy_ports;
+    if let Some(port) = proxy_https {
+        if port == 443 {
+            format!("https://{domain}")
+        } else {
+            format!("https://{domain}:{port}")
+        }
+    } else if let Some(port) = proxy_http {
+        if port == 80 {
+            format!("http://{domain}")
+        } else {
+            format!("http://{domain}:{port}")
+        }
+    } else {
+        format!("https://{domain}")
+    }
+}
+
 pub(super) fn domain_target_remains_compatible(
     index: &DomainIndex,
     domain: &DomainName,
@@ -138,22 +160,7 @@ impl ProcessManager {
         let url = if matches!(service_type, ServiceType::Postgres | ServiceType::Worker) {
             None
         } else if let Some(domain) = domain.as_ref() {
-            let (proxy_http, proxy_https) = proxy_ports;
-            if let Some(port) = proxy_https {
-                if port == 443 {
-                    Some(format!("https://{domain}"))
-                } else {
-                    Some(format!("https://{domain}:{port}"))
-                }
-            } else if let Some(port) = proxy_http {
-                if port == 80 {
-                    Some(format!("http://{domain}"))
-                } else {
-                    Some(format!("http://{domain}:{port}"))
-                }
-            } else {
-                Some(format!("https://{domain}"))
-            }
+            Some(format_routed_domain_url(domain, proxy_ports))
         } else if status == locald_core::state::ServiceState::Running {
             port.map(|port| format!("http://localhost:{port}"))
         } else {
@@ -1334,25 +1341,7 @@ impl ProcessManager {
         let url = if status == locald_core::state::ServiceState::Running && port.is_some() {
             domain.as_ref().map_or_else(
                 || port.map(|p| format!("http://localhost:{p}")),
-                |d| {
-                    let (proxy_http, proxy_https) = proxy_ports;
-                    if let Some(p) = proxy_https {
-                        if p == 443 {
-                            Some(format!("https://{d}"))
-                        } else {
-                            Some(format!("https://{d}:{p}"))
-                        }
-                    } else if let Some(p) = proxy_http {
-                        if p == 80 {
-                            Some(format!("http://{d}"))
-                        } else {
-                            Some(format!("http://{d}:{p}"))
-                        }
-                    } else {
-                        // Default to HTTPS (implied port 443)
-                        Some(format!("https://{d}"))
-                    }
-                },
+                |d| Some(format_routed_domain_url(d, proxy_ports)),
             )
         } else {
             None

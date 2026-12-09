@@ -13,6 +13,7 @@ mod publication_store;
 mod publisher_runtime;
 mod runtime_recovery;
 mod service_projection;
+mod service_reconcile;
 mod service_runtime;
 #[cfg(test)]
 mod test_hooks;
@@ -28,8 +29,6 @@ use availability_runtime::{
     AvailabilityRuntime, PendingInitialAvailabilityGuard, SharedAvailabilityClock,
 };
 use config_apply::{ConfigApplyOptions, ConfigIdentityExpectation, ConfigPhysicalIdentity};
-#[cfg(test)]
-use config_apply::{ConfigTransitionPlan, PrepublicationStopOptions};
 use lifecycle_transactions::{CataloguedLifecycleTarget, LifecycleTargetResolution};
 pub(crate) use log_hub::InstanceLogEntry;
 #[cfg(test)]
@@ -46,6 +45,8 @@ use publisher_runtime::{
     PublisherBeginRequest, ServiceListenerRuntime,
 };
 use service_projection::{ServiceStatusListSnapshot, domain_target_remains_compatible};
+#[cfg(test)]
+use service_reconcile::{ConfigTransitionPlan, PrepublicationStopOptions};
 use service_runtime::ServiceTable;
 #[cfg(test)]
 use test_hooks::{ConfigPublicationHook, HookPoint, TestCounter, TestHooks};
