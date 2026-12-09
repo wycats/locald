@@ -71,8 +71,7 @@ use crate::health::HealthMonitor;
 use crate::health::ReadinessRequirement;
 #[cfg(test)]
 use crate::lifecycle_migration::{
-    availability_demand_for_attachment_source, manual_cli_session_demand,
-    plan_project_lifecycle_migration,
+    availability_demand_for_attachment_source, plan_project_lifecycle_migration,
 };
 #[cfg(test)]
 use crate::lifecycle_transaction::{
@@ -89,11 +88,11 @@ use crate::state::StateManager;
 use anyhow::{Context, Result};
 #[cfg(test)]
 use locald_core::Clock;
+use locald_core::attachments::AttachmentStore;
 #[cfg(test)]
 use locald_core::attachments::{Attachment, AttachmentStoreSnapshot, EditorSession};
 #[cfg(test)]
 use locald_core::attachments::{AttachmentSource, ProjectFilter, ProjectSection};
-use locald_core::attachments::{AttachmentStore, ManualCliSession};
 use locald_core::config::{LocaldConfig, ServiceConfig, TypedServiceConfig};
 use locald_core::ipc::{BootEvent, Event, LogEntry};
 #[cfg(test)]
@@ -884,18 +883,7 @@ impl ProcessManager {
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
         verbose: bool,
     ) -> Result<()> {
-        self.start_with_manual_cli_session(path, event_tx, verbose, None)
-            .await
-    }
-
-    pub async fn start_with_manual_cli_session(
-        &self,
-        path: PathBuf,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        manual_cli_session: Option<ManualCliSession>,
-    ) -> Result<()> {
-        self.start_with_request_provenance(path, event_tx, verbose, manual_cli_session, None, None)
+        self.start_with_request_provenance(path, event_tx, verbose, None, None)
             .await
     }
 
@@ -904,7 +892,6 @@ impl ProcessManager {
         path: PathBuf,
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
         verbose: bool,
-        manual_cli_session: Option<ManualCliSession>,
         legacy_cli_peer_pid: Option<u32>,
         trusted_launch_path: Option<String>,
     ) -> Result<()> {
@@ -912,7 +899,6 @@ impl ProcessManager {
             path,
             event_tx,
             verbose,
-            manual_cli_session,
             legacy_cli_peer_pid,
             trusted_launch_path,
         )
@@ -924,7 +910,6 @@ impl ProcessManager {
         path: PathBuf,
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
         verbose: bool,
-        manual_cli_session: Option<ManualCliSession>,
         legacy_cli_peer_pid: Option<u32>,
         trusted_launch_path: Option<String>,
     ) -> Result<()> {
@@ -939,7 +924,6 @@ impl ProcessManager {
                         CataloguedStartRequest {
                             event_tx,
                             verbose,
-                            manual_cli_session,
                             legacy_cli_peer_pid,
                             trusted_launch_path,
                         },
@@ -966,7 +950,6 @@ impl ProcessManager {
                 CataloguedStartRequest {
                     event_tx,
                     verbose,
-                    manual_cli_session,
                     legacy_cli_peer_pid,
                     trusted_launch_path,
                 },

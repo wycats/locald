@@ -3,7 +3,7 @@ use crate::agent_context::AgentWorkspaceResolutionError;
 use crate::container::ContainerManager;
 use crate::manager::{InstanceLogEntry, ProcessManager};
 use anyhow::{Context, Result};
-use locald_core::attachments::{AttachmentSource, EditorSession, ManualCliSession};
+use locald_core::attachments::{AttachmentSource, EditorSession};
 use locald_core::config::LocaldConfig;
 use locald_core::ipc::{DaemonIdentity, EnsureProjectResult, LogEntry, MAX_IPC_REQUEST_BYTES};
 use locald_core::{AgentWorkspaceContext, DemandKey, IpcRequest, IpcResponse, ProjectInstanceId};
@@ -395,16 +395,6 @@ fn agent_operation_error(operation: &str, error: &anyhow::Error) -> IpcResponse 
     ))
 }
 
-fn validate_manual_cli_session(stream: &UnixStream, session: ManualCliSession) -> Result<()> {
-    let peer_pid = authenticated_peer_pid(stream)?;
-    anyhow::ensure!(
-        session.pid() == peer_pid,
-        "Manual CLI session PID {} does not match kernel-authenticated IPC peer PID {peer_pid}",
-        session.pid()
-    );
-    Ok(())
-}
-
 fn project_logs_resolution_error(path: &Path, error: &anyhow::Error) -> String {
     format!(
         "project-scoped logs are unavailable for `{}`: {error:#}; run `locald up` from that project first, or run `locald logs` outside a locald project to inspect all daemon logs",
@@ -462,10 +452,6 @@ fn authenticate_process_bound_attachment_source(
         AttachmentSource::CLI { .. } => Ok(AttachmentSource::CLI {
             pid: authenticated_peer_pid(stream)?,
         }),
-        AttachmentSource::ManualCLI(session) => {
-            validate_manual_cli_session(stream, session)?;
-            Ok(AttachmentSource::ManualCLI(session))
-        }
         source @ (AttachmentSource::Editor { .. }
         | AttachmentSource::Runtime
         | AttachmentSource::Pin) => Ok(source),
@@ -729,29 +715,18 @@ async fn handle_connection(
         project_path,
         verbose,
         launch_path,
-        manual_cli_session,
     } = request
     {
-        let legacy_cli_peer_pid = if let Some(session) = manual_cli_session {
-            if let Err(error) = validate_manual_cli_session(&stream, session) {
-                let mut bytes = serde_json::to_vec(&IpcResponse::Error(format!("{error:#}")))?;
-                bytes.push(b'\n');
-                stream.write_all(&bytes).await?;
-                return Ok(());
-            }
-            None
-        } else {
-            match authenticated_peer_pid(&stream) {
-                Ok(peer_pid) => Some(peer_pid),
-                Err(error) => {
-                    tracing::debug!(
-                        "Legacy Start request has no authenticated peer PID for attachment pairing: {error:#}"
-                    );
-                    None
-                }
+        let legacy_cli_peer_pid = match authenticated_peer_pid(&stream) {
+            Ok(peer_pid) => Some(peer_pid),
+            Err(error) => {
+                tracing::debug!(
+                    "Legacy Start request has no authenticated peer PID for attachment pairing: {error:#}"
+                );
+                None
             }
         };
-        if launch_path.is_some() && manual_cli_session.is_none() && legacy_cli_peer_pid.is_none() {
+        if launch_path.is_some() && legacy_cli_peer_pid.is_none() {
             let mut bytes = serde_json::to_vec(&IpcResponse::Error(
                 "trusted launch PATH requires kernel-authenticated local IPC peer credentials"
                     .to_owned(),
@@ -769,7 +744,6 @@ async fn handle_connection(
                     project_path,
                     Some(tx),
                     verbose,
-                    manual_cli_session,
                     legacy_cli_peer_pid,
                     launch_path,
                 )
@@ -900,24 +874,16 @@ async fn handle_connection(
             project_path,
             source,
             standalone,
-        } => {
-            if matches!(source, AttachmentSource::ManualCLI(_)) {
-                IpcResponse::Error(
-                    "ManualCLI owners are created only by their paired Start request".to_owned(),
-                )
-            } else {
-                match authenticate_process_bound_attachment_source(&stream, source) {
-                    Ok(source) => match manager
-                        .project_attach_from_ipc(project_path, source, standalone)
-                        .await
-                    {
-                        Ok(()) => IpcResponse::Ok,
-                        Err(e) => IpcResponse::Error(e.to_string()),
-                    },
-                    Err(error) => IpcResponse::Error(format!("{error:#}")),
-                }
-            }
-        }
+        } => match authenticate_process_bound_attachment_source(&stream, source) {
+            Ok(source) => match manager
+                .project_attach_from_ipc(project_path, source, standalone)
+                .await
+            {
+                Ok(()) => IpcResponse::Ok,
+                Err(e) => IpcResponse::Error(e.to_string()),
+            },
+            Err(error) => IpcResponse::Error(format!("{error:#}")),
+        },
         IpcRequest::ProjectDetach {
             project_path,
             source,
@@ -1295,22 +1261,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_cli_session_rejects_a_spoofed_pid() {
-        let (_client, server) = UnixStream::pair().expect("create connected IPC pair");
-        let peer_pid = authenticated_peer_pid(&server).expect("authenticate IPC peer PID");
-        let session = ManualCliSession::new(different_pid(peer_pid));
-
-        let error = validate_manual_cli_session(&server, session)
-            .expect_err("spoofed Manual CLI PID must be rejected");
-
-        assert!(
-            error
-                .to_string()
-                .contains("does not match kernel-authenticated IPC peer PID")
-        );
-    }
-
-    #[tokio::test]
     async fn cli_attachment_uses_the_authenticated_peer_pid() {
         let (_client, server) = UnixStream::pair().expect("create connected IPC pair");
         let peer_pid = authenticated_peer_pid(&server).expect("authenticate IPC peer PID");
@@ -1491,7 +1441,6 @@ mod tests {
             project_path: "/tmp/project".into(),
             verbose: false,
             launch_path: Some("x".repeat(8192)),
-            manual_cli_session: None,
         };
         let request_bytes = serde_json::to_vec(&request).expect("encode large request");
         assert!(request_bytes.len() > 4096);

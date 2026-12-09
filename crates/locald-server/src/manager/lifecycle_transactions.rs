@@ -5,8 +5,7 @@ use super::publication_store::{
 };
 use super::{ProcessManager, SERVICE_READINESS_TIMEOUT};
 use crate::lifecycle_migration::{
-    availability_demand_for_attachment_source, manual_cli_session_demand,
-    plan_project_lifecycle_migration,
+    availability_demand_for_attachment_source, plan_project_lifecycle_migration,
 };
 use crate::lifecycle_transaction::{
     AttachmentTransactionImages, CatalogTransactionImages, LegacyV1File, LifecycleTransaction,
@@ -15,7 +14,7 @@ use crate::lifecycle_transaction::{
 use anyhow::{Context, Result};
 use locald_core::attachments::{
     Attachment, AttachmentCompatibilityEvidence, AttachmentSource, AttachmentStore,
-    AttachmentStoreSnapshot, EditorSession, ManualCliSession, ProjectSection,
+    AttachmentStoreSnapshot, EditorSession, ProjectSection,
 };
 use locald_core::ipc::{BootEvent, EnsureProjectResult};
 use locald_core::registry::Registry;
@@ -131,7 +130,6 @@ impl LifecycleTargetResolution {
 pub(super) struct CataloguedStartRequest {
     pub(super) event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
     pub(super) verbose: bool,
-    pub(super) manual_cli_session: Option<ManualCliSession>,
     pub(super) legacy_cli_peer_pid: Option<u32>,
     pub(super) trusted_launch_path: Option<String>,
 }
@@ -568,9 +566,7 @@ impl ProcessManager {
             .into_iter()
             .filter_map(|attachment| match &attachment.source {
                 AttachmentSource::Pin => availability.always_on().then_some(Ok(attachment)),
-                AttachmentSource::Editor { .. }
-                | AttachmentSource::CLI { .. }
-                | AttachmentSource::ManualCLI(_) => {
+                AttachmentSource::Editor { .. } | AttachmentSource::CLI { .. } => {
                     match availability_demand_for_attachment_source(&attachment.source) {
                         Ok(Some(key)) if demand_keys.contains(&key) => Some(Ok(attachment)),
                         Ok(_) => None,
@@ -708,31 +704,6 @@ impl ProcessManager {
                     Err(error) => Some(Err(error)),
                 },
             )
-            .collect::<std::result::Result<_, _>>()
-            .map_err(Into::into)
-    }
-
-    pub(super) fn removed_manual_cli_demands(
-        base: &AttachmentStoreSnapshot,
-        target: &AttachmentStoreSnapshot,
-        project_paths: &BTreeSet<PathBuf>,
-    ) -> Result<BTreeSet<DemandKey>> {
-        project_paths
-            .iter()
-            .flat_map(|path| {
-                let retained = target.project(path).attachments;
-                base.project(path)
-                    .attachments
-                    .into_iter()
-                    .filter(move |attachment| !retained.contains(attachment))
-            })
-            .filter_map(|attachment| match &attachment.source {
-                AttachmentSource::ManualCLI(session) => Some(manual_cli_session_demand(session)),
-                AttachmentSource::Editor { .. }
-                | AttachmentSource::CLI { .. }
-                | AttachmentSource::Runtime
-                | AttachmentSource::Pin => None,
-            })
             .collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
     }
@@ -893,10 +864,6 @@ impl ProcessManager {
             !matches!(&source, AttachmentSource::Runtime),
             "Runtime attachment evidence is accepted only from persisted legacy state"
         );
-        anyhow::ensure!(
-            !matches!(&source, AttachmentSource::ManualCLI(_)),
-            "Manual CLI owners are published atomically by their paired Start request"
-        );
         if matches!(&source, AttachmentSource::Pin) {
             self.registry_set_always_on(&project_path, true).await?;
             return Ok(None);
@@ -1024,21 +991,9 @@ impl ProcessManager {
             &lifecycle_paths,
             include_deferred,
         )?;
-        let removed_manual_cli_demands = Self::removed_manual_cli_demands(
-            &attachment_base,
-            &attachment_target,
-            &lifecycle_paths,
-        )?;
         let mut batch = AvailabilityBatch::new(effective_at);
         for removed in before_demands.difference(&after_demands) {
             batch.push(AvailabilityBatchOperation::ReleaseDemand(removed.clone()));
-        }
-        for demand in removed_manual_cli_demands {
-            // Opportunistic stale-owner reaping must retire both halves of a
-            // paired Manual CLI session before the new attachment is
-            // published. The process demand appears in the generic delta;
-            // the session-owned Manual demand is provenance-specific.
-            batch.push(AvailabilityBatchOperation::ReleaseDemand(demand));
         }
         if renews_existing_owner && activity == AttachmentDemandActivity::Compatibility {
             // Legacy ProjectAttach is also used automatically after VS Code
@@ -1210,11 +1165,6 @@ impl ProcessManager {
             }
             (base, candidate.snapshot(), stop_unresolved_legacy)
         };
-        let removed_manual_cli_demands = Self::removed_manual_cli_demands(
-            &attachment_base,
-            &attachment_target,
-            &lifecycle_paths,
-        )?;
         let (before_demands, after_demands) = if let Some(target) = &target {
             (
                 Self::attachment_demands_for_target(
@@ -1236,14 +1186,6 @@ impl ProcessManager {
         let mut batch = AvailabilityBatch::new(effective_at);
         for removed in before_demands.difference(&after_demands) {
             batch.push(AvailabilityBatchOperation::ReleaseDemand(removed.clone()));
-        }
-        if expected_instance.is_some() {
-            for demand in removed_manual_cli_demands {
-                // Exact and bulk detach release only the Manual sessions
-                // removed by this attachment transaction. Singleton Manual
-                // policy from ForceStart or Runtime migration is independent.
-                batch.push(AvailabilityBatchOperation::ReleaseDemand(demand));
-            }
         }
         let transaction = if let Some(target) = target {
             self.prepare_project_lifecycle_transaction(
@@ -1360,15 +1302,11 @@ impl ProcessManager {
                     if matches!(
                         item.attachment.source,
                         AttachmentSource::CLI { .. }
-                            | AttachmentSource::ManualCLI(_)
                             | AttachmentSource::Editor { pid: Some(_), .. }
                     ) && let Some(demand) =
                         availability_demand_for_attachment_source(&item.attachment.source)?
                     {
                         renewed_demands.insert(demand);
-                        if let AttachmentSource::ManualCLI(session) = &item.attachment.source {
-                            renewed_demands.insert(manual_cli_session_demand(session)?);
-                        }
                     }
                 }
                 let projection = candidate.project(&evidence.project_path);
@@ -1404,19 +1342,9 @@ impl ProcessManager {
         } else {
             (BTreeSet::new(), BTreeSet::new())
         };
-        let removed_manual_cli_demands = Self::removed_manual_cli_demands(
-            &attachment_base,
-            &attachment_target,
-            &lifecycle_paths,
-        )?;
         let mut batch = AvailabilityBatch::new(effective_at);
         for removed in before_demands.difference(&after_demands) {
             batch.push(AvailabilityBatchOperation::ReleaseDemand(removed.clone()));
-        }
-        if expected_instance.is_some() {
-            for demand in removed_manual_cli_demands {
-                batch.push(AvailabilityBatchOperation::ReleaseDemand(demand));
-            }
         }
         let live_demands = renewed_demands
             .intersection(&after_demands)
@@ -2142,12 +2070,6 @@ impl ProcessManager {
                 .into_iter()
                 .map(|mut attachment| {
                     match attachment.source {
-                        AttachmentSource::ManualCLI(session) => {
-                            // The retry-stable session UUID is daemon-owned lifecycle
-                            // provenance. Compatibility status keeps the safe owner
-                            // category and process label without publishing that ID.
-                            attachment.source = AttachmentSource::CLI { pid: session.pid() };
-                        }
                         AttachmentSource::Editor { name, .. } => {
                             // Window IDs and extension-host PIDs are private
                             // adapter provenance. Availability status already
@@ -2328,7 +2250,6 @@ impl ProcessManager {
         let CataloguedStartRequest {
             event_tx,
             verbose,
-            manual_cli_session,
             legacy_cli_peer_pid,
             trusted_launch_path,
         } = request;
@@ -2394,73 +2315,41 @@ impl ProcessManager {
                 }
                 continue;
             }
-            let mut compatibility = attachment_target.project(path);
-            if let Some(session) = manual_cli_session {
-                let source = session.attachment_source();
-                compatibility
-                    .attachments
-                    .retain(|attachment| attachment.source != source);
-            }
+            let compatibility = attachment_target.project(path);
             attachment_target.replace_project(path, compatibility.attachments, false);
         }
-        let legacy_cli_demand = if manual_cli_session.is_none() {
-            legacy_cli_peer_pid
-                .and_then(|peer_pid| {
-                    lifecycle_paths
-                        .iter()
-                        .filter(|path| {
-                            Self::attachment_path_is_owned_by_target(
-                                &attachment_base,
-                                &target,
-                                path,
-                            ) || include_deferred
+        let legacy_cli_demand = legacy_cli_peer_pid
+            .and_then(|peer_pid| {
+                lifecycle_paths
+                    .iter()
+                    .filter(|path| {
+                        Self::attachment_path_is_owned_by_target(&attachment_base, &target, path)
+                            || include_deferred
                                 && Self::attachment_path_can_initialize_target(
                                     &attachment_base,
                                     &target,
                                     path,
                                 )
-                        })
-                        .flat_map(|path| attachment_base.project(path).attachments)
-                        .find_map(|attachment| match attachment.source {
-                            AttachmentSource::CLI { pid } if pid == peer_pid => {
-                                Some(AttachmentSource::CLI { pid })
-                            }
-                            AttachmentSource::Editor { .. }
-                            | AttachmentSource::CLI { .. }
-                            | AttachmentSource::ManualCLI(_)
-                            | AttachmentSource::Runtime
-                            | AttachmentSource::Pin => None,
-                        })
-                })
-                .map(|source| availability_demand_for_attachment_source(&source))
-                .transpose()?
-                .flatten()
-        } else {
-            None
-        };
+                    })
+                    .flat_map(|path| attachment_base.project(path).attachments)
+                    .find_map(|attachment| match attachment.source {
+                        AttachmentSource::CLI { pid } if pid == peer_pid => {
+                            Some(AttachmentSource::CLI { pid })
+                        }
+                        AttachmentSource::Editor { .. }
+                        | AttachmentSource::CLI { .. }
+                        | AttachmentSource::Runtime
+                        | AttachmentSource::Pin => None,
+                    })
+            })
+            .map(|source| availability_demand_for_attachment_source(&source))
+            .transpose()?
+            .flatten();
         let mut batch = AvailabilityBatch::new(effective_at);
         if let Some(path) = trusted_launch_path {
             batch.push(AvailabilityBatchOperation::SetTrustedLaunchPath(Some(path)));
         }
-        if let Some(session) = manual_cli_session {
-            let source = session.attachment_source();
-            let mut compatibility = attachment_target.project(&requested_path).attachments;
-            compatibility.retain(|attachment| attachment.source != source);
-            compatibility.push(Attachment {
-                project_path: requested_path.clone(),
-                source: source.clone(),
-                created_at: effective_at,
-            });
-            attachment_target.replace_project(&requested_path, compatibility, false);
-            attachment_target.set_instance_owner(&requested_path, instance_id);
-            batch.push(AvailabilityBatchOperation::EnsureDemand(
-                manual_cli_session_demand(&session)?,
-            ));
-            batch.push(AvailabilityBatchOperation::EnsureDemand(
-                availability_demand_for_attachment_source(&source)?
-                    .context("Manual CLI session must have a process-bound demand")?,
-            ));
-        } else if let Some(demand) = legacy_cli_demand {
+        if let Some(demand) = legacy_cli_demand {
             // A pre-session CLI already published its process attachment on a
             // preceding connection. Kernel peer provenance lets this streamed
             // Start renew that exact owner instead of creating an ownerless
@@ -2592,9 +2481,7 @@ mod tests {
             let has_active_session = sources.iter().any(|s| {
                 matches!(
                     s,
-                    AttachmentSource::Editor { .. }
-                        | AttachmentSource::CLI { .. }
-                        | AttachmentSource::ManualCLI(_)
+                    AttachmentSource::Editor { .. } | AttachmentSource::CLI { .. }
                 )
             });
             let has_pin = sources.iter().any(|s| matches!(s, AttachmentSource::Pin));

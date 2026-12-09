@@ -894,7 +894,6 @@ async fn explicit_cli_start_persists_replaces_and_reuses_trusted_path_on_reload(
             project_path.clone(),
             None,
             false,
-            None,
             Some(std::process::id()),
             Some(first_path.clone()),
         )
@@ -965,7 +964,6 @@ TOKEN = "reloaded"
             project_path,
             None,
             false,
-            None,
             Some(std::process::id()),
             Some(replacement_path.clone()),
         )

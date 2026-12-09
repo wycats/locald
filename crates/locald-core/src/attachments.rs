@@ -16,40 +16,6 @@ use crate::{MANUAL_DEMAND_TTL, ProjectInstanceId, VSCODE_DEMAND_TTL};
 const LEGACY_EDITOR_MIGRATION_TTL: Duration = Duration::from_mins(30);
 const MAX_EDITOR_WINDOW_ID_BYTES: usize = 256;
 
-/// Retry-stable identity for one log-following `locald up` session.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ManualCliSession {
-    pid: u32,
-    #[schemars(with = "String")]
-    id: Uuid,
-}
-
-impl ManualCliSession {
-    #[must_use]
-    pub fn new(pid: u32) -> Self {
-        Self {
-            pid,
-            id: Uuid::new_v4(),
-        }
-    }
-
-    #[must_use]
-    pub const fn pid(self) -> u32 {
-        self.pid
-    }
-
-    #[must_use]
-    pub const fn id(self) -> Uuid {
-        self.id
-    }
-
-    #[must_use]
-    pub const fn attachment_source(self) -> AttachmentSource {
-        AttachmentSource::ManualCLI(self)
-    }
-}
-
 /// One trusted host-editor session presented to the daemon adapter.
 ///
 /// The daemon validates the host process against the kernel-authenticated IPC
@@ -142,13 +108,6 @@ pub enum AttachmentSource {
     CLI {
         pid: u32,
     },
-    /// Process owner paired with the `Start` request that acquired the
-    /// semantic Manual CLI demand for a log-following `locald up` session.
-    ///
-    /// Unlike a generic legacy CLI attachment, detaching this exact owner may
-    /// release that Manual demand. Keeping the provenance in durable
-    /// compatibility state makes the behavior stable across daemon restarts.
-    ManualCLI(ManualCliSession),
     /// Parked quiet-up hold retained for the availability-store migration.
     ///
     /// It is preserved as legacy evidence and does not count as a current live
@@ -1122,7 +1081,7 @@ impl AttachmentStore {
             "Runtime" | "Pin" if source.is_object() => {
                 *source = serde_json::Value::String(variant.clone());
             }
-            "Editor" | "CLI" | "ManualCLI" | "Runtime" | "Pin" => {}
+            "Editor" | "CLI" | "Runtime" | "Pin" => {}
             _ => return None,
         }
 
@@ -1166,7 +1125,6 @@ impl AttachmentStore {
             AttachmentSource::CLI { pid } | AttachmentSource::Editor { pid: Some(pid), .. } => {
                 pid_alive(pid)
             }
-            AttachmentSource::ManualCLI(session) => pid_alive(session.pid()),
             AttachmentSource::Editor { pid: None, .. } => now
                 .duration_since(attachment.created_at)
                 .map_or(true, |age| age < VSCODE_DEMAND_TTL),
@@ -2809,22 +2767,6 @@ mod tests {
 
         assert_eq!(decoded.project_path, attachment.project_path);
         assert_eq!(decoded.source, attachment.source);
-    }
-
-    #[test]
-    fn manual_cli_session_provenance_round_trips() {
-        let dir = tempdir().unwrap();
-        let session = ManualCliSession::new(42);
-        let attachment = Attachment {
-            project_path: dir.path().join("project"),
-            source: session.attachment_source(),
-            created_at: UNIX_EPOCH + Duration::from_secs(10),
-        };
-
-        let json = serde_json::to_string(&attachment).unwrap();
-        let decoded: Attachment = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(decoded, attachment);
     }
 
     #[test]

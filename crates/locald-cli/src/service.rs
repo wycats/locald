@@ -43,14 +43,34 @@ fn save_config(path: &std::path::Path, config: &LocaldConfig) -> Result<()> {
 
 fn start_project() -> Result<()> {
     let cwd = std::env::current_dir()?;
-    crate::client::stream_boot_events(&locald_core::IpcRequest::Start {
+    let request = locald_core::IpcRequest::EnsureProject {
         project_path: cwd,
+        demand: locald_core::DemandKey::manual_cli(),
         verbose: false,
         launch_path: Some(crate::utils::trusted_launch_path()?),
-        manual_cli_session: None,
-    })?;
-    println!("Project started successfully.");
-    Ok(())
+    };
+    match crate::client::send_request(&request)? {
+        locald_core::IpcResponse::ProjectEnsured(_) => {
+            println!("Project started successfully.");
+            Ok(())
+        }
+        locald_core::IpcResponse::ProjectEnsureSuperseded(result) => {
+            let project = result
+                .project_name
+                .as_deref()
+                .unwrap_or_else(|| result.project_path.to_str().unwrap_or("project"));
+            anyhow::bail!(
+                "{project} did not become Ready because its availability is now {}.",
+                result.state
+            );
+        }
+        locald_core::IpcResponse::Error(message) => {
+            anyhow::bail!("{message}");
+        }
+        response => {
+            anyhow::bail!("Unexpected response: {response:?}");
+        }
+    }
 }
 
 pub fn add_exec(command: String, name: Option<String>, port: Option<u16>) -> Result<()> {

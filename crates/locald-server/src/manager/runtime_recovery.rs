@@ -4,9 +4,7 @@
 //! blocks every affected instance and never authorizes signalling by PID alone.
 
 use super::{ProcessManager, RuntimeRestorePlan};
-use crate::lifecycle_migration::{
-    availability_demand_for_attachment_source, manual_cli_session_demand,
-};
+use crate::lifecycle_migration::availability_demand_for_attachment_source;
 use crate::lifecycle_transaction::{
     AttachmentTransactionImages, CatalogTransactionImages, LifecycleTransaction,
     LifecycleTransactionKind,
@@ -177,16 +175,12 @@ impl ProcessManager {
                     && matches!(
                         item.attachment.source,
                         AttachmentSource::CLI { .. }
-                            | AttachmentSource::ManualCLI(_)
                             | AttachmentSource::Editor { pid: Some(_), .. }
                     )
                     && let Some(demand) =
                         availability_demand_for_attachment_source(&item.attachment.source)?
                 {
                     live_demands.insert(demand);
-                    if let AttachmentSource::ManualCLI(session) = &item.attachment.source {
-                        live_demands.insert(manual_cli_session_demand(session)?);
-                    }
                 }
             }
         }
