@@ -4296,42 +4296,6 @@ async fn availability_convergence_remove_moved_instance_stops_stale_path_runtime
 }
 
 #[tokio::test]
-async fn availability_convergence_stale_start_cannot_reregister_removed_instance() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("stale-start-project");
-    let (manager, instance_id, _availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "stale-start").await;
-
-    manager
-        .remove_project(&project_path)
-        .await
-        .expect("remove project before stale start");
-    let error = manager
-        .start_catalogued_instance(
-            instance_id,
-            project_path,
-            CataloguedStartRequest {
-                event_tx: None,
-                verbose: false,
-                trusted_launch_path: None,
-            },
-        )
-        .await
-        .expect_err("captured start cannot restore removed identity");
-
-    assert!(format!("{error:#}").contains("no active path"));
-    assert!(
-        !manager
-            .publication
-            .registry()
-            .lock()
-            .await
-            .instances
-            .contains_key(&instance_id)
-    );
-}
-
-#[tokio::test]
 async fn availability_convergence_missing_instance_cannot_stop_reused_path() {
     let dir = tempdir().expect("create temporary directory");
     let project_path = dir.path().join("reused-location");

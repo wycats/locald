@@ -30,9 +30,7 @@ use availability_runtime::{
 use config_apply::{ConfigApplyOptions, ConfigIdentityExpectation, ConfigPhysicalIdentity};
 #[cfg(test)]
 use config_apply::{ConfigTransitionPlan, PrepublicationStopOptions};
-use lifecycle_transactions::{
-    CataloguedLifecycleTarget, CataloguedStartRequest, LifecycleTargetResolution,
-};
+use lifecycle_transactions::{CataloguedLifecycleTarget, LifecycleTargetResolution};
 pub(crate) use log_hub::InstanceLogEntry;
 #[cfg(test)]
 use log_hub::LogBuffer;
@@ -898,50 +896,11 @@ impl ProcessManager {
         verbose: bool,
         trusted_launch_path: Option<String>,
     ) -> Result<()> {
-        self.ensure_accepting_lifecycle_requests()?;
-        let path = Self::canonicalize_path(&path);
-        let expected_initial = match self.resolve_lifecycle_target(&path).await? {
-            LifecycleTargetResolution::Catalogued(target) => {
-                return self
-                    .start_catalogued_instance(
-                        target.instance_id,
-                        path,
-                        CataloguedStartRequest {
-                            event_tx,
-                            verbose,
-                            trusted_launch_path,
-                        },
-                    )
-                    .await;
-            }
-            LifecycleTargetResolution::UnregisteredPhysical { instance_id } => {
-                ConfigPhysicalIdentity::Git(instance_id)
-            }
-            LifecycleTargetResolution::UnresolvedLegacy => ConfigPhysicalIdentity::NonGit,
-            LifecycleTargetResolution::Ambiguous => anyhow::bail!(
-                "project start cannot resolve `{}` because it matches multiple catalogued project instances",
-                path.display()
-            ),
-        };
-
-        let (instance_id, pending) = self
-            .start_runtime(path.clone(), None, false, expected_initial)
-            .await?;
-        let result = self
-            .start_catalogued_instance(
-                instance_id,
-                path,
-                CataloguedStartRequest {
-                    event_tx,
-                    verbose,
-                    trusted_launch_path,
-                },
-            )
-            .await;
-        drop(pending);
-        result
+        self.ensure_project_for_start(path, trusted_launch_path, event_tx, verbose)
+            .await
     }
 
+    #[cfg(test)]
     async fn start_runtime(
         &self,
         path: PathBuf,

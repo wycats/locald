@@ -1186,14 +1186,20 @@ async fn direct_always_on_disable_publishes_during_prepare() {
             .is_none()
     );
     assert!(
-        !manager
-            .publication
-            .registry()
-            .lock()
+        !availability
+            .snapshot()
             .await
-            .instances
-            .get(&instance_id)
-            .expect("directly unpinned project remains catalogued")
+            .expect("reload direct unpin availability")
+            .always_on()
+    );
+    assert!(
+        !manager
+            .registry_list()
+            .await
+            .expect("list directly unpinned project")
+            .into_iter()
+            .find(|entry| entry.path == ProcessManager::canonicalize_path(&project_path))
+            .expect("directly unpinned project remains listed")
             .pinned
     );
 }
@@ -1296,14 +1302,20 @@ async fn registry_unpin_publishes_always_on_disable_during_prepare() {
             .is_none()
     );
     assert!(
-        !manager
-            .publication
-            .registry()
-            .lock()
+        !availability
+            .snapshot()
             .await
-            .instances
-            .get(&instance_id)
-            .expect("registry-unpinned project remains catalogued")
+            .expect("reload registry unpin availability")
+            .always_on()
+    );
+    assert!(
+        !manager
+            .registry_list()
+            .await
+            .expect("list registry-unpinned project")
+            .into_iter()
+            .find(|entry| entry.path == ProcessManager::canonicalize_path(&project_path))
+            .expect("registry-unpinned project remains listed")
             .pinned
     );
 }
