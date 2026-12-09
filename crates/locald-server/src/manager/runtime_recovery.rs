@@ -4,14 +4,9 @@
 //! blocks every affected instance and never authorizes signalling by PID alone.
 
 use super::{ProcessManager, RuntimeRestorePlan};
-use crate::lifecycle_migration::availability_demand_for_attachment_source;
-use crate::lifecycle_transaction::{
-    CatalogTransactionImages, LifecycleTransaction, LifecycleTransactionKind,
-};
 use anyhow::Result;
-use locald_core::attachments::AttachmentSource;
 use locald_core::state::{PersistedProcessIdentity, PersistedServiceState};
-use locald_core::{AvailabilityBatch, ProjectInstanceId, Registry, ServiceKey};
+use locald_core::{ProjectInstanceId, Registry, ServiceKey};
 use nix::sys::signal::Signal;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -146,63 +141,6 @@ fn classified_groups(
 }
 
 impl ProcessManager {
-    /// Renew already-owned live process demands after this project's checkout
-    /// and policy have been verified, before its first availability sweep.
-    /// Revalidation retains Pause and never introduces a new availability owner.
-    pub(super) async fn revalidate_previous_attachment_owners(
-        &self,
-        instance: ProjectInstanceId,
-    ) -> Result<()> {
-        self.ensure_accepting_lifecycle_requests()?;
-        let _attachments = self.attachments.lock_transition().await;
-        let publication = self.publication.lock().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_lifecycle_publication_available()?;
-        let catalog = self.publication.registry().lock().await.clone();
-        anyhow::ensure!(
-            catalog.instances.contains_key(&instance),
-            "project was removed during attachment revalidation"
-        );
-        let effective_at = self.availability.now();
-        let snapshot = self.attachments.snapshot().await;
-        let mut live_demands = BTreeSet::new();
-        for evidence in
-            snapshot.owned_compatibility_evidence_at(instance, effective_at, Self::legacy_pid_alive)
-        {
-            for item in evidence.attachments {
-                if item.alive
-                    && matches!(
-                        item.attachment.source,
-                        AttachmentSource::CLI { .. }
-                            | AttachmentSource::Editor { pid: Some(_), .. }
-                    )
-                    && let Some(demand) =
-                        availability_demand_for_attachment_source(&item.attachment.source)?
-                {
-                    live_demands.insert(demand);
-                }
-            }
-        }
-        if live_demands.is_empty() {
-            return Ok(());
-        }
-        let mut batch = AvailabilityBatch::new(effective_at);
-        for operation in Self::live_owner_renewal_operations(&live_demands) {
-            batch.push(operation);
-        }
-        let mut availability = self.availability.load(instance).await?;
-        let prepared = availability.prepare_batch(&batch).await?;
-        let transaction = LifecycleTransaction::new(
-            LifecycleTransactionKind::LifecycleMutation,
-            effective_at,
-            Some(CatalogTransactionImages::new(catalog.clone(), catalog)?),
-            vec![prepared],
-            None,
-        )?;
-        self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
-            .await
-    }
-
     /// Decode the previous ownership ledger before admitting any replacement.
     /// No process or checkout is inspected, signalled, or awaited here.
     pub(crate) async fn prepare_previous_runtime_recovery(&self) -> Result<RuntimeRestorePlan> {
@@ -778,7 +716,6 @@ mod tests {
     use locald_core::{AvailabilityStore, ProjectDiscovery};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::time::SystemTime;
 
     fn register(catalog: &mut Registry, path: &Path) -> ProjectInstanceId {
         catalog
@@ -1030,41 +967,6 @@ mod tests {
                 .await
                 .is_err()
         );
-    }
-
-    #[tokio::test]
-    async fn maintenance_retains_pending_and_unowned_attachment_evidence() {
-        let directory = tempfile::tempdir().unwrap();
-        let (manager, ids) = manager(directory.path(), &["pending"]);
-        manager.mark_catalog_projects_unverified().await;
-        let pending_path = directory.path().join("pending");
-        let unowned_path = directory.path().join("unowned");
-        {
-            let mut attachments = manager.attachments.lock().await;
-            for path in [&pending_path, &unowned_path] {
-                attachments.replace_project(
-                    path,
-                    vec![locald_core::attachments::Attachment {
-                        project_path: path.clone(),
-                        source: AttachmentSource::CLI {
-                            pid: std::process::id(),
-                        },
-                        created_at: SystemTime::now(),
-                    }],
-                    true,
-                );
-            }
-            attachments.set_instance_owner(&pending_path, ids[0]);
-        }
-        let before = manager.attachments.snapshot().await;
-        manager.reconcile_legacy_attachment_owners().await.unwrap();
-        assert!(
-            manager
-                .reconcile_legacy_attachment_owners_for_instances(&HashSet::from([ids[0]]))
-                .await
-                .is_empty()
-        );
-        assert_eq!(manager.attachments.snapshot().await, before);
     }
 
     #[tokio::test]

@@ -407,10 +407,6 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     assert!(!replacement_registry_entry.pinned);
 
     manager
-        .reconcile_legacy_attachment_project(canonical.clone())
-        .await
-        .expect("background attachment reconciliation is observational");
-    manager
         .reload_config(canonical.clone())
         .await
         .expect("background config reload is observational");
@@ -422,27 +418,15 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     };
     assert_unregistered(
         manager
-            .project_detach(canonical.clone(), None)
+            .project_set_always_on(&canonical, true)
             .await
-            .expect_err("detach must reject an unregistered replacement"),
+            .expect_err("Always On enable must reject an unregistered replacement"),
     );
     assert_unregistered(
         manager
-            .project_force_stop(canonical.clone())
+            .project_set_always_on(&canonical, false)
             .await
-            .expect_err("stop must reject an unregistered replacement"),
-    );
-    assert_unregistered(
-        manager
-            .registry_pin(&canonical)
-            .await
-            .expect_err("pin must reject an unregistered replacement"),
-    );
-    assert_unregistered(
-        manager
-            .registry_unpin(&canonical)
-            .await
-            .expect_err("unpin must reject an unregistered replacement"),
+            .expect_err("Always On disable must reject an unregistered replacement"),
     );
     assert_unregistered(
         manager
@@ -555,14 +539,6 @@ async fn missing_reused_path_still_retires_the_unique_historical_instance() {
     );
     drop(registry);
     assert!(!historical_availability_path.exists());
-    let attachments = fixture.manager.attachments.lock().await.snapshot();
-    assert!(
-        attachments
-            .project(&canonical_worktree)
-            .attachments
-            .is_empty()
-    );
-    assert_eq!(attachments.instance_owner(&canonical_worktree), None);
     assert!(
         fixture
             .manager
@@ -1304,15 +1280,12 @@ async fn remove_clears_service_stop_before_stable_identity_reregistration() {
             .any(|key| key.instance() == instance_id)
     );
 
+    manager.set_http_port(Some(80)).await;
+    manager.set_https_port(Some(443)).await;
+    let editor = EditorSession::new("window-after-remove".to_owned(), std::process::id())
+        .expect("construct editor session");
     manager
-        .project_attach(
-            project_path.clone(),
-            AttachmentSource::Editor {
-                name: "Code".to_owned(),
-                id: "window-after-remove".to_owned(),
-                pid: None,
-            },
-        )
+        .editor_ensure_project(project_path.clone(), &editor)
         .await
         .expect("re-register removed project through a new owner");
     let (reregistered, _) = manager
@@ -1361,7 +1334,7 @@ async fn journaled_stop_and_direct_policy_change_share_one_publication_boundary(
     let stop = tokio::spawn({
         let manager = manager.clone();
         let project_path = project_path.clone();
-        async move { manager.project_force_stop(project_path).await }
+        async move { manager.project_pause_availability(&project_path).await }
     });
     let policy = tokio::spawn({
         let manager = manager.clone();
@@ -2810,229 +2783,6 @@ async fn test_stop_project_targets_matching_paths() {
 }
 
 #[tokio::test]
-async fn test_project_detach_normalizes_the_path_before_stopping_services() {
-    let dir = tempdir().unwrap();
-    let notify_path = dir.path().join("notify.sock");
-    let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let registry = Arc::new(Mutex::new(Registry::with_path(
-        dir.path().join("catalog.json"),
-    )));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
-    let mut manager = ProcessManager::new(
-        notify_path,
-        state_manager,
-        registry,
-        attachments.clone(),
-        None,
-    )
-    .expect("create process manager");
-    manager.set_host_syncer(MockHostSetWriter::noop());
-    let project_path = dir.path().join("project");
-    std::fs::create_dir(&project_path).expect("create project directory");
-    let canonical = std::fs::canonicalize(&project_path).expect("canonical project path");
-    let noncanonical = project_path.join("..").join("project");
-    let source = AttachmentSource::Editor {
-        name: "vscode".to_owned(),
-        id: "window".to_owned(),
-        pid: Some(std::process::id()),
-    };
-    attachments
-        .lock()
-        .await
-        .attach(Attachment {
-            project_path: canonical.clone(),
-            source: source.clone(),
-            created_at: SystemTime::now(),
-        })
-        .expect("attach editor");
-
-    insert_test_service(
-        &mut *manager.services.lock().await,
-        "project:web".to_owned(),
-        Service {
-            instance_id: test_instance_id(),
-            controller_generation: 1,
-            projection_generation: 1,
-            config: LocaldConfig::default(),
-            service_config: ServiceConfig::Legacy(ExecServiceConfig::default()),
-            resolved_env: HashMap::new(),
-            runtime_state: ServiceRuntime::None,
-            sticky_port: None,
-            pending_port_guard: None,
-            generated_files: None,
-            path: canonical,
-            health_status: HealthStatus::Healthy,
-            health_source: HealthSource::None,
-            warnings: Vec::new(),
-        },
-    );
-
-    manager
-        .project_detach(noncanonical, Some(source))
-        .await
-        .expect("detach last owner");
-
-    assert!(
-        attachments
-            .lock()
-            .await
-            .attachments_for(&project_path)
-            .is_empty()
-    );
-    assert_eq!(
-        manager
-            .services
-            .lock()
-            .await
-            .get_display("project:web")
-            .expect("test service")
-            .health_status,
-        HealthStatus::Unknown
-    );
-}
-
-#[tokio::test]
-async fn unresolved_project_reaper_keeps_owner_evidence_until_stop_succeeds() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("unresolved-reaper-project");
-    std::fs::create_dir(&project_path).expect("create unresolved project directory");
-    let canonical =
-        std::fs::canonicalize(&project_path).expect("canonical unresolved project path");
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
-    let mut manager = ProcessManager::new(
-        dir.path().join("notify.sock"),
-        Arc::new(StateManager::with_path(dir.path().join("state.json"))),
-        Arc::new(Mutex::new(Registry::with_path(
-            dir.path().join("catalog.json"),
-        ))),
-        attachments.clone(),
-        None,
-    )
-    .expect("create unresolved reaper manager");
-    manager.set_host_syncer(MockHostSetWriter::noop());
-    attachments
-        .lock()
-        .await
-        .attach(Attachment {
-            project_path: project_path.clone(),
-            source: AttachmentSource::CLI { pid: u32::MAX },
-            created_at: SystemTime::now(),
-        })
-        .expect("attach expired legacy CLI owner");
-    let stop_attempts = Arc::new(AtomicUsize::new(0));
-    let first_stop_entered = Arc::new(tokio::sync::Notify::new());
-    let release_first_stop = Arc::new(tokio::sync::Notify::new());
-    let controller: Arc<Mutex<dyn ServiceController>> = Arc::new(Mutex::new(
-        MockController::new(
-            "unresolved-reaper:web".to_owned(),
-            RuntimeState {
-                pid: Some(42),
-                port: Some(3000),
-                status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-            },
-        )
-        .with_stop_count(stop_attempts.clone())
-        .with_running_on_start(true)
-        .with_clear_on_stop(true, false)
-        .with_stop(StepBehavior::Block {
-            entered: first_stop_entered.clone(),
-            release: Some(release_first_stop.clone()),
-            once_only: true,
-            then_fail: Some("injected first stop failure".to_owned()),
-            fail_once_only: true,
-        }),
-    ));
-    insert_test_service(
-        &mut *manager.services.lock().await,
-        "unresolved-reaper:web".to_owned(),
-        Service {
-            instance_id: test_instance_id(),
-            controller_generation: 1,
-            projection_generation: 1,
-            config: LocaldConfig::default(),
-            service_config: ServiceConfig::Legacy(ExecServiceConfig::default()),
-            resolved_env: HashMap::new(),
-            runtime_state: ServiceRuntime::Controller(controller.clone()),
-            sticky_port: None,
-            pending_port_guard: None,
-            generated_files: None,
-            path: canonical.clone(),
-            health_status: HealthStatus::Healthy,
-            health_source: HealthSource::None,
-            warnings: Vec::new(),
-        },
-    );
-
-    let first_reap = tokio::spawn({
-        let manager = manager.clone();
-        let canonical = canonical.clone();
-        async move { manager.reconcile_legacy_attachment_project(canonical).await }
-    });
-    tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, first_stop_entered.notified())
-        .await
-        .expect("first unresolved stop reaches its controller");
-
-    assert!(
-        !attachments
-            .lock()
-            .await
-            .attachments_for(&project_path)
-            .is_empty(),
-        "a daemon exit while stop is in flight leaves retry evidence durable"
-    );
-
-    release_first_stop.notify_one();
-    let first_error = tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, first_reap)
-        .await
-        .expect("first unresolved reap completes")
-        .expect("first unresolved reap task joins")
-        .expect_err("first unresolved stop failure surfaces");
-    assert!(format!("{first_error:#}").contains("injected first stop failure"));
-    assert_eq!(stop_attempts.load(Ordering::SeqCst), 1);
-    assert!(
-        !attachments
-            .lock()
-            .await
-            .attachments_for(&project_path)
-            .is_empty(),
-        "failed stop preserves the owner evidence for the next sweep"
-    );
-
-    manager
-        .reconcile_legacy_attachment_project(canonical)
-        .await
-        .expect("later sweep retries and completes the unresolved stop");
-
-    assert!(
-        attachments
-            .lock()
-            .await
-            .attachments_for(&project_path)
-            .is_empty()
-    );
-    assert_eq!(stop_attempts.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        controller.lock().await.read_state().await.status,
-        ServiceState::Stopped
-    );
-    assert_eq!(
-        manager
-            .services
-            .lock()
-            .await
-            .get_display("unresolved-reaper:web")
-            .expect("test service")
-            .health_status,
-        HealthStatus::Unknown
-    );
-}
-
-#[tokio::test]
 async fn removing_project_preserves_claim_and_controller_when_stop_fails() {
     let dir = tempdir().expect("create temporary directory");
     let project_path = dir.path().join("busy-project");
@@ -4073,27 +3823,6 @@ PATH = "/usr/bin:/bin"
         .await
         .expect_err("malformed demand is rejected before registration");
     assert!(format!("{malformed_error:#}").contains("invalid EnsureProject demand"));
-    assert!(
-        manager
-            .publication
-            .registry()
-            .lock()
-            .await
-            .instances
-            .is_empty()
-    );
-
-    let legacy_error = manager
-        .ensure_project(
-            project_path.clone(),
-            DemandKey::legacy_process_attachment("untrusted-pid")
-                .expect("construct compatibility demand"),
-        )
-        .await
-        .expect_err("semantic ensure rejects compatibility ownership");
-    assert!(
-        format!("{legacy_error:#}").contains("does not accept legacy process-attachment demands")
-    );
     assert!(
         manager
             .publication

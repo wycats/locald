@@ -147,6 +147,7 @@ impl Drop for AvailabilityRetryClaim {
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) struct AvailabilityRetryDispatch {
     pub(super) retry_instances_seen: HashSet<ProjectInstanceId>,
+    #[allow(dead_code)] // Retained for Drop so queued retry claims stay withheld until sweep ends.
     pub(super) queued_retries: Vec<AvailabilityRetryClaim>,
 }
 

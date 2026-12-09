@@ -3,7 +3,7 @@ use crate::agent_context::AgentWorkspaceResolutionError;
 use crate::container::ContainerManager;
 use crate::manager::{InstanceLogEntry, ProcessManager};
 use anyhow::{Context, Result};
-use locald_core::attachments::{AttachmentSource, EditorSession};
+use locald_core::attachments::EditorSession;
 use locald_core::config::LocaldConfig;
 use locald_core::ipc::{DaemonIdentity, EnsureProjectResult, LogEntry, MAX_IPC_REQUEST_BYTES};
 use locald_core::{AgentWorkspaceContext, DemandKey, IpcRequest, IpcResponse, ProjectInstanceId};
@@ -444,20 +444,6 @@ fn subscribe_to_logs(
     )
 }
 
-fn authenticate_process_bound_attachment_source(
-    stream: &UnixStream,
-    source: AttachmentSource,
-) -> Result<AttachmentSource> {
-    match source {
-        AttachmentSource::CLI { .. } => Ok(AttachmentSource::CLI {
-            pid: authenticated_peer_pid(stream)?,
-        }),
-        source @ (AttachmentSource::Editor { .. }
-        | AttachmentSource::Runtime
-        | AttachmentSource::Pin) => Ok(source),
-    }
-}
-
 fn validate_generic_ensure_demand(demand: &DemandKey) -> Result<()> {
     demand
         .validate()
@@ -717,16 +703,7 @@ async fn handle_connection(
         launch_path,
     } = request
     {
-        let legacy_cli_peer_pid = match authenticated_peer_pid(&stream) {
-            Ok(peer_pid) => Some(peer_pid),
-            Err(error) => {
-                tracing::debug!(
-                    "Legacy Start request has no authenticated peer PID for attachment pairing: {error:#}"
-                );
-                None
-            }
-        };
-        if launch_path.is_some() && legacy_cli_peer_pid.is_none() {
+        if launch_path.is_some() && authenticated_peer_pid(&stream).is_err() {
             let mut bytes = serde_json::to_vec(&IpcResponse::Error(
                 "trusted launch PATH requires kernel-authenticated local IPC peer credentials"
                     .to_owned(),
@@ -740,13 +717,7 @@ async fn handle_connection(
 
         let handle = tokio::spawn(async move {
             manager
-                .start_from_ipc(
-                    project_path,
-                    Some(tx),
-                    verbose,
-                    legacy_cli_peer_pid,
-                    launch_path,
-                )
+                .start_from_ipc(project_path, Some(tx), verbose, launch_path)
                 .await
         });
 
@@ -855,48 +826,25 @@ async fn handle_connection(
             Ok(projects) => IpcResponse::RegistryList(projects),
             Err(error) => IpcResponse::Error(error.to_string()),
         },
-        IpcRequest::RegistryPin { project_path } => match manager.registry_pin(&project_path).await
-        {
-            Ok(()) => IpcResponse::Ok,
-            Err(e) => IpcResponse::Error(e.to_string()),
-        },
-        IpcRequest::RegistryUnpin { project_path } => {
-            match manager.registry_unpin(&project_path).await {
-                Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error(e.to_string()),
-            }
-        }
+        IpcRequest::RegistryPin { .. } => IpcResponse::Error(
+            "`registry pin` has been retired; use `locald pin` (SetAlwaysOn) instead".to_owned(),
+        ),
+        IpcRequest::RegistryUnpin { .. } => IpcResponse::Error(
+            "`registry unpin` has been retired; use `locald unpin` (SetAlwaysOn) instead"
+                .to_owned(),
+        ),
         IpcRequest::RegistryClean => match manager.registry_clean().await {
             Ok(count) => IpcResponse::RegistryCleaned(count),
             Err(e) => IpcResponse::Error(e.to_string()),
         },
-        IpcRequest::ProjectAttach {
-            project_path,
-            source,
-            standalone,
-        } => match authenticate_process_bound_attachment_source(&stream, source) {
-            Ok(source) => match manager
-                .project_attach_from_ipc(project_path, source, standalone)
-                .await
-            {
-                Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error(e.to_string()),
-            },
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
-        },
-        IpcRequest::ProjectDetach {
-            project_path,
-            source,
-        } => match source
-            .map(|source| authenticate_process_bound_attachment_source(&stream, source))
-            .transpose()
-        {
-            Ok(source) => match manager.project_detach(project_path, source).await {
-                Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error(e.to_string()),
-            },
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
-        },
+        IpcRequest::ProjectAttach { .. } => IpcResponse::Error(
+            "`project attach` has been retired; use `locald up` (EnsureProject) or `locald project editor ensure` instead"
+                .to_owned(),
+        ),
+        IpcRequest::ProjectDetach { .. } => IpcResponse::Error(
+            "`project detach` has been retired; use `locald stop` (PauseProject) or `locald project editor release` instead"
+                .to_owned(),
+        ),
         IpcRequest::ProjectStatus { project_path } => {
             match manager.project_status(&project_path).await {
                 Ok(info) => IpcResponse::ProjectStatus(info),
@@ -1036,18 +984,12 @@ async fn handle_connection(
             Ok(()) => IpcResponse::Ok,
             Err(error) => IpcResponse::Error(format!("{error:#}")),
         },
-        IpcRequest::ProjectForceStart { project_path } => {
-            match manager.project_force_start(project_path).await {
-                Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error(e.to_string()),
-            }
-        }
-        IpcRequest::ProjectForceStop { project_path } => {
-            match manager.project_force_stop(project_path).await {
-                Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error(e.to_string()),
-            }
-        }
+        IpcRequest::ProjectForceStart { .. } => IpcResponse::Error(
+            "`project start` has been retired; use `locald up` (EnsureProject) instead".to_owned(),
+        ),
+        IpcRequest::ProjectForceStop { .. } => IpcResponse::Error(
+            "`project stop` has been retired; use `locald stop` (PauseProject) instead".to_owned(),
+        ),
         IpcRequest::GetServiceEnv { name } => match manager.get_service_env(&name).await {
             Ok(env) => IpcResponse::ServiceEnv(env),
             Err(e) => IpcResponse::Error(e.to_string()),
@@ -1258,22 +1200,6 @@ mod tests {
         assert!(!rendered.contains("private-one"));
         assert!(!rendered.contains("private-two"));
         assert!(!rendered.contains(directory.path().to_string_lossy().as_ref()));
-    }
-
-    #[tokio::test]
-    async fn cli_attachment_uses_the_authenticated_peer_pid() {
-        let (_client, server) = UnixStream::pair().expect("create connected IPC pair");
-        let peer_pid = authenticated_peer_pid(&server).expect("authenticate IPC peer PID");
-
-        let source = authenticate_process_bound_attachment_source(
-            &server,
-            AttachmentSource::CLI {
-                pid: different_pid(peer_pid),
-            },
-        )
-        .expect("authenticate CLI attachment source");
-
-        assert_eq!(source, AttachmentSource::CLI { pid: peer_pid });
     }
 
     #[tokio::test]

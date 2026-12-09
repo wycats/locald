@@ -61,19 +61,6 @@ pub(crate) fn plan_project_lifecycle_migration(
                     &item.attachment,
                 );
             }
-            AttachmentSource::CLI { pid } if item.alive => {
-                if let Some(demand) =
-                    availability_demand_for_attachment_source(&item.attachment.source)?
-                {
-                    demands.insert(demand);
-                }
-                retain_preferred_attachment(
-                    &mut compatibility,
-                    CompatibilityOwner::Cli { pid: *pid },
-                    &evidence.project_path,
-                    &item.attachment,
-                );
-            }
             AttachmentSource::Editor { name, id, .. } if item.alive => {
                 if let Some(demand) =
                     availability_demand_for_attachment_source(&item.attachment.source)?
@@ -134,10 +121,9 @@ pub(crate) fn availability_demand_for_attachment_source(
         AttachmentSource::Editor { name, id, .. } => {
             DemandKey::vs_code_window(&editor_private_identity(name, id)).map(Some)
         }
-        AttachmentSource::CLI { pid } => {
-            DemandKey::legacy_process_attachment(&format!("legacy-cli-pid:{pid}")).map(Some)
+        AttachmentSource::CLI { .. } | AttachmentSource::Runtime | AttachmentSource::Pin => {
+            Ok(None)
         }
-        AttachmentSource::Runtime | AttachmentSource::Pin => Ok(None),
     }
 }
 
@@ -147,7 +133,6 @@ pub(crate) fn availability_demand_for_attachment_source(
 enum CompatibilityOwner {
     Pin,
     Editor { name: String, id: String },
-    Cli { pid: u32 },
 }
 
 fn editor_private_identity(name: &str, id: &str) -> String {
@@ -248,8 +233,6 @@ mod tests {
             .expect("migration plan should be valid");
         let editor = DemandKey::vs_code_window(&editor_private_identity("Code", "window-a"))
             .expect("editor key should be valid");
-        let cli = DemandKey::legacy_process_attachment("legacy-cli-pid:41")
-            .expect("CLI key should be valid");
 
         assert_eq!(plan.availability_batch.effective_at(), time(100));
         assert_eq!(
@@ -262,7 +245,6 @@ mod tests {
                     acquired_at: time(2),
                 },
                 AvailabilityBatchOperation::EnsureDemand(editor),
-                AvailabilityBatchOperation::EnsureDemand(cli),
                 AvailabilityBatchOperation::PauseProject,
             ]
         );
@@ -279,7 +261,6 @@ mod tests {
                     id: "window-a".to_owned(),
                     pid: Some(20),
                 },
-                &AttachmentSource::CLI { pid: 41 },
             ]
         );
     }
@@ -377,7 +358,7 @@ mod tests {
             .expect("migration plan should be valid");
 
         assert_eq!(first, second);
-        assert_eq!(first.compatibility_attachments.len(), 2);
+        assert_eq!(first.compatibility_attachments.len(), 1);
         assert!(matches!(
             first.compatibility_attachments[0].source,
             AttachmentSource::Editor { pid: Some(11), .. }

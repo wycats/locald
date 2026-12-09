@@ -8,13 +8,12 @@ use super::{
     domain_target_remains_compatible,
 };
 use crate::lifecycle_transaction::{
-    AttachmentTransactionImages, CatalogTransactionImages, LifecycleTransaction,
-    LifecycleTransactionKind,
+    CatalogTransactionImages, LifecycleTransaction, LifecycleTransactionKind,
 };
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
 use locald_core::attachments::{
-    AttachmentSource, ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo,
+    ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo,
 };
 use locald_core::ipc::{
     BootEvent, EnsureProjectResult, EnsureProjectState, EnsureProjectSuperseded,
@@ -43,7 +42,6 @@ const fn demand_kind_code(kind: DemandKind) -> &'static str {
         DemandKind::ManualCli => "manual_cli",
         DemandKind::VsCodeWindow => "vs_code_window",
         DemandKind::AgentConversation => "agent_conversation",
-        DemandKind::LegacyProcessAttachment => "legacy_process_attachment",
         DemandKind::StoppedPageResume => "stopped_page_resume",
     }
 }
@@ -190,10 +188,6 @@ impl ProcessManager {
         demand
             .validate()
             .map_err(|error| anyhow::anyhow!("invalid EnsureProject demand: {error}"))?;
-        anyhow::ensure!(
-            demand.kind() != DemandKind::LegacyProcessAttachment,
-            "EnsureProject does not accept legacy process-attachment demands"
-        );
         self.ensure_project_with_intent(
             project_path,
             EnsureProjectIntent::Demand(demand),
@@ -818,8 +812,6 @@ impl ProcessManager {
     pub async fn remove_project(&self, project_path: &Path) -> Result<()> {
         self.ensure_accepting_lifecycle_requests()?;
         let canonical = Self::canonicalize_path(project_path);
-        let lifecycle_guard = self.attachments.lock_transition().await;
-        self.ensure_accepting_lifecycle_requests()?;
         let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
         let expected_resolution = initial_resolution.identity();
         let initial_target =
@@ -868,30 +860,12 @@ impl ProcessManager {
             target.catalog_target.unregister_project(&canonical)?;
             let surviving_paths = Self::catalog_paths(&target.catalog_target);
             retired_paths.retain(|path| !surviving_paths.contains(path));
-            let attachment_base = self.attachments.snapshot().await;
-            let mut attachment_target = attachment_base.clone();
-            for path in &retired_paths {
-                attachment_target.replace_project(path, Vec::new(), false);
-            }
-            let owned_paths = attachment_base
-                .instance_owners
-                .iter()
-                .filter_map(|(path, owner)| (*owner == target.instance_id).then_some(path.clone()))
-                .collect::<Vec<_>>();
-            for path in owned_paths {
-                attachment_target.replace_project(&path, Vec::new(), false);
-            }
             self.stop_project_instance_locked(target.instance_id)
                 .await?;
             let batch = AvailabilityBatch::new(effective_at)
                 .with_operation(AvailabilityBatchOperation::Retire);
-            self.prepare_project_lifecycle_transaction(
-                target,
-                &batch,
-                (attachment_base != attachment_target)
-                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
-            )
-            .await?
+            self.prepare_project_lifecycle_transaction(target, &batch, None)
+                .await?
         } else {
             let (catalog_base, mut catalog_target) = {
                 let registry = self.publication.registry().lock().await;
@@ -900,19 +874,13 @@ impl ProcessManager {
             catalog_target.unregister_project(&canonical)?;
             let surviving_paths = Self::catalog_paths(&catalog_target);
             retired_paths.retain(|path| !surviving_paths.contains(path));
-            let attachment_base = self.attachments.snapshot().await;
-            let mut attachment_target = attachment_base.clone();
-            for path in &retired_paths {
-                attachment_target.replace_project(path, Vec::new(), false);
-            }
             self.stop_project_locked(&canonical).await?;
             LifecycleTransaction::new(
                 LifecycleTransactionKind::LifecycleMutation,
                 effective_at,
                 Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
                 Vec::new(),
-                (attachment_base != attachment_target)
-                    .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
+                None,
             )?
         };
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
@@ -973,7 +941,6 @@ impl ProcessManager {
         drop(runtime_projection_guard);
         drop(transition_guards);
         drop(availability_guard);
-        drop(lifecycle_guard);
         Ok(())
     }
 
@@ -1454,17 +1421,10 @@ impl ProcessManager {
             (registry.clone(), registry.project_entries_by_path())
         };
 
-        let attachment_snapshot = {
-            let attachments = self.attachments.lock().await;
-            attachments.snapshot()
-        };
-
         let mut all_projects = HashSet::new();
         for path in registry_projects.keys() {
             all_projects.insert(path.clone());
         }
-        all_projects.extend(attachment_snapshot.attachments.keys().cloned());
-        all_projects.extend(attachment_snapshot.manually_stopped.iter().cloned());
         match self.drafts.unsaved_paths().await {
             Ok(paths) => all_projects.extend(paths),
             Err(error) => tracing::warn!("Cannot list local drafts: {error:#}"),
@@ -1490,7 +1450,7 @@ impl ProcessManager {
         for path in all_projects {
             let (canonical, resolution) = self.project_read_projection(&path).await;
             let unresolved_reason = Self::unresolved_project_availability_reason(&resolution);
-            let (instance_id, project_name, pinned, presence, attachments_for) = match resolution {
+            let (instance_id, project_name, pinned, presence) = match resolution {
                 LifecycleTargetResolution::Catalogued(target) => {
                     let record = target.catalog_target.instances.get(&target.instance_id);
                     (
@@ -1498,11 +1458,6 @@ impl ProcessManager {
                         record.and_then(|record| record.display_name.clone()),
                         record.is_some_and(|record| record.pinned),
                         record.map_or(CatalogPresence::Missing, |record| record.presence),
-                        Self::compatibility_attachments_for_display(
-                            &attachment_snapshot,
-                            &canonical,
-                            Some(target.instance_id),
-                        ),
                     )
                 }
                 LifecycleTargetResolution::UnresolvedLegacy => {
@@ -1515,16 +1470,11 @@ impl ProcessManager {
                         record.and_then(|record| record.display_name.clone()),
                         record.is_some_and(|record| record.pinned),
                         CatalogPresence::Missing,
-                        Self::compatibility_attachments_for_display(
-                            &attachment_snapshot,
-                            &canonical,
-                            None,
-                        ),
                     )
                 }
                 LifecycleTargetResolution::UnregisteredPhysical { .. }
                 | LifecycleTargetResolution::Ambiguous => {
-                    (None, None, false, CatalogPresence::Missing, Vec::new())
+                    (None, None, false, CatalogPresence::Missing)
                 }
             };
             let service_details = match instance_id {
@@ -1564,7 +1514,6 @@ impl ProcessManager {
                     Self::inactive_project_availability(presence, code, reason.to_owned())
                 }),
             };
-            let attachment_section = Self::compatibility_section_for_display(&attachments_for);
             let has_live_demand = availability
                 .as_ref()
                 .is_some_and(|availability| !availability.demands.is_empty());
@@ -1578,13 +1527,12 @@ impl ProcessManager {
                         | ProjectLifecycleState::CoolingDown
                 )
             });
-            let section = if has_live_demand || attachment_section == ProjectSection::Active {
+            let section = if has_live_demand {
                 ProjectSection::Active
             } else if availability
                 .as_ref()
                 .is_some_and(|availability| availability.always_on)
                 || pinned
-                || attachment_section == ProjectSection::AlwaysOn
             {
                 ProjectSection::AlwaysOn
             } else if runtime_is_active {
@@ -1619,16 +1567,6 @@ impl ProcessManager {
         Ok(entries)
     }
 
-    #[allow(clippy::significant_drop_tightening)]
-    pub async fn registry_pin(&self, path: &std::path::Path) -> Result<()> {
-        self.registry_set_always_on(path, true).await
-    }
-
-    #[allow(clippy::significant_drop_tightening)]
-    pub async fn registry_unpin(&self, path: &std::path::Path) -> Result<()> {
-        self.registry_set_always_on(path, false).await
-    }
-
     pub(super) fn registry_set_always_on<'a>(
         &'a self,
         path: &'a Path,
@@ -1637,8 +1575,6 @@ impl ProcessManager {
         Box::pin(async move {
             self.ensure_accepting_lifecycle_requests()?;
             let canonical = Self::canonicalize_path(path);
-            let transition_guard = self.attachments.lock_transition().await;
-            self.ensure_accepting_lifecycle_requests()?;
             let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
             let expected_resolution = initial_resolution.identity();
             let initial_target =
@@ -1667,28 +1603,12 @@ impl ProcessManager {
                     catalog_target.unpin_project(&canonical)
                 };
                 anyhow::ensure!(changed, "Project not found in registry");
-                let attachment_base = self.attachments.snapshot().await;
-                let mut attachment_target = attachment_base.clone();
-                let compatibility = attachment_target.project(&canonical);
-                attachment_target.replace_project(
-                    &canonical,
-                    compatibility
-                        .attachments
-                        .into_iter()
-                        .filter(|attachment| {
-                            enabled || !matches!(attachment.source, AttachmentSource::Pin)
-                        })
-                        .collect(),
-                    compatibility.manually_stopped && !enabled,
-                );
                 let transaction = LifecycleTransaction::new(
                     LifecycleTransactionKind::LifecycleMutation,
                     self.availability.now(),
                     Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
                     Vec::new(),
-                    (attachment_base != attachment_target).then(|| {
-                        AttachmentTransactionImages::new(attachment_base, attachment_target)
-                    }),
+                    None,
                 )?;
                 self.create_and_apply_lifecycle_transaction_locked(
                     &publication_guard,
@@ -1696,7 +1616,6 @@ impl ProcessManager {
                 )
                 .await?;
                 drop(publication_guard);
-                drop(transition_guard);
                 return Ok(());
             };
             let publication_guard = self.publication.lock().await;
@@ -1709,7 +1628,6 @@ impl ProcessManager {
             let mut target = resolution
                 .into_mutation_target(&canonical, "Always On update")?
                 .context("Project not found in registry")?;
-            let lifecycle_paths = Self::catalogued_lifecycle_paths(&target);
             let changed = if enabled {
                 target.catalog_target.pin_project(&canonical)
             } else {
@@ -1718,69 +1636,14 @@ impl ProcessManager {
             anyhow::ensure!(changed, "Project not found in registry");
             let instance_id = target.instance_id;
             let effective_at = self.availability.now();
-            let include_deferred = !self.availability.record_exists(instance_id).await?;
-            let attachment_base = self.attachments.snapshot().await;
-            let mut attachment_target = attachment_base.clone();
-            if enabled {
-                for path in &lifecycle_paths {
-                    if Self::attachment_path_is_owned_by_target(&attachment_base, &target, path)
-                        || (include_deferred
-                            && Self::attachment_path_can_initialize_target(
-                                &attachment_base,
-                                &target,
-                                path,
-                            ))
-                    {
-                        let compatibility = attachment_target.project(path);
-                        attachment_target.replace_project(path, compatibility.attachments, false);
-                    } else if path == &canonical {
-                        attachment_target.replace_project(path, Vec::new(), false);
-                    }
-                }
-            } else {
-                for path in &lifecycle_paths {
-                    if !(Self::attachment_path_is_owned_by_target(&attachment_base, &target, path)
-                        || include_deferred
-                            && Self::attachment_path_can_initialize_target(
-                                &attachment_base,
-                                &target,
-                                path,
-                            ))
-                    {
-                        if path == &canonical {
-                            attachment_target.replace_project(path, Vec::new(), false);
-                        }
-                        continue;
-                    }
-                    let compatibility = attachment_target.project(path);
-                    attachment_target.replace_project(
-                        path,
-                        compatibility
-                            .attachments
-                            .into_iter()
-                            .filter(|attachment| {
-                                !matches!(attachment.source, AttachmentSource::Pin)
-                            })
-                            .collect(),
-                        compatibility.manually_stopped,
-                    );
-                }
-            }
             let batch = AvailabilityBatch::new(effective_at)
                 .with_operation(AvailabilityBatchOperation::SetAlwaysOn(enabled));
             let transaction = self
-                .prepare_project_lifecycle_transaction(
-                    target,
-                    &batch,
-                    (attachment_base != attachment_target).then(|| {
-                        AttachmentTransactionImages::new(attachment_base, attachment_target)
-                    }),
-                )
+                .prepare_project_lifecycle_transaction(target, &batch, None)
                 .await?;
             self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
                 .await?;
             drop(publication_guard);
-            drop(transition_guard);
             if enabled {
                 let coordinator = self.availability.coordinator(instance_id).await;
                 let _runtime_guard = coordinator.runtime.lock().await;
@@ -1805,8 +1668,6 @@ impl ProcessManager {
 
     #[allow(clippy::significant_drop_tightening)]
     pub async fn registry_clean(&self) -> Result<usize> {
-        self.ensure_accepting_lifecycle_requests()?;
-        let lifecycle_guard = self.attachments.lock_transition().await;
         self.ensure_accepting_lifecycle_requests()?;
         let initial_catalog = self.publication.registry().lock().await.clone();
         let initial_instance_ids = initial_catalog
@@ -1932,26 +1793,12 @@ impl ProcessManager {
                     .await?,
             );
         }
-        let attachment_base = self.attachments.snapshot().await;
-        let mut attachment_target = attachment_base.clone();
-        for path in &removed_paths {
-            attachment_target.replace_project(path, Vec::new(), false);
-        }
-        let removed_owner_paths = attachment_base
-            .instance_owners
-            .iter()
-            .filter_map(|(path, owner)| removed_set.contains(owner).then_some(path.clone()))
-            .collect::<Vec<_>>();
-        for path in removed_owner_paths {
-            attachment_target.replace_project(&path, Vec::new(), false);
-        }
         let transaction = LifecycleTransaction::new(
             LifecycleTransactionKind::LifecycleMutation,
             effective_at,
             Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
             prepared_availability,
-            (attachment_base != attachment_target)
-                .then(|| AttachmentTransactionImages::new(attachment_base, attachment_target)),
+            None,
         )?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;
@@ -1976,7 +1823,6 @@ impl ProcessManager {
         drop(runtime_projection_guard);
         drop(transition_guards);
         drop(availability_guards);
-        drop(lifecycle_guard);
         Ok(count)
     }
 }

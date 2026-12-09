@@ -71,7 +71,6 @@ export type DemandKind =
 	| 'manual_cli'
 	| 'vs_code_window'
 	| 'agent_conversation'
-	| 'legacy_process_attachment'
 	| 'stopped_page_resume';
 
 export type ProjectLifecycleState =

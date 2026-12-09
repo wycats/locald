@@ -93,9 +93,9 @@ pub use availability::{
     AvailabilityBatchOperation, AvailabilityDemandStatus, AvailabilityError, AvailabilityReason,
     AvailabilityStateImage, AvailabilityStore, Clock, ConvergenceDecision, DemandKey,
     DemandKeyError, DemandKind, DemandLease, EnsureDemandEffect, EnsureDemandResult,
-    LEGACY_PROCESS_DEMAND_TTL, MANUAL_DEMAND_TTL, PreparedAvailabilityBatch, ProjectAvailability,
-    ProjectAvailabilityStatus, ProjectLifecycleState, RenewDemandResult, SHUTDOWN_COOLDOWN,
-    SystemClock, VSCODE_DEMAND_TTL, VSCODE_RENEWAL_INTERVAL, availability_path,
+    MANUAL_DEMAND_TTL, PreparedAvailabilityBatch, ProjectAvailability, ProjectAvailabilityStatus,
+    ProjectLifecycleState, RenewDemandResult, SHUTDOWN_COOLDOWN, SystemClock, VSCODE_DEMAND_TTL,
+    VSCODE_RENEWAL_INTERVAL, availability_path,
 };
 #[doc(inline)]
 pub use catalog::{
