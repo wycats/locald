@@ -298,7 +298,7 @@ impl PublicationStore {
     }
 
     #[must_use]
-    pub(super) fn hosts_domain_names(&self) -> Vec<DomainName> {
+    fn hosts_domain_names(&self) -> Vec<DomainName> {
         let index = self.domain_index.snapshot();
         #[cfg(target_os = "macos")]
         {

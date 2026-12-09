@@ -406,9 +406,10 @@ pub enum IpcRequest {
     ///
     /// **Response:** `IpcResponse::DaemonIdentity(DaemonIdentity)`
     GetDaemonIdentity,
-    /// Start a project or service at the given path.
+    /// Retired: start a project or service at the given path.
     ///
-    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
+    /// Retained only so pre-v0.1.2 clients deserialize cleanly and receive a
+    /// deprecation error pointing to `EnsureProject`.
     Start {
         /// The path to the project root or configuration file.
         project_path: PathBuf,
@@ -451,10 +452,6 @@ pub enum IpcRequest {
     ///
     /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
     SyncHosts,
-    /// Read the authoritative hostnames that require hosts-file mappings.
-    ///
-    /// **Response:** `IpcResponse::HostsDomains`
-    GetHostsDomains,
     /// Shut down the server.
     ///
     /// **Response:** `IpcResponse::Ok`
@@ -720,8 +717,6 @@ pub enum IpcResponse {
     Ok,
     /// Response to Status request.
     Status(Vec<ServiceStatus>),
-    /// Authoritative exact hostnames that require hosts-file mappings.
-    HostsDomains(Vec<crate::DomainName>),
     /// Generic error response.
     Error(String),
     /// Response to AiContext request.
