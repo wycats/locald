@@ -1,8 +1,7 @@
 use anyhow::Context;
 use crossterm::style::Stylize;
 use locald_core::attachments::{
-    AttachmentSource, EditorSession, ProjectFilter, ProjectListEntry, ProjectSection,
-    ProjectStatusInfo,
+    EditorSession, ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo,
 };
 use locald_core::ipc::{EnsureProjectResult, EnsureProjectSuperseded, PublicationState};
 use locald_core::{DemandKey, IpcRequest, IpcResponse, LocaldConfig, ProjectAvailabilityStatus};
@@ -67,15 +66,6 @@ fn project_stop_json_actions(config_path: &std::path::Path) -> CliResult<JsonSer
         })
         .collect();
     Ok(JsonServiceActions { services })
-}
-
-fn format_attachment_source(source: &AttachmentSource) -> String {
-    match source {
-        AttachmentSource::Editor { name, id, .. } => format!("editor:{name} ({id})"),
-        AttachmentSource::CLI { pid } => format!("cli:{pid}"),
-        AttachmentSource::Runtime => "runtime (legacy)".to_string(),
-        AttachmentSource::Pin => "pin".to_string(),
-    }
 }
 
 const fn section_label(section: ProjectSection) -> &'static str {
@@ -181,31 +171,6 @@ const fn daemon_startup_is_pending(error: &CliError) -> bool {
         error,
         CliError::Daemon(DaemonError::NotRunning { .. } | DaemonError::ConnectionRefused { .. })
     )
-}
-
-fn semantic_request_may_be_unsupported(error: &CliError) -> bool {
-    matches!(
-        error,
-        CliError::Daemon(DaemonError::RequestFailed { message })
-            if message.as_str() == "daemon closed the connection without a response"
-    )
-}
-
-fn send_project_pause<F>(project_path: &std::path::Path, mut send: F) -> CliResult<IpcResponse>
-where
-    F: FnMut(&IpcRequest) -> CliResult<IpcResponse>,
-{
-    let pause = IpcRequest::PauseProject {
-        project_path: project_path.to_path_buf(),
-    };
-    match send(&pause) {
-        Err(error) if semantic_request_may_be_unsupported(&error) => {
-            send(&IpcRequest::ProjectForceStop {
-                project_path: project_path.to_path_buf(),
-            })
-        }
-        response => response,
-    }
 }
 
 const fn manual_follow_renewal_should_continue(response: &CliResult<IpcResponse>) -> bool {
@@ -955,7 +920,9 @@ pub fn run(cli: Cli) -> CliResult<()> {
                 };
                 let project_path = resolve_project_locator(&project_root)?;
                 utils::ensure_daemon_running()?;
-                match send_project_pause(&project_path, client::send_request) {
+                match client::send_request(&IpcRequest::PauseProject {
+                    project_path: project_path.clone(),
+                }) {
                     Ok(IpcResponse::Ok) => {
                         if let Some(json_actions) = json_actions {
                             println!("{}", serde_json::to_string_pretty(&json_actions)?);
@@ -2053,145 +2020,6 @@ pub fn run(cli: Cli) -> CliResult<()> {
                     Err(error) => return Err(error),
                 }
             }
-            ProjectCommands::Attach {
-                path,
-                source,
-                editor_name,
-                editor_id,
-                editor_pid,
-                json,
-            } => {
-                utils::ensure_daemon_running()?;
-                let abs_path = resolve_project_locator(path)?;
-                let source = match source.as_deref() {
-                    Some("editor") => {
-                        let name = editor_name
-                            .clone()
-                            .ok_or_else(|| CliError::message("--editor-name is required"))?;
-                        let id = editor_id
-                            .clone()
-                            .ok_or_else(|| CliError::message("--editor-id is required"))?;
-                        AttachmentSource::Editor {
-                            name,
-                            id,
-                            pid: *editor_pid,
-                        }
-                    }
-                    Some("cli") | None => AttachmentSource::CLI {
-                        pid: std::process::id(),
-                    },
-                    Some(other) => {
-                        return Err(CliError::message(format!(
-                            "Unknown attachment source: {other}"
-                        )));
-                    }
-                };
-
-                match client::send_request(&IpcRequest::ProjectAttach {
-                    project_path: abs_path,
-                    source,
-                    standalone: true,
-                }) {
-                    Ok(IpcResponse::Ok) => {
-                        if *json {
-                            let payload = JsonProjectAction {
-                                status: "ok".to_string(),
-                            };
-                            println!("{}", serde_json::to_string_pretty(&payload)?);
-                        } else {
-                            println!("{} Attachment registered.", style::CHECK);
-                        }
-                    }
-                    Ok(IpcResponse::Error(msg)) => {
-                        return Err(CliError::message(format!(
-                            "{} Failed to attach project: {msg}",
-                            style::CROSS
-                        )));
-                    }
-                    Ok(r) => return Err(CliError::message(format!("Unexpected response: {r:?}"))),
-                    Err(e) => return Err(e),
-                }
-            }
-            ProjectCommands::Detach {
-                path,
-                source,
-                editor_id,
-            } => {
-                utils::ensure_daemon_running()?;
-                let abs_path = resolve_project_locator(path)?;
-                let source = match source.as_deref() {
-                    None => None,
-                    Some("editor") => {
-                        let id = editor_id
-                            .clone()
-                            .ok_or_else(|| CliError::message("--editor-id is required"))?;
-                        Some(AttachmentSource::Editor {
-                            name: String::new(),
-                            id,
-                            pid: None,
-                        })
-                    }
-                    Some("cli") => Some(AttachmentSource::CLI {
-                        pid: std::process::id(),
-                    }),
-                    Some(other) => {
-                        return Err(CliError::message(format!(
-                            "Unknown attachment source: {other}"
-                        )));
-                    }
-                };
-
-                match client::send_request(&IpcRequest::ProjectDetach {
-                    project_path: abs_path,
-                    source,
-                }) {
-                    Ok(IpcResponse::Ok) => {
-                        println!("{} Attachment removed.", style::CHECK);
-                    }
-                    Ok(IpcResponse::Error(msg)) => {
-                        return Err(CliError::message(format!(
-                            "{} Failed to detach project: {msg}",
-                            style::CROSS
-                        )));
-                    }
-                    Ok(r) => return Err(CliError::message(format!("Unexpected response: {r:?}"))),
-                    Err(e) => return Err(e),
-                }
-            }
-            ProjectCommands::Start { path } => {
-                utils::ensure_daemon_running()?;
-                let abs_path = resolve_project_locator(path)?;
-                match client::send_request(&IpcRequest::ProjectForceStart {
-                    project_path: abs_path,
-                }) {
-                    Ok(IpcResponse::Ok) => println!("{} Project force-start queued.", style::CHECK),
-                    Ok(IpcResponse::Error(msg)) => {
-                        return Err(CliError::message(format!(
-                            "{} Failed to start project: {msg}",
-                            style::CROSS
-                        )));
-                    }
-                    Ok(r) => return Err(CliError::message(format!("Unexpected response: {r:?}"))),
-                    Err(e) => return Err(e),
-                }
-            }
-            ProjectCommands::Stop { path } => {
-                utils::ensure_daemon_running()?;
-                let abs_path = resolve_project_locator(path)?;
-                match client::send_request(&IpcRequest::ProjectForceStop {
-                    project_path: abs_path,
-                }) {
-                    Ok(IpcResponse::Ok) => println!("{} Project force-stop queued.", style::CHECK),
-                    Ok(IpcResponse::Error(msg)) => {
-                        return Err(CliError::message(format!(
-                            "{} Failed to stop project: {msg}",
-                            style::CROSS
-                        )));
-                    }
-                    Ok(r) => return Err(CliError::message(format!("Unexpected response: {r:?}"))),
-                    Err(e) => return Err(e),
-                }
-            }
             ProjectCommands::Status { path, json } => {
                 utils::ensure_daemon_running()?;
                 let abs_path = resolve_project_locator(path)?;
@@ -2216,16 +2044,6 @@ pub fn run(cli: Cli) -> CliResult<()> {
                                     println!("  - {service}");
                                 }
                             }
-
-                            if info.attachments.is_empty() {
-                                println!("Attachments: none");
-                            } else {
-                                println!("Attachments:");
-                                for attachment in info.attachments {
-                                    let source = format_attachment_source(&attachment.source);
-                                    println!("  - {source}");
-                                }
-                            }
                         }
                     }
                     Ok(IpcResponse::Error(msg)) => {
@@ -2243,7 +2061,7 @@ pub fn run(cli: Cli) -> CliResult<()> {
                 let filter = match filter.as_deref() {
                     None => None,
                     Some("active") => Some(ProjectFilter::Active),
-                    Some("pinned") => Some(ProjectFilter::Pinned),
+                    Some("always-on") => Some(ProjectFilter::AlwaysOn),
                     Some("recent") => Some(ProjectFilter::Recent),
                     Some("all") => Some(ProjectFilter::All),
                     Some(other) => {
@@ -2306,40 +2124,6 @@ pub fn run(cli: Cli) -> CliResult<()> {
                     Ok(IpcResponse::Error(msg)) => {
                         return Err(CliError::message(format!(
                             "{} Failed to list registered projects: {msg}",
-                            style::CROSS
-                        )));
-                    }
-                    Ok(r) => return Err(CliError::message(format!("Unexpected response: {r:?}"))),
-                    Err(e) => return Err(e),
-                }
-            }
-            RegistryCommands::Pin { path } => {
-                utils::ensure_daemon_running()?;
-                let abs_path = resolve_project_locator(path)?;
-                match client::send_request(&IpcRequest::RegistryPin {
-                    project_path: abs_path,
-                }) {
-                    Ok(IpcResponse::Ok) => println!("{} Project pinned.", style::CHECK),
-                    Ok(IpcResponse::Error(msg)) => {
-                        return Err(CliError::message(format!(
-                            "{} Failed to pin project: {msg}",
-                            style::CROSS
-                        )));
-                    }
-                    Ok(r) => return Err(CliError::message(format!("Unexpected response: {r:?}"))),
-                    Err(e) => return Err(e),
-                }
-            }
-            RegistryCommands::Unpin { path } => {
-                utils::ensure_daemon_running()?;
-                let abs_path = resolve_project_locator(path)?;
-                match client::send_request(&IpcRequest::RegistryUnpin {
-                    project_path: abs_path,
-                }) {
-                    Ok(IpcResponse::Ok) => println!("{} Project unpinned.", style::CHECK),
-                    Ok(IpcResponse::Error(msg)) => {
-                        return Err(CliError::message(format!(
-                            "{} Failed to unpin project: {msg}",
                             style::CROSS
                         )));
                     }
@@ -2800,57 +2584,6 @@ name = "example"
                 socket_path: "/tmp/forbidden.sock".to_owned(),
             }
         )));
-    }
-
-    #[test]
-    fn project_stop_falls_back_for_a_daemon_without_pause_project() {
-        let project_path = std::path::Path::new("/projects/example");
-        let mut requests = Vec::new();
-
-        let response = send_project_pause(project_path, |request| {
-            requests.push(request.clone());
-            if requests.len() == 1 {
-                Err(CliError::Daemon(DaemonError::RequestFailed {
-                    message: "daemon closed the connection without a response".to_owned(),
-                }))
-            } else {
-                Ok(IpcResponse::Ok)
-            }
-        })
-        .expect("legacy project stop fallback");
-
-        assert_eq!(response, IpcResponse::Ok);
-        assert_eq!(
-            requests,
-            vec![
-                IpcRequest::PauseProject {
-                    project_path: project_path.to_path_buf(),
-                },
-                IpcRequest::ProjectForceStop {
-                    project_path: project_path.to_path_buf(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn project_stop_preserves_non_compatibility_failures() {
-        let project_path = std::path::Path::new("/projects/example");
-        let mut request_count = 0;
-
-        let error = send_project_pause(project_path, |_| {
-            request_count += 1;
-            Err(CliError::Daemon(DaemonError::PermissionDenied {
-                socket_path: "/tmp/locald.sock".to_owned(),
-            }))
-        })
-        .expect_err("permission failures must not use the legacy fallback");
-
-        assert_eq!(request_count, 1);
-        assert!(matches!(
-            error,
-            CliError::Daemon(DaemonError::PermissionDenied { .. })
-        ));
     }
 
     #[test]

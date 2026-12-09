@@ -92,7 +92,6 @@ test("parseJsonOutput preserves published service state for editor consumers", (
           },
         },
       ],
-      attachments: [],
       is_running: false,
     }),
   );

@@ -1376,21 +1376,6 @@ impl ProcessManager {
             | LifecycleTargetResolution::Ambiguous => (None, None, CatalogPresence::Missing),
         };
 
-        let attachments = {
-            let attachments = self.attachments.lock().await;
-            let snapshot = attachments.snapshot();
-            match resolution {
-                LifecycleTargetResolution::Catalogued(_) => {
-                    Self::compatibility_attachments_for_display(&snapshot, &canonical, instance_id)
-                }
-                LifecycleTargetResolution::UnresolvedLegacy => {
-                    Self::compatibility_attachments_for_display(&snapshot, &canonical, None)
-                }
-                LifecycleTargetResolution::UnregisteredPhysical { .. }
-                | LifecycleTargetResolution::Ambiguous => Vec::new(),
-            }
-        };
-
         let service_snapshot = match instance_id {
             Some(instance_id) => {
                 self.list_with_instance_owner_snapshot(Some(instance_id))
@@ -1453,7 +1438,6 @@ impl ProcessManager {
             draft: self.draft_info(&canonical).await?,
             project_path: canonical,
             project_name,
-            attachments,
             is_running,
             services,
             service_details,
@@ -1614,7 +1598,6 @@ impl ProcessManager {
                 draft: self.draft_info(&canonical).await?,
                 project_path: canonical,
                 project_name,
-                attachments: attachments_for,
                 is_running,
                 section,
                 availability,
@@ -1623,7 +1606,7 @@ impl ProcessManager {
             let include = match &filter {
                 ProjectFilter::All => true,
                 ProjectFilter::Active => entry.section == ProjectSection::Active,
-                ProjectFilter::Pinned => entry.section == ProjectSection::AlwaysOn,
+                ProjectFilter::AlwaysOn => entry.section == ProjectSection::AlwaysOn,
                 ProjectFilter::Recent => entry.section == ProjectSection::Recent,
             };
 

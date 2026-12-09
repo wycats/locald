@@ -1142,20 +1142,6 @@
             "args": [],
             "subcommands": [
               {
-                "name": "attach",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "detach",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
                 "name": "editor",
                 "aliases": [],
                 "hidden": true,
@@ -1199,21 +1185,7 @@
                 "subcommands": []
               },
               {
-                "name": "start",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
                 "name": "status",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "stop",
                 "aliases": [],
                 "hidden": false,
                 "args": [],
@@ -1236,20 +1208,6 @@
               },
               {
                 "name": "list",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "pin",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "unpin",
                 "aliases": [],
                 "hidden": false,
                 "args": [],
@@ -1738,142 +1696,6 @@
         ],
         "subcommands": [
           {
-            "name": "attach",
-            "aliases": [],
-            "hidden": false,
-            "args": [
-              {
-                "long": "editor-id",
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "editor-name",
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "editor-pid",
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": true,
-                "positional": false
-              },
-              {
-                "long": "help",
-                "short": "h",
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "json",
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox-no-host-suspend",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "source",
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": null,
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": true
-              }
-            ],
-            "subcommands": []
-          },
-          {
-            "name": "detach",
-            "aliases": [],
-            "hidden": false,
-            "args": [
-              {
-                "long": "editor-id",
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "help",
-                "short": "h",
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox-no-host-suspend",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "source",
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": null,
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": true
-              }
-            ],
-            "subcommands": []
-          },
-          {
             "name": "editor",
             "aliases": [],
             "hidden": true,
@@ -2141,20 +1963,6 @@
             "args": [],
             "subcommands": [
               {
-                "name": "attach",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "detach",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
                 "name": "editor",
                 "aliases": [],
                 "hidden": true,
@@ -2205,21 +2013,7 @@
                 "subcommands": []
               },
               {
-                "name": "start",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
                 "name": "status",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "stop",
                 "aliases": [],
                 "hidden": false,
                 "args": [],
@@ -2324,46 +2118,6 @@
             "subcommands": []
           },
           {
-            "name": "start",
-            "aliases": [],
-            "hidden": false,
-            "args": [
-              {
-                "long": "help",
-                "short": "h",
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox-no-host-suspend",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": null,
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": true
-              }
-            ],
-            "subcommands": []
-          },
-          {
             "name": "status",
             "aliases": [],
             "hidden": false,
@@ -2379,46 +2133,6 @@
               {
                 "long": "json",
                 "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox-no-host-suspend",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": null,
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": true
-              }
-            ],
-            "subcommands": []
-          },
-          {
-            "name": "stop",
-            "aliases": [],
-            "hidden": false,
-            "args": [
-              {
-                "long": "help",
-                "short": "h",
                 "aliases": [],
                 "global": false,
                 "hidden": false,
@@ -2542,20 +2256,6 @@
                 "hidden": false,
                 "args": [],
                 "subcommands": []
-              },
-              {
-                "name": "pin",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "unpin",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
               }
             ]
           },
@@ -2587,86 +2287,6 @@
                 "global": true,
                 "hidden": false,
                 "positional": false
-              }
-            ],
-            "subcommands": []
-          },
-          {
-            "name": "pin",
-            "aliases": [],
-            "hidden": false,
-            "args": [
-              {
-                "long": "help",
-                "short": "h",
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox-no-host-suspend",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": null,
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": true
-              }
-            ],
-            "subcommands": []
-          },
-          {
-            "name": "unpin",
-            "aliases": [],
-            "hidden": false,
-            "args": [
-              {
-                "long": "help",
-                "short": "h",
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": "sandbox-no-host-suspend",
-                "short": null,
-                "aliases": [],
-                "global": true,
-                "hidden": false,
-                "positional": false
-              },
-              {
-                "long": null,
-                "short": null,
-                "aliases": [],
-                "global": false,
-                "hidden": false,
-                "positional": true
               }
             ],
             "subcommands": []

@@ -120,7 +120,7 @@ pub struct Attachment {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub enum ProjectFilter {
     Active,
-    Pinned,
+    AlwaysOn,
     Recent,
     All,
 }
@@ -141,8 +141,6 @@ pub struct ProjectStatusInfo {
     pub draft: Option<DraftInfo>,
     pub project_path: PathBuf,
     pub project_name: Option<String>,
-    #[serde(default)]
-    pub attachments: Vec<Attachment>,
     pub is_running: bool,
     #[serde(default)]
     pub services: Vec<String>,
@@ -161,8 +159,6 @@ pub struct ProjectListEntry {
     pub draft: Option<DraftInfo>,
     pub project_path: PathBuf,
     pub project_name: Option<String>,
-    #[serde(default)]
-    pub attachments: Vec<Attachment>,
     pub is_running: bool,
     pub section: ProjectSection,
     /// Daemon-owned desired availability and observed project lifecycle state.

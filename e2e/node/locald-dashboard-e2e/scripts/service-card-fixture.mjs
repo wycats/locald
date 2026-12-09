@@ -140,7 +140,6 @@ function fixtureProjects() {
     return {
       project_path: path,
       project_name: name,
-      attachments: [],
       is_running: !failed,
       section: failed ? "AlwaysOn" : "Active",
       availability: failed

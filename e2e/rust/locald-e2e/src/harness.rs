@@ -111,8 +111,8 @@ impl TestContext {
         Ok(output)
     }
 
-    /// Run quiet `up` to establish trusted launch context, then attach a
-    /// PID-backed editor owner for editor-lifecycle assertions that follow.
+    /// Run quiet `up` to establish trusted launch context, then register a
+    /// semantic VS Code editor owner for editor-lifecycle assertions that follow.
     pub async fn run_up_with_test_owner(
         &self,
         project_path: &std::path::Path,
@@ -127,27 +127,24 @@ impl TestContext {
             return Ok(up_output);
         }
 
-        let attach_output = self
+        let editor_output = self
             .run_cli(&[
                 "project",
-                "attach",
-                "--source",
                 "editor",
-                "--editor-name",
-                "locald-e2e",
-                "--editor-id",
+                "ensure",
+                "--window-id",
                 self.sandbox.as_str(),
-                "--editor-pid",
+                "--host-pid",
                 editor_pid.as_str(),
                 project_path,
             ])
             .await?;
-        if !attach_output.status.success() {
+        if !editor_output.status.success() {
             let _ = self.dump_logs().await;
             anyhow::bail!(
-                "locald project attach failed (status: {}). stderr: {}",
-                attach_output.status,
-                String::from_utf8_lossy(&attach_output.stderr)
+                "locald project editor ensure failed (status: {}). stderr: {}",
+                editor_output.status,
+                String::from_utf8_lossy(&editor_output.stderr)
             );
         }
 

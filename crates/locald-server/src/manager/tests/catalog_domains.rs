@@ -1978,7 +1978,6 @@ PATH = "/usr/bin:/bin"
         .await
         .expect("inspect replacement before semantic activity");
     assert_eq!(status.project_name.as_deref(), Some("replacement"));
-    assert!(status.attachments.is_empty());
     assert!(!status.is_running);
     let listed = manager
         .project_list(None)
@@ -1988,7 +1987,6 @@ PATH = "/usr/bin:/bin"
         .iter()
         .find(|entry| entry.project_path == canonical)
         .expect("replacement project is listed");
-    assert!(replacement_entry.attachments.is_empty());
     assert_eq!(replacement_entry.section, ProjectSection::Recent);
     assert!(!replacement_entry.is_running);
 
