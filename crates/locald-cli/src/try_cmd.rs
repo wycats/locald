@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use locald_core::{IpcRequest, IpcResponse, attachments::ProjectStatusInfo};
+use locald_core::{IpcRequest, IpcResponse, project::ProjectStatusInfo};
 use std::io::IsTerminal;
 
 /// One argument is shell source. Multiple arguments are literal argv, safely

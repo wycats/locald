@@ -1086,9 +1086,6 @@ async fn registry_clean_preserves_watcher_for_reused_worktree_path() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create process manager");
@@ -1168,9 +1165,6 @@ PATH = "/usr/bin:/bin"
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create clean/start process manager");
@@ -1250,14 +1244,10 @@ async fn metadata_only_reload_reuses_runtime_and_updates_exact_projections() {
     let registry = Arc::new(Mutex::new(Registry::with_path(
         dir.path().join("catalog.json"),
     )));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry.clone(),
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -1372,14 +1362,10 @@ async fn invalid_reload_preserves_previous_domain_and_runtime() {
     let registry = Arc::new(Mutex::new(Registry::with_path(
         dir.path().join("catalog.json"),
     )));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry.clone(),
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -4008,9 +3994,6 @@ async fn metrics_projection_carries_the_exact_instance_identity() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(Registry::default())),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create process manager");
@@ -4083,14 +4066,10 @@ async fn projection_change_suppresses_inflight_manager_status_event() {
     let dir = tempdir().expect("create temporary directory");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry,
-        attachments,
         None,
     )
     .expect("create process manager");

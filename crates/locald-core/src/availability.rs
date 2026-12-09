@@ -672,23 +672,6 @@ impl ProjectAvailability {
         Ok(RenewDemandResult::Renewed(self.demands[index].clone()))
     }
 
-    fn revalidate_demand(
-        &mut self,
-        key: &DemandKey,
-        now: SystemTime,
-    ) -> Result<RenewDemandResult, AvailabilityError> {
-        let Some(index) = self.demands.iter().position(|demand| &demand.key == key) else {
-            return Ok(RenewDemandResult::Missing);
-        };
-        self.demands[index]
-            .renew(now)
-            .map_err(|reason| AvailabilityError::Invariant { reason })?;
-        if self.demand_generation_is_effective(self.demands[index].generation) {
-            self.shutdown_cooldown_until = None;
-        }
-        Ok(RenewDemandResult::Renewed(self.demands[index].clone()))
-    }
-
     fn import_demand(
         &mut self,
         key: DemandKey,
@@ -927,10 +910,6 @@ pub enum AvailabilityBatchOperation {
     EnsureDemand(DemandKey),
     /// Passively renew a live demand without crossing a pause barrier.
     RenewDemand(DemandKey),
-    /// Revalidate a process-proven demand at its existing generation, even
-    /// when its lease deadline elapsed. A demand removed by an earlier sweep
-    /// remains absent because its generation provenance no longer exists.
-    RevalidateDemand(DemandKey),
     /// Import one legacy hold with its original acquisition time. An already
     /// expired hold is ignored instead of receiving a fresh lease window.
     ImportDemand {
@@ -1158,7 +1137,6 @@ fn validate_batch_operation(
     let demand = match operation {
         AvailabilityBatchOperation::EnsureDemand(key)
         | AvailabilityBatchOperation::RenewDemand(key)
-        | AvailabilityBatchOperation::RevalidateDemand(key)
         | AvailabilityBatchOperation::ReleaseDemand(key)
         | AvailabilityBatchOperation::ImportDemand { key, .. } => Some(key),
         AvailabilityBatchOperation::Initialize
@@ -1211,11 +1189,6 @@ fn apply_batch_operation(
         AvailabilityBatchOperation::RenewDemand(key) => {
             if let AvailabilityStateImage::Present(availability) = image {
                 let _result = availability.renew_demand(key, effective_at)?;
-            }
-        }
-        AvailabilityBatchOperation::RevalidateDemand(key) => {
-            if let AvailabilityStateImage::Present(availability) = image {
-                let _result = availability.revalidate_demand(key, effective_at)?;
             }
         }
         AvailabilityBatchOperation::ImportDemand { key, acquired_at } => {
@@ -2307,7 +2280,6 @@ mod tests {
         let key = DemandKey::vs_code_window("window-42").expect("construct window demand");
         let operations = [
             AvailabilityBatchOperation::RenewDemand(key.clone()),
-            AvailabilityBatchOperation::RevalidateDemand(key.clone()),
             AvailabilityBatchOperation::ReleaseDemand(key.clone()),
             AvailabilityBatchOperation::ImportDemand {
                 key,
@@ -2416,68 +2388,6 @@ mod tests {
         assert_eq!(resumed.activity_generation(), 2);
         assert!(!resumed.is_paused());
         assert!(resumed.desired_up_at(clock.time()));
-    }
-
-    #[tokio::test]
-    async fn revalidation_extends_an_expired_lease_at_its_original_generation() {
-        let fixture = Fixture::new();
-        let clock = FakeClock::new(START_SECONDS);
-        let project_instance_id = instance_id(35);
-        let mut store = fake_store(&fixture, project_instance_id, clock.clone()).await;
-        let window = DemandKey::vs_code_window("window-42").expect("construct window demand");
-        store
-            .apply_batch(
-                &AvailabilityBatch::new(clock.time())
-                    .with_operation(AvailabilityBatchOperation::EnsureDemand(window.clone()))
-                    .with_operation(AvailabilityBatchOperation::PauseProject),
-            )
-            .await
-            .expect("seed paused window demand");
-
-        clock.advance(VSCODE_DEMAND_TTL + Duration::from_secs(1));
-        store
-            .apply_batch(
-                &AvailabilityBatch::new(clock.time())
-                    .with_operation(AvailabilityBatchOperation::RevalidateDemand(window)),
-            )
-            .await
-            .expect("revalidate live owner");
-
-        let snapshot = store.snapshot().await.expect("load revalidated state");
-        assert_eq!(snapshot.activity_generation(), 1);
-        assert!(snapshot.is_paused());
-        assert_eq!(snapshot.demands().len(), 1);
-        assert_eq!(
-            snapshot.demands()[0].expires_at(),
-            Some(clock.time() + VSCODE_DEMAND_TTL)
-        );
-        assert!(!snapshot.desired_up_at(clock.time()));
-    }
-
-    #[tokio::test]
-    async fn revalidation_does_not_recreate_a_swept_lease() {
-        let fixture = Fixture::new();
-        let clock = FakeClock::new(START_SECONDS);
-        let project_instance_id = instance_id(36);
-        let mut store = fake_store(&fixture, project_instance_id, clock.clone()).await;
-        let window = DemandKey::vs_code_window("window-42").expect("construct window demand");
-        store
-            .ensure_demand(window.clone())
-            .await
-            .expect("seed window demand");
-        clock.advance(VSCODE_DEMAND_TTL + Duration::from_secs(1));
-        store.expire_demands().await.expect("sweep expired demand");
-
-        store
-            .apply_batch(
-                &AvailabilityBatch::new(clock.time())
-                    .with_operation(AvailabilityBatchOperation::RevalidateDemand(window)),
-            )
-            .await
-            .expect("apply missing revalidation");
-        let snapshot = store.snapshot().await.expect("load swept state");
-        assert_eq!(snapshot.activity_generation(), 1);
-        assert!(snapshot.demands().is_empty());
     }
 
     #[tokio::test]

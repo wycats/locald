@@ -8,9 +8,6 @@
 #[cfg(test)]
 use super::ConfigPublicationHook;
 use super::ProcessManager;
-use crate::lifecycle_transaction::{
-    CatalogTransactionImages, LifecycleTransaction, LifecycleTransactionKind,
-};
 use anyhow::{Context, Result};
 use locald_core::{
     CatalogPresence, LocatorVerification, ProjectInstanceId, ProjectInstanceOrigin,
@@ -276,15 +273,9 @@ impl ProcessManager {
             let catalog_base = self.publication.registry().lock().await.clone();
             let mut catalog_target = catalog_base.clone();
             catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
-            let transaction = LifecycleTransaction::new(
-                LifecycleTransactionKind::LifecycleMutation,
-                self.availability.now(),
-                Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
-                Vec::new(),
-                None,
-            )?;
-            self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
-                .await?;
+            self.publish_catalog_transition_locked(&publication, catalog_base, catalog_target)
+                .await
+                .into_result()?;
         }
         self.publisher
             .authority()
@@ -373,15 +364,9 @@ impl ProcessManager {
         let catalog_base = self.publication.registry().lock().await.clone();
         let mut catalog_target = catalog_base.clone();
         catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
-        let transaction = LifecycleTransaction::new(
-            LifecycleTransactionKind::LifecycleMutation,
-            self.availability.now(),
-            Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
-            Vec::new(),
-            None,
-        )?;
-        self.create_and_apply_lifecycle_transaction_locked(&publication, &transaction)
-            .await?;
+        self.publish_catalog_transition_locked(&publication, catalog_base, catalog_target)
+            .await
+            .into_result()?;
         Ok(Some(path))
     }
 

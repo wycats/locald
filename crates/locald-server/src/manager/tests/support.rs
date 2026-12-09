@@ -1113,7 +1113,6 @@ pub(super) struct TestManagerBuilder {
     root: PathBuf,
     notify_socket: Option<PathBuf>,
     catalog: Option<Registry>,
-    attachments: Option<AttachmentStore>,
     availability_data_dir: Option<PathBuf>,
     clock: SharedAvailabilityClock,
     host_writer: Option<Arc<dyn HostSetWriter>>,
@@ -1125,7 +1124,6 @@ impl TestManagerBuilder {
             root: root.as_ref().to_path_buf(),
             notify_socket: None,
             catalog: None,
-            attachments: None,
             availability_data_dir: None,
             clock: SharedAvailabilityClock::system(),
             host_writer: None,
@@ -1139,11 +1137,6 @@ impl TestManagerBuilder {
 
     pub(super) fn catalog(mut self, catalog: Registry) -> Self {
         self.catalog = Some(catalog);
-        self
-    }
-
-    pub(super) fn attachments(mut self, attachments: AttachmentStore) -> Self {
-        self.attachments = Some(attachments);
         self
     }
 
@@ -1166,9 +1159,6 @@ impl TestManagerBuilder {
         let catalog = self
             .catalog
             .unwrap_or_else(|| Registry::with_path(self.root.join("catalog.json")));
-        let attachments = self
-            .attachments
-            .unwrap_or_else(|| AttachmentStore::new(self.root.join("attachments.json")));
         let availability_data_dir = self
             .availability_data_dir
             .unwrap_or_else(|| self.root.join("availability-data"));
@@ -1177,7 +1167,6 @@ impl TestManagerBuilder {
                 .unwrap_or_else(|| self.root.join("notify.sock")),
             Arc::new(StateManager::with_path(self.root.join("state.json"))),
             Arc::new(Mutex::new(catalog)),
-            Arc::new(Mutex::new(attachments)),
             None,
             availability_data_dir,
             self.clock,
@@ -1675,7 +1664,6 @@ pub(super) async fn unregistered_replacement_fixture(
     let host_calls = Arc::new(StdMutex::new(Vec::new()));
     let manager = TestManagerBuilder::new(root)
         .catalog(catalog)
-        .attachments(attachments)
         .availability_data_dir(availability_data_dir.clone())
         .host_writer(MockHostSetWriter::recording(Arc::clone(&host_calls)))
         .build();

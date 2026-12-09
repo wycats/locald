@@ -335,9 +335,6 @@ domains = ["retained"]
         Arc::new(Mutex::new(Registry::with_path(
             directory.path().join("catalog.json"),
         ))),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create publisher serialization manager");
@@ -676,7 +673,6 @@ async fn cold_v1_migration_backs_up_and_publishes_one_restart_stable_authority()
         dir.path().join("notify.sock"),
         state_manager,
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(legacy_attachments)),
         None,
         availability_data_dir.clone(),
     )
@@ -731,10 +727,12 @@ async fn cold_v1_migration_backs_up_and_publishes_one_restart_stable_authority()
             "missing migrated demand {expected:?}"
         );
     }
-    let migrated_editor = manager
-        .attachments
-        .lock()
+    let mut migrated_attachments = AttachmentStore::new(paths.legacy_attachments.clone());
+    migrated_attachments
+        .load_exact()
         .await
+        .expect("reload migrated compatibility state");
+    let migrated_editor = migrated_attachments
         .attachments_for(&project_path)
         .into_iter()
         .find(|attachment| attachment.source == editor_source)
@@ -773,7 +771,6 @@ async fn cold_v1_migration_backs_up_and_publishes_one_restart_stable_authority()
         dir.path().join("fresh-notify.sock"),
         Arc::new(StateManager::with_path(paths.legacy_runtime_state.clone())),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(attachments)),
         None,
         availability_data_dir.clone(),
     )
@@ -1469,14 +1466,10 @@ async fn registry_clean_synchronizes_released_domain_claims() {
 
     let registry = Arc::new(Mutex::new(catalog));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry,
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -1575,14 +1568,10 @@ domain = "reload.localhost"
 
     let registry = Arc::new(Mutex::new(catalog));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry.clone(),
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -1672,14 +1661,10 @@ async fn removing_project_synchronizes_released_domain_claims() {
 
     let registry = Arc::new(Mutex::new(catalog));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let mut manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry.clone(),
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -1757,9 +1742,6 @@ health_check = { type = "http", path = "/ready", interval = 2, timeout = 3 }
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry,
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create published service manager");
@@ -1904,9 +1886,6 @@ domains = ["existing"]
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create catalogued publisher manager");
@@ -2040,9 +2019,6 @@ domains = ["existing"]
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create timed-out publisher manager");
@@ -2231,9 +2207,6 @@ domains = ["workbench"]
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry,
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create queued publisher manager");
@@ -2371,9 +2344,6 @@ domains = ["new"]
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create published route-origin manager");
@@ -2472,9 +2442,6 @@ domains = ["workbench"]
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create exact published-status manager");
@@ -2550,9 +2517,6 @@ domains = ["workbench"]
         Arc::new(Mutex::new(Registry::with_path(
             directory.path().join("catalog.json"),
         ))),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create published projection manager");
@@ -2624,9 +2588,6 @@ domains = ["workbench"]
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         Arc::new(Mutex::new(Registry::with_path(
             directory.path().join("catalog.json"),
-        ))),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
         ))),
         None,
     )
@@ -2877,9 +2838,6 @@ domains = ["workbench"]
         Arc::new(Mutex::new(Registry::with_path(
             directory.path().join("catalog.json"),
         ))),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create publisher pause manager");
@@ -2908,9 +2866,6 @@ domains = ["workbench"]
         directory.path().join("restart-notify.sock"),
         Arc::new(StateManager::with_path(state_path)),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("restart-attachments.json"),
-        ))),
         None,
     )
     .expect("create restarted publisher pause manager");
@@ -3047,9 +3002,6 @@ WORKBENCH_ORIGIN = "${services.workbench.origin}"
         Arc::new(Mutex::new(Registry::with_path(
             directory.path().join("catalog.json"),
         ))),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create published interpolation manager");
@@ -3118,9 +3070,6 @@ domains = ["workbench"]
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry.clone(),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create published-only manager");
@@ -3218,9 +3167,6 @@ domains = ["workbench"]
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry,
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create mixed stop-all manager");

@@ -352,8 +352,8 @@ impl Draft {
     pub(crate) fn contents(&self) -> Result<String> {
         Ok(toml::to_string_pretty(&self.config)?)
     }
-    pub(crate) fn info(&self) -> Result<locald_core::attachments::DraftInfo> {
-        Ok(locald_core::attachments::DraftInfo {
+    pub(crate) fn info(&self) -> Result<locald_core::project::DraftInfo> {
+        Ok(locald_core::project::DraftInfo {
             configuration: self.contents()?,
             terminal: self.terminal.clone(),
         })

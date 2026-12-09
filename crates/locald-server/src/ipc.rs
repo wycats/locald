@@ -3,9 +3,9 @@ use crate::agent_context::AgentWorkspaceResolutionError;
 use crate::container::ContainerManager;
 use crate::manager::{InstanceLogEntry, ProcessManager};
 use anyhow::{Context, Result};
-use locald_core::attachments::EditorSession;
 use locald_core::config::LocaldConfig;
 use locald_core::ipc::{DaemonIdentity, EnsureProjectResult, LogEntry, MAX_IPC_REQUEST_BYTES};
+use locald_core::project::EditorSession;
 use locald_core::{AgentWorkspaceContext, DemandKey, IpcRequest, IpcResponse, ProjectInstanceId};
 use std::ffi::{OsStr, OsString};
 #[cfg(target_os = "macos")]

@@ -116,6 +116,11 @@ pub mod registry;
 pub use registry::Registry;
 pub mod attachments;
 pub mod identity;
+pub mod project;
+#[doc(inline)]
+pub use project::{
+    DraftInfo, EditorSession, ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo,
+};
 pub mod resolver;
 pub mod worktree;
 #[doc(inline)]

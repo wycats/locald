@@ -5,7 +5,8 @@
 
 #![allow(clippy::redundant_pub_crate)] // Explicitly mark the crate-internal journal surface.
 
-use locald_core::attachments::AttachmentStoreSnapshot;
+use anyhow::{Context, Result};
+use locald_core::attachments::{AttachmentStore, AttachmentStoreSnapshot};
 use locald_core::catalog::CATALOG_VERSION;
 use locald_core::{PreparedAvailabilityBatch, ProjectCatalog};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -573,6 +574,15 @@ impl LifecycleRecoveryPreflight {
     }
 
     #[must_use]
+    pub(crate) fn needs_legacy_attachments(&self) -> bool {
+        self.marker.is_none()
+            || self
+                .transaction
+                .as_ref()
+                .is_some_and(|transaction| transaction.attachments().is_some())
+    }
+
+    #[must_use]
     pub(crate) fn requires_exact_attachment_authority(&self) -> bool {
         self.marker.is_some()
             || self.transaction.as_ref().is_some_and(|transaction| {
@@ -599,6 +609,109 @@ impl LifecycleRecoveryPreflight {
 
     pub(crate) fn into_parts(self) -> (Option<LifecycleTransaction>, Option<V1MigrationMarker>) {
         (self.transaction, self.marker)
+    }
+}
+
+/// Load the legacy `attachments.json` compatibility store for one-time `v0.1.0`
+/// migration or in-flight `v0.1.1` journal replay. Steady-state boots where
+/// `preflight.needs_legacy_attachments()` is `false` never call this.
+pub(crate) async fn load_attachment_store_for_lifecycle_recovery(
+    store: &mut AttachmentStore,
+    preflight: &LifecycleRecoveryPreflight,
+) -> Result<()> {
+    if let Some(images) = preflight.pending_legacy_attachment_images() {
+        let exact_error = match store
+            .load_exact_transaction_image(images.base(), images.target())
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+
+        let compatibility_path = store.storage_path();
+        let legacy_input = if crate::path_entry_exists(compatibility_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to inspect lifecycle compatibility state `{}` after exact v2 parsing failed",
+                    compatibility_path.display()
+                )
+            })?
+        {
+            Some(tokio::fs::read(compatibility_path).await.with_context(|| {
+                format!(
+                    "Failed to read existing lifecycle compatibility state `{}` after exact v2 parsing failed: {exact_error:#}",
+                    compatibility_path.display()
+                )
+            })?)
+        } else {
+            None
+        };
+        let declares_exact_v2 = legacy_input.as_ref().is_some_and(|content| {
+            serde_json::from_slice::<serde_json::Value>(content).is_ok_and(|value| {
+                value
+                    .as_object()
+                    .is_some_and(|object| object.contains_key("instance_owners"))
+            })
+        });
+        if declares_exact_v2 {
+            return Err(exact_error).with_context(|| {
+                format!(
+                    "Lifecycle compatibility state `{}` declares exact v2 shape and cannot fall back to legacy parsing",
+                    compatibility_path.display()
+                )
+            });
+        }
+
+        let mut legacy = AttachmentStore::new(store.storage_path().to_path_buf());
+        legacy.load().await.with_context(|| {
+            format!(
+                "Failed to parse legacy lifecycle compatibility state `{}` after exact v2 parsing failed: {exact_error:#}",
+                store.storage_path().display()
+            )
+        })?;
+        match legacy_input {
+            Some(expected) => {
+                let current = tokio::fs::read(store.storage_path()).await.with_context(|| {
+                    format!(
+                        "Failed to re-read lifecycle compatibility state `{}` after legacy parsing",
+                        store.storage_path().display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    current == expected,
+                    "lifecycle compatibility state `{}` changed while legacy recovery was loading it",
+                    store.storage_path().display()
+                );
+            }
+            None => {
+                anyhow::ensure!(
+                    !crate::path_entry_exists(store.storage_path())
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed to re-inspect absent lifecycle compatibility state `{}` after legacy parsing",
+                                store.storage_path().display()
+                            )
+                        })?,
+                    "lifecycle compatibility state `{}` appeared while legacy recovery was loading it",
+                    store.storage_path().display()
+                );
+            }
+        }
+        anyhow::ensure!(
+            legacy.snapshot() == *images.base(),
+            "compatibility state `{}` is not exact v2 and its permissive legacy projection does not match the journal base; exact v2 parsing failed: {exact_error:#}",
+            store.storage_path().display()
+        );
+        *store = legacy;
+        return Ok(());
+    }
+
+    if preflight.requires_exact_attachment_authority() {
+        store.load_exact().await
+    } else {
+        store.load().await
     }
 }
 

@@ -1566,14 +1566,10 @@ async fn prepublication_plan_covers_dot_env_changes_and_dependents() {
     let project_path = dir.path().join("reload-project");
     let registry = Arc::new(Mutex::new(Registry::default()));
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry,
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -1695,9 +1691,6 @@ async fn prepublication_plan_uses_candidate_semantic_origin() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(Registry::default())),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create process manager");
@@ -1896,14 +1889,10 @@ async fn service_env_rejects_a_foreign_instance_dependency() {
     let dir = tempdir().expect("create temporary directory");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry,
-        attachments,
         None,
     )
     .expect("create process manager");
@@ -1973,14 +1962,10 @@ async fn stopped_controller_drops_inflight_metrics() {
     let dir = tempdir().expect("create temporary directory");
     let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let attachments = Arc::new(Mutex::new(AttachmentStore::new(
-        dir.path().join("attachments.json"),
-    )));
     let manager = ProcessManager::new(
         dir.path().join("notify.sock"),
         state_manager,
         registry,
-        attachments,
         None,
     )
     .expect("create process manager");

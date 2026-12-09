@@ -63,14 +63,7 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
         .await
         .expect("inspect editor project");
     assert!(
-        manager
-            .attachments
-            .lock()
-            .await
-            .snapshot()
-            .project(&project_path)
-            .attachments
-            .is_empty(),
+        !dir.path().join("attachments.json").exists(),
         "semantic editor ensure must not dual-write AttachmentStore"
     );
     let availability = status
@@ -90,14 +83,7 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
             .expect("renew editor heartbeat through a config-file locator")
     );
     assert!(
-        manager
-            .attachments
-            .lock()
-            .await
-            .snapshot()
-            .project(&project_path)
-            .attachments
-            .is_empty(),
+        !dir.path().join("attachments.json").exists(),
         "semantic editor renew must not write AttachmentStore"
     );
     let renewed = manager
@@ -553,7 +539,6 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(paths.legacy_runtime_state.clone())),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(legacy_attachments)),
         None,
         availability_data_dir.clone(),
     )
@@ -590,38 +575,6 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
             .get(&normalized_project_path)
             .is_some_and(|record| record.pinned)
     );
-    assert!(manager.attachments.lock().await.is_stopped(&project_path));
-    {
-        let mut attachments = manager.attachments.lock().await;
-        let base = attachments.snapshot();
-        let mut target = base.clone();
-        let mut deferred = target.project(&project_path).attachments;
-        assert!(
-            deferred
-                .iter()
-                .any(|attachment| attachment.source == editor_source)
-        );
-        assert!(
-            deferred
-                .iter()
-                .any(|attachment| matches!(attachment.source, AttachmentSource::Runtime))
-        );
-        assert!(
-            !deferred
-                .iter()
-                .any(|attachment| matches!(attachment.source, AttachmentSource::Pin))
-        );
-        for attachment in &mut deferred {
-            if matches!(attachment.source, AttachmentSource::Runtime) {
-                attachment.created_at = SystemTime::UNIX_EPOCH;
-            }
-        }
-        target.replace_project(&project_path, deferred, true);
-        attachments
-            .replace_snapshot(target)
-            .await
-            .expect("age deferred Runtime compatibility evidence");
-    }
 
     std::fs::create_dir_all(&project_path).expect("materialize deferred project");
     write_availability_worker_config(
@@ -630,36 +583,6 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         "deferred-v1.localhost",
         &["web"],
     );
-    let catalog_base = manager.publication.registry().lock().await.clone();
-    let mut catalog_target = catalog_base.clone();
-    let discovery = Registry::discover(project_path.clone())
-        .await
-        .expect("discover materialized deferred project");
-    let probe_instance = catalog_target
-        .register_project(discovery, Some("deferred-v1".to_owned()))
-        .expect("probe deferred registration target");
-    let probe_target = CataloguedLifecycleTarget {
-        instance_id: probe_instance,
-        path: project_path.clone(),
-        catalog_base,
-        catalog_target,
-    };
-    let probe_evidence = ProcessManager::compatibility_evidence_for_target(
-        &manager.attachments.lock().await.snapshot(),
-        &probe_target,
-        SystemTime::now(),
-    );
-    assert!(probe_evidence.manually_stopped);
-    assert_eq!(probe_evidence.attachments.len(), 2);
-    assert!(
-        probe_evidence
-            .attachments
-            .iter()
-            .any(|item| item.attachment.source == editor_source && item.alive)
-    );
-    assert!(probe_evidence.attachments.iter().any(|item| {
-        matches!(item.attachment.source, AttachmentSource::Runtime) && !item.alive
-    }));
     let (instance_id, pending) = manager
         .start_runtime(
             project_path.clone(),
@@ -677,41 +600,10 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
         .snapshot()
         .await
         .expect("read materialized deferred availability");
-    let editor_demand = availability_demand_for_attachment_source(&editor_source)
-        .expect("map deferred editor owner")
-        .expect("deferred editor owner has a demand");
     assert!(materialized.always_on());
-    assert!(materialized.is_paused(), "{materialized:#?}");
+    assert!(!materialized.is_paused(), "{materialized:#?}");
     assert_eq!(materialized.trusted_launch_path(), None);
-    assert!(
-        materialized
-            .demands()
-            .iter()
-            .any(|lease| lease.key() == &editor_demand)
-    );
-    assert!(
-        !materialized
-            .demands()
-            .iter()
-            .any(|lease| lease.key() == &DemandKey::manual_cli())
-    );
-    let attachments = manager.attachments.lock().await.snapshot();
-    assert_eq!(attachments.instance_owner(&project_path), Some(instance_id));
-    assert!(attachments.project(&project_path).manually_stopped);
-    assert!(
-        attachments
-            .project(&project_path)
-            .attachments
-            .iter()
-            .any(|attachment| attachment.source == editor_source)
-    );
-    assert!(
-        !attachments
-            .project(&project_path)
-            .attachments
-            .iter()
-            .any(|attachment| matches!(attachment.source, AttachmentSource::Runtime))
-    );
+    assert!(materialized.demands().is_empty());
     assert!(
         manager
             .publication
@@ -740,12 +632,6 @@ async fn deferred_v1_evidence_materializes_into_initial_availability_authority()
             .demands()
             .iter()
             .any(|lease| lease.key() == &DemandKey::manual_cli())
-    );
-    assert!(
-        resumed
-            .demands()
-            .iter()
-            .any(|lease| lease.key() == &editor_demand)
     );
 }
 
@@ -791,7 +677,6 @@ async fn stop_all_suppresses_managed_services_without_pausing_availability() {
             .await
             .contains(&ServiceKey::new(instance_id, "web"))
     );
-    assert!(!manager.attachments.lock().await.is_stopped(&project_path));
 }
 
 #[tokio::test]
@@ -2158,9 +2043,6 @@ async fn queued_retry_does_not_reenter_after_an_ordinary_slow_start() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         availability_data_dir,
         SharedAvailabilityClock::new(clock.clone()),
@@ -2268,9 +2150,6 @@ async fn busy_first_retry_does_not_starve_a_later_due_project() {
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         availability_data_dir,
         SharedAvailabilityClock::new(clock.clone()),
@@ -5223,9 +5102,6 @@ async fn fresh_daemon_restores_an_availability_managed_always_on_project() {
         dir.path().join("fresh-notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         availability_data_dir,
     )
@@ -5306,9 +5182,6 @@ async fn always_on_restore_without_launch_context_fails_with_stable_guidance() {
         dir.path().join("fresh-notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         availability_data_dir,
     )
@@ -5418,9 +5291,6 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
         dir.path().join("fresh-notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         availability_data_dir,
     )
@@ -5482,9 +5352,6 @@ domain = "empty-project.localhost"
         directory.path().join("notify.sock"),
         Arc::new(StateManager::with_path(directory.path().join("state.json"))),
         registry,
-        Arc::new(Mutex::new(AttachmentStore::new(
-            directory.path().join("attachments.json"),
-        ))),
         None,
     )
     .expect("create empty project manager");
@@ -5676,9 +5543,6 @@ PATH = "/usr/bin:/bin"
         dir.path().join("notify.sock"),
         Arc::new(StateManager::with_path(dir.path().join("state.json"))),
         Arc::new(Mutex::new(catalog)),
-        Arc::new(Mutex::new(AttachmentStore::new(
-            dir.path().join("attachments.json"),
-        ))),
         None,
         availability_data_dir.clone(),
         SharedAvailabilityClock::new(clock.clone()),
