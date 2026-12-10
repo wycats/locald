@@ -42,10 +42,72 @@ pub fn send_request(request: &IpcRequest) -> CliResult<IpcResponse> {
 pub fn probe(request: &IpcRequest) -> CliResult<IpcResponse> {
     let (mut stream, _) = connect_to_daemon()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    locald_utils::ipc::write_before(&mut stream, &serialize_request(request)?, deadline)?;
-    let bytes =
-        locald_utils::ipc::read_before(&mut stream, deadline, MAX_IPC_REQUEST_BYTES, false)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    send_request_on_stream_before(&mut stream, request, deadline)
+}
+
+/// Unwrap an IPC response expecting `IpcResponse::Ok`, mapping `IpcResponse::Error`
+/// through `on_error` and any other variant to an unexpected-response error.
+pub fn expect_ok_response(
+    response: IpcResponse,
+    on_error: impl FnOnce(String) -> CliError,
+) -> CliResult<()> {
+    match response {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error(message) => Err(on_error(message)),
+        other => Err(unexpected_response(other)),
+    }
+}
+
+/// Send an IPC request and expect `IpcResponse::Ok`.
+///
+/// When `error_context` is `Some(context)`, daemon `IpcResponse::Error(msg)` is formatted
+/// as `"{CROSS} {context}: {msg}"`; when `None`, the daemon error message is returned as-is.
+pub fn send_ok(request: &IpcRequest, error_context: Option<&str>) -> CliResult<()> {
+    let response = send_request(request)?;
+    expect_ok_response(response, |message| {
+        format_ipc_error(error_context, &message)
+    })
+}
+
+/// Send an IPC request and extract the expected response variant.
+///
+/// Handles `IpcResponse::Error` and unexpected variants uniformly.
+pub fn send_expect<T>(
+    request: &IpcRequest,
+    error_context: Option<&str>,
+    extract: impl FnOnce(IpcResponse) -> CliResult<T>,
+) -> CliResult<T> {
+    match send_request(request)? {
+        IpcResponse::Error(message) => Err(format_ipc_error(error_context, &message)),
+        other => extract(other),
+    }
+}
+
+fn format_ipc_error(error_context: Option<&str>, message: &str) -> CliError {
+    error_context.map_or_else(
+        || CliError::message(message.to_owned()),
+        |context| CliError::message(format!("{} {context}: {message}", crate::style::CROSS)),
+    )
+}
+
+pub fn unexpected_response(response: IpcResponse) -> CliError {
+    CliError::message(format!("Unexpected response: {response:?}"))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_peer_uid(stream: &UnixStream, expected_uid: u32, socket_display: &str) -> CliResult<()> {
+    let (peer_uid, _) = nix::unistd::getpeereid(stream).map_err(|error| {
+        CliError::message(format!(
+            "Failed to authenticate locald at {socket_display}: {error}"
+        ))
+    })?;
+    if peer_uid.as_raw() != expected_uid {
+        return Err(CliError::message(format!(
+            "Refusing privileged locald operation: daemon at {socket_display} belongs to uid {}, expected uid {expected_uid}.",
+            peer_uid.as_raw()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -61,17 +123,7 @@ fn send_request_on_verified_stream(
     expected_uid: u32,
     socket_display: &str,
 ) -> CliResult<IpcResponse> {
-    let (peer_uid, _) = nix::unistd::getpeereid(&*stream).map_err(|error| {
-        CliError::message(format!(
-            "Failed to authenticate locald at {socket_display}: {error}"
-        ))
-    })?;
-    if peer_uid.as_raw() != expected_uid {
-        return Err(CliError::message(format!(
-            "Refusing privileged locald operation: daemon at {socket_display} belongs to uid {}, expected uid {expected_uid}.",
-            peer_uid.as_raw()
-        )));
-    }
+    verify_peer_uid(stream, expected_uid, socket_display)?;
     send_request_on_stream(stream, request)
 }
 
@@ -83,67 +135,20 @@ pub fn send_request_on_verified_stream_with_timeout(
     socket_display: &str,
     timeout: std::time::Duration,
 ) -> CliResult<IpcResponse> {
-    stream.set_write_timeout(Some(timeout)).map_err(|error| {
-        CliError::message(format!(
-            "Failed to bound the locald shutdown request at {socket_display}: {error}"
-        ))
-    })?;
-    let (peer_uid, _) = nix::unistd::getpeereid(&*stream).map_err(|error| {
-        CliError::message(format!(
-            "Failed to authenticate locald at {socket_display}: {error}"
-        ))
-    })?;
-    if peer_uid.as_raw() != expected_uid {
-        return Err(CliError::message(format!(
-            "Refusing privileged locald operation: daemon at {socket_display} belongs to uid {}, expected uid {expected_uid}.",
-            peer_uid.as_raw()
-        )));
-    }
-
-    let request_bytes = serialize_request(request)?;
-    stream.write_all(&request_bytes).map_err(|error| {
-        CliError::message(format!(
-            "Failed to send the locald shutdown request at {socket_display}: {error}"
-        ))
-    })?;
-
+    verify_peer_uid(stream, expected_uid, socket_display)?;
     let deadline = std::time::Instant::now() + timeout;
-    let mut response_bytes = Vec::new();
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out waiting for locald shutdown response",
-            )
-            .into());
-        }
-        stream.set_read_timeout(Some(remaining)).map_err(|error| {
-            CliError::message(format!(
-                "Failed to bound the locald shutdown response at {socket_display}: {error}"
-            ))
-        })?;
-        let mut chunk = [0_u8; 4096];
-        let count = stream.read(&mut chunk).map_err(|error| {
-            CliError::message(format!(
-                "Failed to read the locald shutdown response at {socket_display}: {error}"
-            ))
-        })?;
-        if count == 0 {
-            break;
-        }
-        response_bytes.extend_from_slice(&chunk[..count]);
-        if response_bytes.len() > MAX_IPC_REQUEST_BYTES {
-            return Err(CliError::message(format!(
-                "locald shutdown response is too large (maximum is {MAX_IPC_REQUEST_BYTES} bytes)"
-            )));
-        }
-        match serde_json::from_slice::<IpcResponse>(&response_bytes) {
-            Ok(response) => return Ok(response),
-            Err(error) if error.is_eof() => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
+    send_request_on_stream_before(stream, request, deadline)
+}
+
+fn send_request_on_stream_before(
+    stream: &mut UnixStream,
+    request: &IpcRequest,
+    deadline: std::time::Instant,
+) -> CliResult<IpcResponse> {
+    let request_bytes = serialize_request(request)?;
+    locald_utils::ipc::write_before(stream, &request_bytes, deadline)?;
+    let response_bytes =
+        locald_utils::ipc::read_before(stream, deadline, MAX_IPC_REQUEST_BYTES, false)?;
     if response_bytes.is_empty() {
         return Err(DaemonError::RequestFailed {
             message: "daemon closed the connection without a response".to_owned(),
@@ -269,7 +274,10 @@ fn stream_boot_events_response_on_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{send_request_on_stream, serialize_request, stream_boot_events_response_on_stream};
+    use super::{
+        expect_ok_response, format_ipc_error, send_request_on_stream,
+        send_request_on_stream_before, serialize_request, stream_boot_events_response_on_stream,
+    };
     #[cfg(target_os = "macos")]
     use super::{send_request_on_verified_stream, send_request_on_verified_stream_with_timeout};
     use locald_core::{
@@ -508,6 +516,55 @@ mod tests {
             error.to_string().contains("timed out")
                 || error.to_string().contains("temporarily unavailable"),
             "unexpected timeout error: {error}"
+        );
+    }
+
+    #[test]
+    fn expect_ok_response_maps_errors_and_unexpected_variants() {
+        expect_ok_response(IpcResponse::Ok, crate::error::CliError::message)
+            .expect("Ok response succeeds");
+
+        let with_context = expect_ok_response(IpcResponse::Error("boom".to_owned()), |msg| {
+            format_ipc_error(Some("Failed to pause project"), &msg)
+        })
+        .expect_err("Error response fails");
+        assert!(
+            with_context
+                .to_string()
+                .contains("Failed to pause project: boom")
+        );
+
+        let raw = expect_ok_response(IpcResponse::Error("boom".to_owned()), |msg| {
+            format_ipc_error(None, &msg)
+        })
+        .expect_err("Error response fails");
+        assert_eq!(raw.to_string(), "boom");
+
+        let unexpected = expect_ok_response(IpcResponse::Pong, crate::error::CliError::message)
+            .expect_err("Non-Ok variant fails");
+        assert!(unexpected.to_string().contains("Unexpected response: Pong"));
+    }
+
+    #[test]
+    fn bounded_stream_request_reports_empty_response() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let server_thread = thread::spawn(move || {
+            let mut server = server;
+            let mut request = [0; 1024];
+            let _ = server.read(&mut request).unwrap();
+        });
+
+        let err = send_request_on_stream_before(
+            &mut client,
+            &IpcRequest::Ping,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .expect_err("EOF without response must fail");
+        server_thread.join().unwrap();
+
+        assert!(
+            err.to_string()
+                .contains("daemon closed the connection without a response")
         );
     }
 }
