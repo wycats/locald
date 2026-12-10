@@ -87,6 +87,8 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use locald_core::Clock;
 #[cfg(test)]
+use locald_core::DomainName;
+#[cfg(test)]
 use locald_core::attachments::{
     Attachment, AttachmentSource, AttachmentStore, AttachmentStoreSnapshot,
 };
@@ -107,8 +109,8 @@ use locald_core::state::{
     PersistedProcessIdentity, PersistedServiceState, ServerState, ServiceState,
 };
 use locald_core::{
-    AgentConversationKey, CatalogPresence, DomainName, ProjectAvailabilityStatus,
-    ProjectInstanceId, SharedDomainIndex,
+    AgentConversationKey, CatalogPresence, ProjectAvailabilityStatus, ProjectInstanceId,
+    SharedDomainIndex,
 };
 #[cfg(test)]
 use locald_core::{
@@ -537,12 +539,6 @@ impl ProcessManager {
         self.publication.hosts_domains()
     }
 
-    /// Return validated exact names for a privileged hosts-file writer.
-    #[must_use]
-    pub fn hosts_domain_names(&self) -> Vec<DomainName> {
-        self.publication.hosts_domain_names()
-    }
-
     fn effective_service_env(
         config: &LocaldConfig,
         dot_env_vars: &HashMap<String, String>,
@@ -875,22 +871,12 @@ impl ProcessManager {
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
         verbose: bool,
     ) -> Result<()> {
-        self.start_with_request_provenance(path, event_tx, verbose, None)
+        self.ensure_project_for_start(path, None, event_tx, verbose)
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn start_from_ipc(
-        &self,
-        path: PathBuf,
-        event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,
-        verbose: bool,
-        trusted_launch_path: Option<String>,
-    ) -> Result<()> {
-        self.start_with_request_provenance(path, event_tx, verbose, trusted_launch_path)
-            .await
-    }
-
-    async fn start_with_request_provenance(
         &self,
         path: PathBuf,
         event_tx: Option<tokio::sync::mpsc::Sender<BootEvent>>,

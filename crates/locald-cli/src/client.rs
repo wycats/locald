@@ -308,8 +308,9 @@ mod tests {
 
     #[test]
     fn oversized_request_is_rejected_before_writing() {
-        let request = IpcRequest::Start {
+        let request = IpcRequest::EnsureProject {
             project_path: "/tmp/project".into(),
+            demand: locald_core::DemandKey::manual_cli(),
             verbose: false,
             launch_path: Some("x".repeat(locald_core::ipc::MAX_IPC_REQUEST_BYTES)),
         };
@@ -448,7 +449,7 @@ mod tests {
 
         let error = send_request_on_verified_stream(
             &mut client,
-            &IpcRequest::GetHostsDomains,
+            &IpcRequest::SyncHosts,
             foreign_uid,
             "test socket",
         )
@@ -456,33 +457,6 @@ mod tests {
 
         assert!(error.to_string().contains("belongs to uid"));
         assert!(error.to_string().contains("expected uid"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn privileged_request_rejects_an_injected_domain() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        let server_thread = thread::spawn(move || {
-            let mut request = [0; 1024];
-            let _ = server.read(&mut request).unwrap();
-            let response = serde_json::to_vec(&serde_json::json!({
-                "HostsDomains": ["app.localhost\n127.0.0.1 injected.example"]
-            }))
-            .unwrap();
-            server.write_all(&response).unwrap();
-        });
-
-        let current_uid = nix::unistd::geteuid().as_raw();
-        let error = send_request_on_verified_stream(
-            &mut client,
-            &IpcRequest::GetHostsDomains,
-            current_uid,
-            "test socket",
-        )
-        .expect_err("invalid domain response must fail deserialization");
-        server_thread.join().unwrap();
-
-        assert!(error.to_string().contains("invalid domain"));
     }
 
     #[cfg(target_os = "macos")]

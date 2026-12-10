@@ -1056,6 +1056,16 @@ mod tests {
     }
 
     #[test]
+    fn domain_name_json_deserialization_rejects_injected_newlines() {
+        let error = serde_json::from_value::<DomainName>(serde_json::json!(
+            "app.localhost\n127.0.0.1 injected.example"
+        ))
+        .expect_err("injected hosts-file newline must fail DomainName deserialization");
+
+        assert!(error.to_string().contains("invalid domain"));
+    }
+
+    #[test]
     fn platform_domains_have_owned_fallbacks() {
         let index = DomainIndex::default();
 
