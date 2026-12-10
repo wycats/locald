@@ -56,7 +56,7 @@ pub(super) fn handle_server(command: &ServerCommands) -> CliResult<()> {
             // Run the server logic directly.
             // The server will use the shim (via shim_client) to bind privileged ports if needed.
             let version = env!("LOCALD_BUILD_VERSION").to_string();
-            locald_server::run_with_preflight(true, version, || {
+            locald_server::run_with_preflight(version, || {
                 utils::check_installation().map_err(anyhow::Error::new)
             })?;
         }
