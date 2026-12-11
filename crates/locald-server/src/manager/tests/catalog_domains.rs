@@ -3063,7 +3063,7 @@ async fn logs_carry_authoritative_domains_for_same_named_worktree_services() {
             )));
         let mut service = test_service(
             test_config_with_domain("app", "app.localhost"),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::Controller(controller),
             directory.path().to_path_buf(),
         );
@@ -3297,7 +3297,7 @@ async fn registry_clean_preserves_claim_and_controller_when_stop_fails() {
     )));
     let mut service = test_service(
         test_config_with_domain("busy-missing", "busy-missing.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(controller),
         canonical_path,
     );
@@ -3790,7 +3790,8 @@ domain = "reload.localhost"
     let failing_controller: Arc<Mutex<dyn ServiceController>> = Arc::new(Mutex::new(
         MockController::failing_stop("reload:z", running_state),
     ));
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     let previous_config = test_config_with_domain("reload", "reload.localhost");
     {
         let mut services = manager.services.lock().await;
@@ -3917,7 +3918,7 @@ async fn removing_unresolved_legacy_project_retires_only_instances_without_survi
             )));
         let mut service = test_service(
             test_config_with_domain("unresolved", "unresolved.localhost"),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::Controller(controller),
             path,
         );
@@ -4333,7 +4334,7 @@ async fn exact_index_drives_status_inspection_routing_and_hosts() {
         "app:web".to_owned(),
         test_service(
             test_config_with_domain("app", "stale.localhost"),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::None,
             dir.path().join("app"),
         ),
@@ -4382,7 +4383,8 @@ async fn test_resolve_service_by_domain_uses_the_exact_index_owner() {
     let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     let domain = "shared.localhost";
 
     let stopped = test_service(
@@ -4452,7 +4454,7 @@ async fn test_resolve_service_by_domain_uses_one_label_wildcard_owner() {
         "app:frame".to_owned(),
         test_service(
             test_config_with_domain("app", "app.localhost"),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::Controller(running_controller),
             dir.path().join("app"),
         ),
@@ -4511,7 +4513,8 @@ async fn test_resolve_service_by_domain_uses_only_a_running_owner_port() {
     let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     let domain = "shared.localhost";
 
     let stopped_state = RuntimeState {
@@ -4575,7 +4578,8 @@ async fn test_resolve_service_by_domain_preserves_building_state() {
     let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     let domain = "shared.localhost";
 
     let stopped = test_service(
@@ -4635,7 +4639,8 @@ async fn test_resolve_service_by_domain_returns_stopped() {
     let manager = ProcessManager::new(notify_path, state_manager, registry, None)
         .expect("Failed to create ProcessManager");
 
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     let domain = "shared.localhost";
 
     let stopped = test_service(

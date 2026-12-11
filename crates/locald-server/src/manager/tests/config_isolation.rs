@@ -147,7 +147,7 @@ async fn independent_persistence_completes_while_required_ownership_read_waits()
     ] {
         let mut service = test_service(
             test_config_with_domain(name, &format!("{name}.localhost")),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::Controller(controller),
             directory.path().join(name),
         );
@@ -212,7 +212,7 @@ async fn busy_controller_cannot_reuse_another_generations_ownership() {
     )));
     let mut service = test_service(
         test_config_with_domain("project", "project.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(controller.clone()),
         directory.path().join("project"),
     );

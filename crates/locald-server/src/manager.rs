@@ -578,8 +578,7 @@ impl ProcessManager {
 
     fn uses_host_launch_path(service_config: &ServiceConfig) -> bool {
         match service_config {
-            ServiceConfig::Legacy(config)
-            | ServiceConfig::Typed(TypedServiceConfig::Exec(config)) => config.build.is_none(),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(config)) => config.build.is_none(),
             ServiceConfig::Typed(TypedServiceConfig::Worker(_)) => true,
             ServiceConfig::Typed(TypedServiceConfig::Site(config)) => !config.build.is_empty(),
             ServiceConfig::Typed(
@@ -703,12 +702,11 @@ impl ProcessManager {
     fn requires_durable_process_ownership(service_config: &ServiceConfig) -> bool {
         matches!(
             service_config,
-            ServiceConfig::Legacy(_)
-                | ServiceConfig::Typed(
-                    TypedServiceConfig::Exec(_)
-                        | TypedServiceConfig::Worker(_)
-                        | TypedServiceConfig::Container(_)
-                )
+            ServiceConfig::Typed(
+                TypedServiceConfig::Exec(_)
+                    | TypedServiceConfig::Worker(_)
+                    | TypedServiceConfig::Container(_)
+            )
         )
     }
 

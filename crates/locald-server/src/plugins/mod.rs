@@ -283,9 +283,7 @@ fn classify_service_kind(svc: &locald_core::config::ServiceConfig) -> String {
     use locald_core::config::{ServiceConfig, TypedServiceConfig};
 
     match svc {
-        ServiceConfig::Typed(TypedServiceConfig::Exec(_)) | ServiceConfig::Legacy(_) => {
-            "exec".to_string()
-        }
+        ServiceConfig::Typed(TypedServiceConfig::Exec(_)) => "exec".to_string(),
         ServiceConfig::Typed(TypedServiceConfig::Worker(_)) => "worker".to_string(),
         ServiceConfig::Typed(TypedServiceConfig::Container(_)) => "container".to_string(),
         ServiceConfig::Typed(TypedServiceConfig::Postgres(_)) => "postgres".to_string(),
@@ -355,14 +353,6 @@ fn extract_service_config_kvs(
             }
         }
         ServiceConfig::Typed(TypedServiceConfig::Published(_)) => {}
-        ServiceConfig::Legacy(exec) => {
-            if let Some(cmd) = &exec.command {
-                kvs.push(("command".to_string(), runner::Value::Text(cmd.clone())));
-            }
-            if let Some(wd) = &exec.workdir {
-                kvs.push(("workdir".to_string(), runner::Value::Text(wd.clone())));
-            }
-        }
     }
 
     kvs
@@ -511,7 +501,6 @@ mod tests {
             common: CommonServiceConfig::default(),
             path: "./dist".to_string(),
             build: "npm run build".to_string(),
-            name: "docs".to_string(),
         }));
 
         assert_eq!(classify_service_kind(&config), "site");
@@ -528,12 +517,12 @@ mod tests {
 
     #[test]
     fn classify_service_kind_legacy() {
-        let config = ServiceConfig::Legacy(ExecServiceConfig {
+        let config = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
             common: CommonServiceConfig::default(),
             command: Some("rails server".to_string()),
             workdir: None,
             build: None,
-        });
+        }));
 
         assert_eq!(classify_service_kind(&config), "exec");
     }
@@ -661,7 +650,6 @@ mod tests {
             common: CommonServiceConfig::default(),
             path: "./dist".to_string(),
             build: "npm run build".to_string(),
-            name: "docs".to_string(),
         }));
 
         let kvs = extract_service_config_kvs(&config);
@@ -674,12 +662,12 @@ mod tests {
 
     #[test]
     fn extract_service_config_kvs_legacy_fields() {
-        let config = ServiceConfig::Legacy(ExecServiceConfig {
+        let config = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
             common: CommonServiceConfig::default(),
             command: Some("rails server".to_string()),
             workdir: Some("./api".to_string()),
             build: None,
-        });
+        }));
 
         let kvs = extract_service_config_kvs(&config);
 

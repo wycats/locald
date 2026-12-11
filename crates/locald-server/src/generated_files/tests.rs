@@ -8,7 +8,7 @@ use super::*;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use locald_core::config::{
-    CommonServiceConfig, ExecServiceConfig, GeneratedFileConfig, LocaldConfig,
+    CommonServiceConfig, ExecServiceConfig, GeneratedFileConfig, LocaldConfig, TypedServiceConfig,
 };
 use locald_core::service::{ListenerName, ServiceName, ServiceRuntimeBindings};
 use serde_json::Value;
@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use tempfile::tempdir;
 
 fn service_config(source: &str, replacements: BTreeMap<String, Value>) -> ServiceConfig {
-    ServiceConfig::Legacy(ExecServiceConfig {
+    ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
         common: CommonServiceConfig {
             listeners: vec!["chat".to_owned()],
             generated: BTreeMap::from([(
@@ -33,7 +33,7 @@ fn service_config(source: &str, replacements: BTreeMap<String, Value>) -> Servic
         },
         command: Some("true".to_owned()),
         ..ExecServiceConfig::default()
-    })
+    }))
 }
 
 fn projected_service_config(
@@ -41,7 +41,7 @@ fn projected_service_config(
     project_path: &str,
     replacements: BTreeMap<String, Value>,
 ) -> ServiceConfig {
-    ServiceConfig::Legacy(ExecServiceConfig {
+    ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
         common: CommonServiceConfig {
             listeners: vec!["chat".to_owned()],
             generated: BTreeMap::from([(
@@ -56,7 +56,7 @@ fn projected_service_config(
         },
         command: Some("true".to_owned()),
         ..ExecServiceConfig::default()
-    })
+    }))
 }
 
 fn key() -> ServiceKey {
@@ -3001,11 +3001,11 @@ async fn dotted_owner_materializes_primary_and_listener_bindings() {
             ("api.worker".to_owned(), config.clone()),
             (
                 "api.worker.port".to_owned(),
-                ServiceConfig::Legacy(ExecServiceConfig::default()),
+                ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ),
             (
                 "api.worker.listeners.chat".to_owned(),
-                ServiceConfig::Legacy(ExecServiceConfig::default()),
+                ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ),
         ]),
         ..LocaldConfig::default()

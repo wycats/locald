@@ -952,12 +952,7 @@ impl MockServiceFactory {
         stops: Arc<AtomicUsize>,
     ) -> Arc<Self> {
         Self::matching(
-            |config| {
-                matches!(
-                    config,
-                    ServiceConfig::Typed(TypedServiceConfig::Exec(_)) | ServiceConfig::Legacy(_)
-                )
-            },
+            |config| matches!(config, ServiceConfig::Typed(TypedServiceConfig::Exec(_))),
             creates,
             move |creation, name, _, ctx| {
                 let port = ctx
@@ -1500,7 +1495,7 @@ pub(super) fn availability_test_service(
     };
     let mut service = test_service(
         test_config_with_domain(project_name, &format!("{project_name}.localhost")),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(controller),
         std::fs::canonicalize(project_path).expect("canonical availability service path"),
     );
@@ -1820,7 +1815,10 @@ pub(super) fn config_with_services(project: ProjectConfig, service_names: &[&str
                     .common
                     .env
                     .insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-                ((*name).to_owned(), ServiceConfig::Legacy(config))
+                (
+                    (*name).to_owned(),
+                    ServiceConfig::Typed(TypedServiceConfig::Exec(config)),
+                )
             })
             .collect(),
         ..Default::default()

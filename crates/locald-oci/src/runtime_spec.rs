@@ -36,7 +36,7 @@ pub fn generate_from_service(
         ServiceConfig::Typed(TypedServiceConfig::Exec(c)) => {
             (c.command.as_ref(), c.workdir.as_ref(), &c.common.env)
         }
-        _ => (None, None, service_config.env()),
+        ServiceConfig::Typed(_) => (None, None, service_config.env()),
     };
 
     if let Some(cmd_str) = service_command {

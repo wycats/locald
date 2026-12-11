@@ -1742,10 +1742,10 @@ async fn runtime_persistence_retains_a_stopped_leaders_live_group_ownership() {
     let (manager, instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "leaderless-group").await;
     let runtime = crate::runtime::process::ProcessRuntime::new(dir.path().join("notify.sock"));
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig {
+    let service_config = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
         command: Some("trap '' HUP; set +m; sleep 30 & exec sleep 0.2".to_owned()),
         ..Default::default()
-    });
+    }));
     let controller = Arc::new(Mutex::new(ExecController::new(
         "leaderless-group:web".to_owned(),
         runtime.clone(),
@@ -2458,7 +2458,7 @@ fn instance_lookup_preserves_colons_in_configured_service_names() {
             blue_key.clone(),
             test_service(
                 config.clone(),
-                ServiceConfig::Legacy(ExecServiceConfig::default()),
+                ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
                 ServiceRuntime::None,
                 PathBuf::from("/team-app"),
             ),
@@ -2467,7 +2467,7 @@ fn instance_lookup_preserves_colons_in_configured_service_names() {
             worker_blue_key.clone(),
             test_service(
                 config,
-                ServiceConfig::Legacy(ExecServiceConfig::default()),
+                ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
                 ServiceRuntime::None,
                 PathBuf::from("/team-app"),
             ),
@@ -2676,7 +2676,7 @@ async fn event_subscription_has_an_atomic_snapshot_live_boundary() {
     )));
     let mut service = test_service(
         test_config_with_domain("alpha", "alpha.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(controller),
         dir.path().to_path_buf(),
     );
@@ -2725,7 +2725,8 @@ async fn test_stop_project_targets_matching_paths() {
     let project_path = dir.path().join("project");
     let other_path = dir.path().join("other");
 
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     let service = |instance_id, path: PathBuf| Service {
         instance_id,
         controller_generation: 1,
@@ -2813,7 +2814,7 @@ async fn removing_project_preserves_claim_and_controller_when_stop_fails() {
     )));
     let mut service = test_service(
         test_config_with_domain("busy", "busy.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(controller),
         canonical_path,
     );
@@ -4085,7 +4086,7 @@ async fn service_restart_removed_during_transition_returns_not_found() {
         "project:web".to_owned(),
         test_service(
             LocaldConfig::default(),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::None,
             canonical_path.clone(),
         ),
@@ -4388,7 +4389,8 @@ async fn same_name_instances_keep_runtime_routing_instance_scoped() {
     let second_instance = alternate_test_instance_id();
     let first_path = dir.path().join("first");
     let second_path = dir.path().join("second");
-    let service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     let first_config = config_with_services(
         ProjectConfig {
             name: "app".to_owned(),

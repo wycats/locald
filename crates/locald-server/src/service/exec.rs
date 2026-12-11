@@ -318,7 +318,7 @@ impl ServiceController for ExecController {
 
     async fn prepare(&mut self) -> Result<()> {
         match &self.config {
-            ServiceConfig::Typed(TypedServiceConfig::Exec(c)) | ServiceConfig::Legacy(c) => {
+            ServiceConfig::Typed(TypedServiceConfig::Exec(c)) => {
                 if let Some(_build_config) = &c.build {
                     // Only bundle execution places a service in this cgroup.
                     // A host command owns its process/group, not a hypothetical
@@ -416,7 +416,7 @@ impl ServiceController for ExecController {
                 .start_container_process(self.id.clone(), bundle_dir)?
         } else {
             let (command, workdir) = match &self.config {
-                ServiceConfig::Typed(TypedServiceConfig::Exec(c)) | ServiceConfig::Legacy(c) => {
+                ServiceConfig::Typed(TypedServiceConfig::Exec(c)) => {
                     (c.command.clone(), c.workdir.clone())
                 }
                 ServiceConfig::Typed(TypedServiceConfig::Worker(c)) => {
@@ -725,7 +725,6 @@ impl ServiceFactory for ExecFactory {
     fn can_handle(&self, config: &ServiceConfig) -> bool {
         match config {
             ServiceConfig::Typed(TypedServiceConfig::Exec(_)) => true,
-            ServiceConfig::Legacy(_) => true,
             ServiceConfig::Typed(TypedServiceConfig::Worker(_)) => true,
             ServiceConfig::Typed(TypedServiceConfig::Container(_)) => true,
             ServiceConfig::Typed(TypedServiceConfig::Postgres(_)) => false,
@@ -770,7 +769,7 @@ mod tests {
             ..Default::default()
         };
         for config in [
-            ServiceConfig::Legacy(exec.clone()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(exec.clone())),
             ServiceConfig::Typed(TypedServiceConfig::Exec(exec)),
             ServiceConfig::Typed(TypedServiceConfig::Worker(WorkerServiceConfig {
                 command: "unused".to_owned(),

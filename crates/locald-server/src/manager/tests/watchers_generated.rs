@@ -700,7 +700,7 @@ async fn availability_convergence_cooldown_reload_never_starts_stopped_runtime()
         )));
     let mut service = test_service(
         test_config_with_domain("stopped-cooldown-reload", "stopped-old.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(stopped_controller.clone()),
         std::fs::canonicalize(&project_path).expect("canonical stopped cooldown path"),
     );
@@ -4033,7 +4033,7 @@ async fn metrics_projection_carries_the_exact_instance_identity() {
                 },
                 &["web"],
             ),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::Controller(controller),
             dir.path().join("app"),
         ),
@@ -4098,7 +4098,7 @@ async fn projection_change_suppresses_inflight_manager_status_event() {
                 },
                 &["web"],
             ),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::Controller(controller),
             dir.path().join("app"),
         ),
