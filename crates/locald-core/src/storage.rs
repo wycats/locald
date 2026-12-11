@@ -1,4 +1,6 @@
-//! Platform and sandbox-aware locald storage paths.
+//! Platform and sandbox-aware locald storage paths and durable atomic file I/O.
+
+pub mod atomic;
 
 use std::path::PathBuf;
 

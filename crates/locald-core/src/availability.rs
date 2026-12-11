@@ -5,6 +5,7 @@
 //! both project configuration and process snapshots.
 
 use crate::ProjectInstanceId;
+use crate::storage::atomic::{self, AtomicWriteError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,9 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
-use uuid::Uuid;
 
 /// The current on-disk availability schema.
 pub const AVAILABILITY_VERSION: u32 = 1;
@@ -1784,12 +1783,28 @@ async fn load_availability_image(
     Ok(AvailabilityStateImage::Present(file.availability))
 }
 
-async fn availability_entry_exists(path: &Path) -> io::Result<bool> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => Ok(true),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(source),
+fn map_atomic_error(error: AtomicWriteError) -> AvailabilityError {
+    match error {
+        AtomicWriteError::InvalidPath { path, reason } => {
+            AvailabilityError::InvalidData { path, reason }
+        }
+        AtomicWriteError::Io {
+            operation,
+            path,
+            source,
+        } => AvailabilityError::Io {
+            operation,
+            path,
+            source,
+        },
+        AtomicWriteError::PublishedNotDurable { path, reason } => {
+            AvailabilityError::PublishedNotDurable { path, reason }
+        }
     }
+}
+
+async fn availability_entry_exists(path: &Path) -> io::Result<bool> {
+    atomic::path_entry_exists(path).await
 }
 
 async fn publish_availability_image(
@@ -1853,7 +1868,7 @@ async fn repair_availability_image_durability(
             }
         }
     }
-    sync_directory(parent)
+    atomic::sync_directory(parent)
         .await
         .map_err(|error| AvailabilityError::PublishedNotDurable {
             path: path.to_path_buf(),
@@ -1871,61 +1886,6 @@ where
     Sync: FnOnce(PathBuf) -> SyncFuture,
     SyncFuture: Future<Output = Result<(), AvailabilityError>>,
 {
-    let temporary = write_temporary_availability(availability, project_instance_id, path).await?;
-    if let Err(source) = tokio::fs::rename(&temporary, path).await {
-        let cleanup = tokio::fs::remove_file(&temporary).await;
-        let reason = cleanup.err().map_or_else(
-            || source.to_string(),
-            |cleanup_error| format!("{source}; temporary cleanup also failed: {cleanup_error}"),
-        );
-        return Err(AvailabilityError::Io {
-            operation: "replace availability state",
-            path: path.to_path_buf(),
-            source: io::Error::new(source.kind(), reason),
-        });
-    }
-    parent_sync(path.to_path_buf())
-        .await
-        .map_err(|error| AvailabilityError::PublishedNotDurable {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        })
-}
-
-async fn write_temporary_availability(
-    availability: &ProjectAvailability,
-    project_instance_id: ProjectInstanceId,
-    path: &Path,
-) -> Result<PathBuf, AvailabilityError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AvailabilityError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "availability path has no parent directory".to_owned(),
-        })?;
-    let first_publish = match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => false,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => true,
-        Err(source) => {
-            return Err(AvailabilityError::Io {
-                operation: "inspect availability state before publication",
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|source| AvailabilityError::Io {
-            operation: "create availability directory",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    if first_publish {
-        sync_new_availability_hierarchy(path).await?;
-    }
-
-    let temporary = parent.join(format!(".{AVAILABILITY_FILE_NAME}.{}.tmp", Uuid::new_v4()));
     let file = AvailabilityFile {
         version: AVAILABILITY_VERSION,
         project_instance_id,
@@ -1938,83 +1898,13 @@ async fn write_temporary_availability(
         })?;
     content.push(b'\n');
 
-    let mut output = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
+    atomic::replace_file_with_parent_sync(path, AVAILABILITY_FILE_NAME, &content, parent_sync)
         .await
-        .map_err(|source| AvailabilityError::Io {
-            operation: "create temporary availability state",
-            path: temporary.clone(),
-            source,
-        })?;
-    let write_result = async {
-        output.write_all(&content).await?;
-        output.sync_all().await
-    }
-    .await;
-    if let Err(source) = write_result {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(AvailabilityError::Io {
-            operation: "write and sync temporary availability state",
-            path: temporary,
-            source,
-        });
-    }
-    Ok(temporary)
+        .map_err(map_atomic_error)
 }
 
 async fn sync_parent(path: &Path) -> Result<(), AvailabilityError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AvailabilityError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "availability path has no parent directory".to_owned(),
-        })?;
-    sync_directory(parent).await
-}
-
-async fn sync_new_availability_hierarchy(path: &Path) -> Result<(), AvailabilityError> {
-    let project_state_directory = path
-        .parent()
-        .ok_or_else(|| AvailabilityError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "availability path has no instance directory".to_owned(),
-        })?;
-    // A retry may see directories created by an earlier failed first
-    // publication as already present. With no durable marker for the former
-    // boundary, repair every directory that can own an entry in the path.
-    for owning_parent in availability_hierarchy_owners(project_state_directory) {
-        sync_directory(&owning_parent).await?;
-    }
-    Ok(())
-}
-
-fn availability_hierarchy_owners(project_state_directory: &Path) -> Vec<PathBuf> {
-    project_state_directory
-        .ancestors()
-        .skip(1)
-        .take_while(|ancestor| ancestor.parent().is_some())
-        .map(Path::to_path_buf)
-        .collect()
-}
-
-async fn sync_directory(path: &Path) -> Result<(), AvailabilityError> {
-    let directory = tokio::fs::File::open(path)
-        .await
-        .map_err(|source| AvailabilityError::Io {
-            operation: "open availability directory for sync",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    directory
-        .sync_all()
-        .await
-        .map_err(|source| AvailabilityError::Io {
-            operation: "sync availability directory",
-            path: path.to_path_buf(),
-            source,
-        })
+    atomic::sync_parent(path).await.map_err(map_atomic_error)
 }
 
 fn deadline(now: SystemTime, duration: Duration) -> Result<SystemTime, String> {
@@ -2030,6 +1920,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::UNIX_EPOCH;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     const START_SECONDS: u64 = 1_000_000;
 
@@ -2094,9 +1985,7 @@ mod tests {
     #[test]
     fn first_publication_repairs_every_non_root_hierarchy_owner() {
         assert_eq!(
-            availability_hierarchy_owners(Path::new(
-                "/existing/missing/nested/instances/instance-id"
-            )),
+            atomic::hierarchy_owners(Path::new("/existing/missing/nested/instances/instance-id")),
             vec![
                 PathBuf::from("/existing/missing/nested/instances"),
                 PathBuf::from("/existing/missing/nested"),

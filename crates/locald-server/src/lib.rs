@@ -132,10 +132,4 @@ mod test_create;
 
 pub use boot::{ShutdownReason, run_with_preflight};
 
-async fn path_entry_exists(path: &std::path::Path) -> std::io::Result<bool> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => Ok(true),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(source),
-    }
-}
+use locald_core::storage::atomic::path_entry_exists;

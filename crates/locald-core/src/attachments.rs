@@ -1,3 +1,4 @@
+use crate::storage::atomic::{self, AtomicWriteError};
 use anyhow::{Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -7,8 +8,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
-use uuid::Uuid;
 
 use crate::{MANUAL_DEMAND_TTL, ProjectInstanceId, VSCODE_DEMAND_TTL};
 
@@ -781,6 +780,26 @@ fn exact_attachment_difference(
     difference
 }
 
+fn map_atomic_error(error: AtomicWriteError) -> AttachmentStoreError {
+    match error {
+        AtomicWriteError::InvalidPath { path, reason } => {
+            AttachmentStoreError::InvalidData { path, reason }
+        }
+        AtomicWriteError::Io {
+            operation,
+            path,
+            source,
+        } => AttachmentStoreError::Io {
+            operation,
+            path,
+            source,
+        },
+        AtomicWriteError::PublishedNotDurable { path, reason } => {
+            AttachmentStoreError::PublishedNotDurable { path, reason }
+        }
+    }
+}
+
 async fn persist_attachment_snapshot(
     snapshot: &AttachmentStoreSnapshot,
     path: &Path,
@@ -806,56 +825,6 @@ where
             path: path.to_path_buf(),
             reason: error.to_string(),
         })?;
-    let temporary = write_temporary_attachment_snapshot(snapshot, path).await?;
-    if let Err(source) = tokio::fs::rename(&temporary, path).await {
-        let cleanup = tokio::fs::remove_file(&temporary).await;
-        let reason = cleanup.err().map_or_else(
-            || source.to_string(),
-            |cleanup_error| format!("{source}; temporary cleanup also failed: {cleanup_error}"),
-        );
-        return Err(AttachmentStoreError::Io {
-            operation: "atomically replace attachment state",
-            path: path.to_path_buf(),
-            source: io::Error::new(source.kind(), reason),
-        });
-    }
-
-    parent_sync(path.to_path_buf()).await.map_err(|error| {
-        AttachmentStoreError::PublishedNotDurable {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        }
-    })
-}
-
-async fn write_temporary_attachment_snapshot(
-    snapshot: &AttachmentStoreSnapshot,
-    path: &Path,
-) -> std::result::Result<PathBuf, AttachmentStoreError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AttachmentStoreError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "attachment state path has no parent directory".to_owned(),
-        })?;
-    let destination_unpublished = match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => false,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => true,
-        Err(source) => {
-            return Err(AttachmentStoreError::Io {
-                operation: "inspect attachment state destination",
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    create_attachment_parent_durably(parent, destination_unpublished).await?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("attachments.json");
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
     let mut content = serde_json::to_vec_pretty(snapshot).map_err(|source| {
         AttachmentStoreError::InvalidData {
             path: path.to_path_buf(),
@@ -864,121 +833,13 @@ async fn write_temporary_attachment_snapshot(
     })?;
     content.push(b'\n');
 
-    let mut output = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
+    atomic::replace_file_with_parent_sync(path, "attachments.json", &content, parent_sync)
         .await
-        .map_err(|source| AttachmentStoreError::Io {
-            operation: "create temporary attachment state",
-            path: temporary.clone(),
-            source,
-        })?;
-    let write_result = async {
-        output.write_all(&content).await?;
-        output.sync_all().await
-    }
-    .await;
-    drop(output);
-    if let Err(source) = write_result {
-        let cleanup = tokio::fs::remove_file(&temporary).await;
-        let reason = cleanup.err().map_or_else(
-            || source.to_string(),
-            |cleanup_error| format!("{source}; temporary cleanup also failed: {cleanup_error}"),
-        );
-        return Err(AttachmentStoreError::Io {
-            operation: "write and sync temporary attachment state",
-            path: temporary,
-            source: io::Error::new(source.kind(), reason),
-        });
-    }
-
-    Ok(temporary)
-}
-
-async fn create_attachment_parent_durably(
-    parent: &Path,
-    destination_unpublished: bool,
-) -> std::result::Result<(), AttachmentStoreError> {
-    let mut cursor = parent;
-    loop {
-        match tokio::fs::symlink_metadata(cursor).await {
-            Ok(_) => break,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                cursor = cursor
-                    .parent()
-                    .ok_or_else(|| AttachmentStoreError::InvalidData {
-                        path: parent.to_path_buf(),
-                        reason: "attachment state directory has no existing ancestor".to_owned(),
-                    })?;
-            }
-            Err(source) => {
-                return Err(AttachmentStoreError::Io {
-                    operation: "inspect attachment state directory",
-                    path: cursor.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
-
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|source| AttachmentStoreError::Io {
-            operation: "create attachment state directory",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-
-    // When no authoritative file exists yet, this may be a retry after an
-    // earlier attempt created the hierarchy and then failed one of these
-    // syncs. The retry cannot distinguish those directories from older ones,
-    // so repair every owning ancestor before publishing the first file.
-    if destination_unpublished {
-        for owning_parent in attachment_hierarchy_owners(parent) {
-            sync_attachment_directory(&owning_parent).await?;
-        }
-    }
-    Ok(())
-}
-
-fn attachment_hierarchy_owners(parent: &Path) -> Vec<PathBuf> {
-    parent
-        .ancestors()
-        .skip(1)
-        .take_while(|ancestor| ancestor.parent().is_some())
-        .map(Path::to_path_buf)
-        .collect()
+        .map_err(map_atomic_error)
 }
 
 async fn sync_attachment_parent(path: &Path) -> std::result::Result<(), AttachmentStoreError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AttachmentStoreError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "attachment state path has no parent directory".to_owned(),
-        })?;
-    sync_attachment_directory(parent).await
-}
-
-async fn sync_attachment_directory(
-    directory_path: &Path,
-) -> std::result::Result<(), AttachmentStoreError> {
-    let directory = tokio::fs::File::open(directory_path)
-        .await
-        .map_err(|source| AttachmentStoreError::Io {
-            operation: "open attachment state directory for sync",
-            path: directory_path.to_path_buf(),
-            source,
-        })?;
-    directory
-        .sync_all()
-        .await
-        .map_err(|source| AttachmentStoreError::Io {
-            operation: "sync attachment state directory",
-            path: directory_path.to_path_buf(),
-            source,
-        })
+    atomic::sync_parent(path).await.map_err(map_atomic_error)
 }
 
 #[cfg(test)]
@@ -1650,7 +1511,7 @@ mod tests {
     #[test]
     fn first_snapshot_publication_repairs_every_non_root_hierarchy_owner() {
         assert_eq!(
-            attachment_hierarchy_owners(Path::new("/existing/missing/nested/attachment-state")),
+            atomic::hierarchy_owners(Path::new("/existing/missing/nested/attachment-state")),
             vec![
                 PathBuf::from("/existing/missing/nested"),
                 PathBuf::from("/existing/missing"),
