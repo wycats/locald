@@ -52,6 +52,9 @@ enum Commands {
         /// Run the untested-change tripwire before Rust checks
         #[arg(long)]
         tripwire: bool,
+        /// Run the fast pre-push tier on PR branches (tripwire, fmt, clippy, unit tests)
+        #[arg(long)]
+        pre_push: bool,
     },
     /// Asset management tasks
     Assets {
@@ -249,6 +252,7 @@ fn main() -> Result<()> {
             docs,
             vscode,
             tripwire,
+            pre_push,
         } => check::run(
             &sh,
             check::CheckOptions {
@@ -258,6 +262,7 @@ fn main() -> Result<()> {
                 docs,
                 vscode,
                 tripwire,
+                pre_push,
             },
         )?,
         Commands::Assets { command } => match command {

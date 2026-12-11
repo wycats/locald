@@ -13,6 +13,7 @@ pub struct CheckOptions {
     pub docs: bool,
     pub vscode: bool,
     pub tripwire: bool,
+    pub pre_push: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct ResolvedLanes {
     pub rust: bool,
     pub full: bool,
     pub tripwire: bool,
+    pub pre_push: bool,
 }
 
 impl CheckOptions {
@@ -34,6 +36,7 @@ impl CheckOptions {
             docs: false,
             vscode: false,
             tripwire: false,
+            pre_push: false,
         }
     }
 
@@ -47,6 +50,7 @@ impl CheckOptions {
                 rust: true,
                 full: self.full,
                 tripwire: self.tripwire,
+                pre_push: self.pre_push,
             }
         } else {
             ResolvedLanes {
@@ -56,6 +60,7 @@ impl CheckOptions {
                 rust: self.rust,
                 full: self.full,
                 tripwire: self.tripwire,
+                pre_push: self.pre_push,
             }
         }
     }
@@ -64,8 +69,14 @@ impl CheckOptions {
 pub fn run(sh: &Shell, opts: CheckOptions) -> Result<()> {
     let lanes = opts.resolved_lanes();
     println!(
-        "Running checks (dashboard={}, docs={}, vscode={}, rust={}, full={}, tripwire={})...",
-        lanes.dashboard, lanes.docs, lanes.vscode, lanes.rust, lanes.full, lanes.tripwire
+        "Running checks (dashboard={}, docs={}, vscode={}, rust={}, full={}, tripwire={}, pre_push={})...",
+        lanes.dashboard,
+        lanes.docs,
+        lanes.vscode,
+        lanes.rust,
+        lanes.full,
+        lanes.tripwire,
+        lanes.pre_push
     );
 
     if lanes.dashboard {
@@ -78,7 +89,7 @@ pub fn run(sh: &Shell, opts: CheckOptions) -> Result<()> {
         run_vscode(sh)?;
     }
     if lanes.rust {
-        run_rust(sh, lanes.full, lanes.tripwire)?;
+        run_rust(sh, lanes.full, lanes.tripwire, lanes.pre_push)?;
     }
 
     println!("All checks passed.");
@@ -155,7 +166,39 @@ fn run_vscode(sh: &Shell) -> Result<()> {
     Ok(())
 }
 
-fn run_rust(sh: &Shell, full: bool, tripwire: bool) -> Result<()> {
+fn run_rust(sh: &Shell, full: bool, tripwire: bool, pre_push: bool) -> Result<()> {
+    let effective_pre_push = if pre_push && !full {
+        let on_main = cmd!(sh, "git rev-parse --abbrev-ref HEAD")
+            .quiet()
+            .read()
+            .is_ok_and(|branch| branch.trim() == "main");
+        if on_main {
+            println!("On main branch; running full Rust check suite...");
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    let changed_files = if effective_pre_push {
+        changed_files_against_origin_main(sh)
+    } else {
+        None
+    };
+
+    if effective_pre_push
+        && let Some(files) = changed_files.as_deref()
+        && should_skip_rust_for_host_os(files, std::env::consts::OS)
+    {
+        println!(
+            "Only non-host-platform crate changes detected on {}; deferring cross-platform verification to CI.",
+            std::env::consts::OS
+        );
+        return Ok(());
+    }
+
     if tripwire {
         ci::tripwire(sh, "origin/main".to_string())?;
     }
@@ -177,6 +220,27 @@ fn run_rust(sh: &Shell, full: bool, tripwire: bool) -> Result<()> {
     .run()?;
 
     let use_nextest = has_cargo_nextest(sh);
+    if effective_pre_push {
+        if use_nextest {
+            println!("Running workspace unit tests (pre-push fast tier via cargo-nextest)...");
+            cmd!(sh, "cargo nextest run --lib --bins").run()?;
+        } else {
+            println!("Running workspace unit tests (pre-push fast tier via cargo test)...");
+            cmd!(sh, "cargo test --lib --bins").run()?;
+        }
+
+        if should_run_stable_cli_snapshots(changed_files.as_deref()) {
+            if use_nextest {
+                println!("Running stable CLI snapshot tests (locald-cli changed)...");
+                cmd!(sh, "cargo nextest run -p locald-cli --test cli").run()?;
+            } else {
+                println!("Running stable CLI snapshot tests (locald-cli changed)...");
+                cmd!(sh, "cargo test -p locald-cli --test cli").run()?;
+            }
+        }
+        return Ok(());
+    }
+
     if use_nextest {
         println!("Running unit & integration tests (default features via cargo-nextest)...");
         cmd!(sh, "cargo nextest run --tests").run()?;
@@ -222,6 +286,66 @@ fn run_rust(sh: &Shell, full: bool, tripwire: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn changed_files_against_origin_main(sh: &Shell) -> Option<Vec<String>> {
+    let diff = cmd!(sh, "git diff --name-only origin/main...HEAD")
+        .quiet()
+        .read()
+        .ok()?;
+    Some(
+        diff.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+    )
+}
+
+fn is_rust_lane_path(path: &str) -> bool {
+    path.ends_with(".rs")
+        || path == "Cargo.toml"
+        || path == "Cargo.lock"
+        || path.ends_with("/Cargo.toml")
+        || path.ends_with("/Cargo.lock")
+        || path == "clippy.toml"
+        || path.starts_with("rust-toolchain")
+        || path.starts_with(".cargo/")
+        || path == ".config/nextest.toml"
+        || path == "docs/surface/cli-manifest.json"
+}
+
+fn should_skip_rust_for_host_os(changed_files: &[String], host_os: &str) -> bool {
+    let rust_files: Vec<&str> = changed_files
+        .iter()
+        .map(String::as_str)
+        .filter(|path| is_rust_lane_path(path))
+        .collect();
+    if rust_files.is_empty() {
+        return false;
+    }
+
+    match host_os {
+        "macos" => rust_files.iter().all(|path| {
+            path.starts_with("crates/locald-shim/")
+                || path.starts_with("crates/locald-vmm/")
+                || path.starts_with("e2e/rust/locald-e2e/")
+        }),
+        "linux" => rust_files.iter().all(|path| {
+            path.starts_with("crates/locald-agent/") || path.starts_with("crates/locald-helper/")
+        }),
+        _ => false,
+    }
+}
+
+fn should_run_stable_cli_snapshots(changed_files: Option<&[String]>) -> bool {
+    let Some(files) = changed_files else {
+        // Fail-safe: if git diff against origin/main is unavailable, run the CLI snapshots.
+        return true;
+    };
+    files.iter().any(|path| {
+        path.starts_with("crates/locald-cli/") || path == "docs/surface/cli-manifest.json"
+    })
 }
 
 fn cargo_target_dir(sh: &Shell) -> Result<PathBuf> {
@@ -518,6 +642,7 @@ mod tests {
                 rust: true,
                 full: false,
                 tripwire: false,
+                pre_push: false,
             }
         );
 
@@ -531,6 +656,7 @@ mod tests {
                 rust: true,
                 full: true,
                 tripwire: false,
+                pre_push: false,
             }
         );
     }
@@ -551,12 +677,14 @@ mod tests {
                 rust: false,
                 full: false,
                 tripwire: false,
+                pre_push: false,
             }
         );
 
         let rust_tripwire = CheckOptions {
             rust: true,
             tripwire: true,
+            pre_push: true,
             ..CheckOptions::default()
         }
         .resolved_lanes();
@@ -569,6 +697,7 @@ mod tests {
                 rust: true,
                 full: false,
                 tripwire: true,
+                pre_push: true,
             }
         );
 
@@ -581,6 +710,50 @@ mod tests {
         assert!(umbrella_tripwire.docs);
         assert!(umbrella_tripwire.rust);
         assert!(umbrella_tripwire.tripwire);
+        assert!(!umbrella_tripwire.pre_push);
+    }
+
+    #[test]
+    fn pre_push_skips_non_host_platform_only_rust_diffs() {
+        let linux_only = vec![
+            "crates/locald-shim/src/main.rs".to_string(),
+            "crates/locald-vmm/src/lib.rs".to_string(),
+            "e2e/rust/locald-e2e/tests/daemon_lifecycle.rs".to_string(),
+            "docs/notes.md".to_string(),
+        ];
+        assert!(should_skip_rust_for_host_os(&linux_only, "macos"));
+        assert!(!should_skip_rust_for_host_os(&linux_only, "linux"));
+
+        let mixed = vec![
+            "crates/locald-shim/src/main.rs".to_string(),
+            "crates/locald-core/src/lib.rs".to_string(),
+        ];
+        assert!(!should_skip_rust_for_host_os(&mixed, "macos"));
+
+        let macos_only = vec![
+            "crates/locald-agent/src/main.rs".to_string(),
+            "crates/locald-helper/src/main.rs".to_string(),
+        ];
+        assert!(should_skip_rust_for_host_os(&macos_only, "linux"));
+        assert!(!should_skip_rust_for_host_os(&macos_only, "macos"));
+
+        let no_rust = vec!["README.md".to_string()];
+        assert!(!should_skip_rust_for_host_os(&no_rust, "macos"));
+    }
+
+    #[test]
+    fn pre_push_runs_stable_cli_snapshots_only_when_cli_or_manifest_changed() {
+        assert!(should_run_stable_cli_snapshots(None));
+        assert!(should_run_stable_cli_snapshots(Some(&[
+            "crates/locald-cli/src/cli.rs".to_string(),
+        ])));
+        assert!(should_run_stable_cli_snapshots(Some(&[
+            "docs/surface/cli-manifest.json".to_string(),
+        ])));
+        assert!(!should_run_stable_cli_snapshots(Some(&[
+            "crates/locald-server/src/lib.rs".to_string(),
+            "crates/xtask/src/check.rs".to_string(),
+        ])));
     }
 
     #[test]
