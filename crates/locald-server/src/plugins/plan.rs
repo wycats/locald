@@ -8,17 +8,11 @@ use locald_core::config::{
     PostgresServiceConfig, ServiceConfig, SiteServiceConfig, TypedServiceConfig,
     WorkerServiceConfig,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Step outputs: `step_id` -> `field_name` -> value.
 /// Accumulated during plan execution so later steps can reference earlier outputs.
 pub type StepOutputs = BTreeMap<String, BTreeMap<String, Value>>;
-
-#[derive(Debug, thiserror::Error)]
-pub enum PlanApplyError {
-    #[error("plan validation failed: {0:?}")]
-    Diagnostics(Diagnostics),
-}
 
 fn diagnostics_error<S: Into<String>>(msg: S) -> Diagnostics {
     Diagnostics {
@@ -37,7 +31,10 @@ fn diagnostics_errors(errors: Vec<String>) -> Diagnostics {
 /// Validate a plugin-provided plan against host capabilities and structural invariants.
 ///
 /// Returns `Ok(())` if the plan is structurally valid. Otherwise returns plugin-style diagnostics.
-pub fn validate_plan(plan: &Plan, caps: &HostCapabilities) -> std::result::Result<(), Diagnostics> {
+fn validate_plan_and_order(
+    plan: &Plan,
+    caps: &HostCapabilities,
+) -> std::result::Result<Vec<String>, Diagnostics> {
     let mut errors = Vec::<String>::new();
 
     if !caps.supported_ir_versions.contains(&plan.ir_version) {
@@ -85,20 +82,20 @@ pub fn validate_plan(plan: &Plan, caps: &HostCapabilities) -> std::result::Resul
 
     // Detect cycles (Kahn). Only if basic invariants passed.
     if errors.is_empty() {
-        if let Err(e) = validate_acyclic(plan) {
-            errors.push(e);
+        match topo_order(plan) {
+            Ok(order) => return Ok(order),
+            Err(e) => errors.push(e),
         }
     }
 
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(diagnostics_errors(errors))
-    }
+    Err(diagnostics_errors(errors))
 }
 
-fn validate_acyclic(plan: &Plan) -> Result<(), String> {
-    topo_order(plan).map(|_| ())
+/// Validate a plugin-provided plan against host capabilities and structural invariants.
+///
+/// Returns `Ok(())` if the plan is structurally valid. Otherwise returns plugin-style diagnostics.
+pub fn validate_plan(plan: &Plan, caps: &HostCapabilities) -> std::result::Result<(), Diagnostics> {
+    validate_plan_and_order(plan, caps).map(|_| ())
 }
 
 /// Apply a validated plan into a mutable `LocaldConfig`.
@@ -117,21 +114,18 @@ pub fn apply_plan_to_config(
     caps: &HostCapabilities,
     allocator: &PortAllocator,
 ) -> std::result::Result<(StepOutputs, Vec<PortGuard>), Diagnostics> {
-    validate_plan(plan, caps)?;
+    let order = validate_plan_and_order(plan, caps)?;
+    let steps_by_id: HashMap<&str, &Step> = plan.steps.iter().map(|s| (s.id.as_str(), s)).collect();
 
     // Track outputs from executed steps.
     let mut outputs = StepOutputs::new();
     // Track port guards to keep allocated ports reserved.
     let mut guards = Vec::new();
 
-    // Apply steps in topological order.
-    let order = topo_order(plan).map_err(diagnostics_error)?;
-
     for step_id in order {
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.id == step_id)
+        let step = steps_by_id
+            .get(step_id.as_str())
+            .copied()
             .ok_or_else(|| diagnostics_error("internal error: missing step during apply"))?;
 
         let (step_output, guard) = apply_step(config, step, &outputs, allocator)?;
@@ -256,7 +250,7 @@ fn allocate_port_for_service(
 /// Classify a service by its runtime type.
 fn classify_service_type(svc: &ServiceConfig) -> &str {
     match svc {
-        ServiceConfig::Typed(TypedServiceConfig::Exec(_)) | ServiceConfig::Legacy(_) => "exec",
+        ServiceConfig::Typed(TypedServiceConfig::Exec(_)) => "exec",
         ServiceConfig::Typed(TypedServiceConfig::Worker(_)) => "worker",
         ServiceConfig::Typed(TypedServiceConfig::Container(_)) => "container",
         ServiceConfig::Typed(TypedServiceConfig::Postgres(_)) => "postgres",
@@ -391,15 +385,6 @@ fn merge_plugin_service_into_config(
                 existing_site.build = plugin_site.build;
             }
         }
-        (ServiceConfig::Legacy(existing_legacy), ServiceConfig::Legacy(plugin_legacy)) => {
-            merge_common(&mut existing_legacy.common, &plugin_legacy.common);
-            if existing_legacy.command.is_none() {
-                existing_legacy.command = plugin_legacy.command;
-            }
-            if existing_legacy.workdir.is_none() {
-                existing_legacy.workdir = plugin_legacy.workdir;
-            }
-        }
         _ => {
             // This shouldn't happen if classify_service_type is correct
             return Err(diagnostics_error(format!(
@@ -426,13 +411,6 @@ fn build_service_from_op(
     let mut container = ContainerServiceConfig::default();
     let mut postgres = PostgresServiceConfig::default();
     let mut site = SiteServiceConfig::default();
-
-    // Keep common in sync.
-    exec.common = common.clone();
-    worker.common = common.clone();
-    container.common = common.clone();
-    postgres.common = common.clone();
-    site.common = common.clone();
 
     // Parse settings.
     for (key, expr) in &op.settings {
@@ -771,7 +749,7 @@ mod tests {
                     Some("development")
                 );
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => {
+            ServiceConfig::Typed(_) => {
                 panic!("unexpected service config type")
             }
         }
@@ -1012,7 +990,7 @@ mod tests {
 
                 assert_eq!(db_port_env, &allocated_port.to_string());
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => {
+            ServiceConfig::Typed(_) => {
                 panic!("expected exec service")
             }
         }
@@ -1194,7 +1172,7 @@ mod tests {
                 let redis_port = &exec.common.env["REDIS_PORT"];
                 assert_ne!(db_port, redis_port, "Ports should be different");
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => panic!("expected exec"),
+            ServiceConfig::Typed(_) => panic!("expected exec"),
         }
     }
 
@@ -1259,7 +1237,7 @@ mod tests {
                 let port = exec.common.port.unwrap();
                 assert!(port > 1024, "Should be an ephemeral port");
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => panic!("expected exec"),
+            ServiceConfig::Typed(_) => panic!("expected exec"),
         }
     }
 
@@ -1318,7 +1296,7 @@ mod tests {
                 // User's command wins
                 assert_eq!(exec.command.as_deref(), Some("npm start"));
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => panic!("expected exec service"),
+            ServiceConfig::Typed(_) => panic!("expected exec service"),
         }
     }
 
@@ -1362,7 +1340,7 @@ mod tests {
                 // User's port wins
                 assert_eq!(exec.common.port, Some(4000));
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => panic!("expected exec service"),
+            ServiceConfig::Typed(_) => panic!("expected exec service"),
         }
     }
 
@@ -1403,7 +1381,7 @@ mod tests {
                 // User's dependency is preserved
                 assert!(exec.common.depends_on.contains(&"db".to_string()));
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => panic!("expected exec service"),
+            ServiceConfig::Typed(_) => panic!("expected exec service"),
         }
     }
 
@@ -1523,7 +1501,7 @@ mod tests {
                 // User's value should win
                 assert_eq!(exec.common.env.get("KEY").unwrap(), "user_value");
             }
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => panic!("expected exec service"),
+            ServiceConfig::Typed(_) => panic!("expected exec service"),
         }
     }
 }

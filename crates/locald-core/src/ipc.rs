@@ -77,7 +77,6 @@ impl From<&ServiceConfig> for ServiceType {
                 TypedServiceConfig::Site(_) => Self::Site,
                 TypedServiceConfig::Published(_) => Self::Published,
             },
-            ServiceConfig::Legacy(_) => Self::Exec,
         }
     }
 }

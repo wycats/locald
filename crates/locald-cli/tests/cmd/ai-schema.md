@@ -591,14 +591,14 @@ $ locald ai schema
       ]
     },
     "ServiceConfig": {
-      "description": "Configuration for a single service./n/nA service entry can be either a typed service (with a `type = /".../"` field)/nor a legacy exec-style service config. Deserialization checks the/ndiscriminator first: once `type` is present, an invalid typed declaration/ncannot fall through to the permissive legacy exec shape./n/n# Example/n```toml/n[services.web]/ncommand = /"npm start/"/n```",
+      "description": "Configuration for a single service./n/nA service entry can either declare `type = /".../"` explicitly or omit `type`/nas shorthand for an `exec` service. Deserialization checks the discriminator/nfirst: once `type` is present, an invalid typed declaration cannot fall/nthrough to the untyped exec shorthand./n/n# Example/n```toml/n[services.web]/ncommand = /"npm start/"/n```",
       "anyOf": [
         {
-          "description": "A typed service configuration (e.g. Postgres, Worker).",
+          "description": "A typed service configuration (e.g. Exec, Postgres, Worker).",
           "$ref": "#/$defs/TypedServiceConfig"
         },
         {
-          "description": "A legacy or simple exec service configuration.",
+          "description": "An untyped exec service configuration shorthand (omitting `type = /"exec/"`).",
           "$ref": "#/$defs/ExecServiceConfig",
           "not": {
             "required": [

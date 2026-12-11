@@ -1581,7 +1581,7 @@ domain = "reload.localhost"
     .expect("create process manager");
     let mut service = test_service(
         test_config_with_domain("reload", "reload.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(Arc::new(Mutex::new(MockController::new(
             "reload:web",
             RuntimeState {
@@ -1816,7 +1816,8 @@ health_check = { type = "http", path = "/ready", interval = 2, timeout = 3 }
 
     let mut managed_config =
         test_config_with_domain("published-app", "managed-published-app.localhost");
-    let managed_service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+    let managed_service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     managed_config
         .services
         .insert("workbench".to_owned(), managed_service_config.clone());
@@ -3302,7 +3303,7 @@ async fn notify_releases_the_service_registry_while_reading_controller_state() {
     ));
     let mut service = test_service(
         LocaldConfig::default(),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(controller),
         dir.path().to_path_buf(),
     );

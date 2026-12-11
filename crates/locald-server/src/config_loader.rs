@@ -323,20 +323,13 @@ impl ConfigLoader {
     }
 
     fn merge_single_service(base: &mut ServiceConfig, override_svc: &ServiceConfig) {
-        match base {
-            ServiceConfig::Legacy(b) => {
-                if let ServiceConfig::Legacy(o) = override_svc {
-                    Self::merge_exec_service(b, o);
-                    return;
-                }
-            }
-            ServiceConfig::Typed(TypedServiceConfig::Exec(b)) => {
-                if let ServiceConfig::Typed(TypedServiceConfig::Exec(o)) = override_svc {
-                    Self::merge_exec_service(b, o);
-                    return;
-                }
-            }
-            ServiceConfig::Typed(_) => {}
+        if let (
+            ServiceConfig::Typed(TypedServiceConfig::Exec(b)),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(o)),
+        ) = (&mut *base, override_svc)
+        {
+            Self::merge_exec_service(b, o);
+            return;
         }
         *base = override_svc.clone();
     }
@@ -596,7 +589,6 @@ impl ConfigLoader {
 
     fn service_command(service: &ServiceConfig) -> Option<String> {
         match service {
-            ServiceConfig::Legacy(exec) => exec.command.clone(),
             ServiceConfig::Typed(typed) => match typed {
                 TypedServiceConfig::Exec(exec) => exec.command.clone(),
                 TypedServiceConfig::Worker(worker) => Some(worker.command.clone()),
@@ -610,7 +602,6 @@ impl ConfigLoader {
 
     fn service_workdir(service: &ServiceConfig) -> Option<String> {
         match service {
-            ServiceConfig::Legacy(exec) => exec.workdir.clone(),
             ServiceConfig::Typed(typed) => match typed {
                 TypedServiceConfig::Exec(exec) => exec.workdir.clone(),
                 TypedServiceConfig::Worker(worker) => worker.workdir.clone(),

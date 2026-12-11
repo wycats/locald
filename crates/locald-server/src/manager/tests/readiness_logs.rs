@@ -781,7 +781,7 @@ async fn portful_controller_liveness_does_not_bypass_the_exact_readiness_deadlin
     )));
     let mut service = test_service(
         test_config_with_domain("readiness", "readiness.localhost"),
-        ServiceConfig::Legacy(ExecServiceConfig::default()),
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
         ServiceRuntime::Controller(controller),
         dir.path().to_path_buf(),
     );
@@ -987,7 +987,7 @@ async fn notify_cannot_bypass_authoritative_readiness() {
             health_status: HealthStatus::Healthy,
         },
     )));
-    let explicit = ServiceConfig::Legacy(ExecServiceConfig {
+    let explicit = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
         common: locald_core::config::CommonServiceConfig {
             health_check: Some(locald_core::config::HealthCheckConfig::Command(
                 "true".to_owned(),
@@ -995,7 +995,7 @@ async fn notify_cannot_bypass_authoritative_readiness() {
             ..locald_core::config::CommonServiceConfig::default()
         },
         ..ExecServiceConfig::default()
-    });
+    }));
     let mut service = test_service(
         LocaldConfig::default(),
         explicit,
@@ -1029,7 +1029,8 @@ async fn notify_cannot_bypass_authoritative_readiness() {
         .await
         .get_display_mut("readiness:web")
         .expect("notify readiness service")
-        .service_config = ServiceConfig::Legacy(ExecServiceConfig::default());
+        .service_config =
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default()));
     manager.handle_notify(pid).await;
     let services = manager.services.lock().await;
     assert_eq!(
@@ -1905,7 +1906,7 @@ async fn service_env_rejects_a_foreign_instance_dependency() {
         },
         &["web", "db"],
     );
-    let ServiceConfig::Legacy(web_config) = config
+    let ServiceConfig::Typed(TypedServiceConfig::Exec(web_config)) = config
         .services
         .get_mut("web")
         .expect("web service configuration")
@@ -2005,7 +2006,7 @@ async fn stopped_controller_drops_inflight_metrics() {
                 },
                 &["web"],
             ),
-            ServiceConfig::Legacy(ExecServiceConfig::default()),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig::default())),
             ServiceRuntime::Controller(controller),
             dir.path().join("app"),
         ),

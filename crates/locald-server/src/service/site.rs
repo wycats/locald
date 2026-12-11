@@ -469,7 +469,7 @@ impl ServiceFactory for SiteFactory {
     ) -> Arc<Mutex<dyn ServiceController>> {
         let site_config = match config {
             ServiceConfig::Typed(TypedServiceConfig::Site(c)) => c.clone(),
-            ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => {
+            ServiceConfig::Typed(_) => {
                 panic!("Invalid config type for SiteFactory")
             }
         };

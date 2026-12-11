@@ -148,12 +148,13 @@ impl ReadinessRequirement {
             // Exec and legacy services are endpoint services: their common
             // config receives an assigned PORT even when `port` is omitted.
             // Commands that intentionally have no endpoint use `type = "worker"`.
-            ServiceConfig::Typed(TypedServiceConfig::Exec(_) | TypedServiceConfig::Postgres(_))
-            | ServiceConfig::Legacy(_) => Ok(Self::AssignedPortTcp {
-                port: port.ok_or_else(|| {
-                    anyhow::anyhow!("portful service has no assigned port for TCP readiness")
-                })?,
-            }),
+            ServiceConfig::Typed(TypedServiceConfig::Exec(_) | TypedServiceConfig::Postgres(_)) => {
+                Ok(Self::AssignedPortTcp {
+                    port: port.ok_or_else(|| {
+                        anyhow::anyhow!("portful service has no assigned port for TCP readiness")
+                    })?,
+                })
+            }
             ServiceConfig::Typed(TypedServiceConfig::Published(_)) => {
                 anyhow::bail!("published services have no managed readiness requirement")
             }
@@ -940,13 +941,13 @@ mod tests {
     }
 
     fn legacy_config(health_check: Option<HealthCheckConfig>) -> ServiceConfig {
-        ServiceConfig::Legacy(ExecServiceConfig {
+        ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
             common: CommonServiceConfig {
                 health_check,
                 ..CommonServiceConfig::default()
             },
             ..ExecServiceConfig::default()
-        })
+        }))
     }
 
     fn monitored_service(
@@ -1625,7 +1626,9 @@ mod tests {
                 controller_generation: 2,
                 projection_generation: 1,
                 config: LocaldConfig::default(),
-                service_config: ServiceConfig::Legacy(ExecServiceConfig::default()),
+                service_config: ServiceConfig::Typed(TypedServiceConfig::Exec(
+                    ExecServiceConfig::default(),
+                )),
                 resolved_env: HashMap::new(),
                 runtime_state: ServiceRuntime::Controller(Arc::new(Mutex::new(
                     TestController::unknown(),
@@ -1723,7 +1726,9 @@ mod tests {
                 controller_generation: 1,
                 projection_generation: 1,
                 config: LocaldConfig::default(),
-                service_config: ServiceConfig::Legacy(ExecServiceConfig::default()),
+                service_config: ServiceConfig::Typed(TypedServiceConfig::Exec(
+                    ExecServiceConfig::default(),
+                )),
                 resolved_env: HashMap::new(),
                 runtime_state: ServiceRuntime::Controller(controller.clone()),
                 sticky_port: None,

@@ -41,11 +41,6 @@ pub use env_provenance::{
     overlay_env,
 };
 
-// FLAG: The `loader` module contains side effects (file I/O, env vars).
-// It has been removed from this pure crate.
-// pub mod loader;
-// pub use loader::{ConfigLoader, Provenance};
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::collections::{BTreeMap, HashMap};
@@ -223,10 +218,10 @@ pub struct ProjectConfig {
 
 /// Configuration for a single service.
 ///
-/// A service entry can be either a typed service (with a `type = "..."` field)
-/// or a legacy exec-style service config. Deserialization checks the
-/// discriminator first: once `type` is present, an invalid typed declaration
-/// cannot fall through to the permissive legacy exec shape.
+/// A service entry can either declare `type = "..."` explicitly or omit `type`
+/// as shorthand for an `exec` service. Deserialization checks the discriminator
+/// first: once `type` is present, an invalid typed declaration cannot fall
+/// through to the untyped exec shorthand.
 ///
 /// # Example
 /// ```toml
@@ -235,12 +230,10 @@ pub struct ProjectConfig {
 /// ```
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(untagged)]
-#[schemars(transform = forbid_legacy_service_discriminator)]
+#[schemars(transform = allow_untyped_exec_service_schema)]
 pub enum ServiceConfig {
-    /// A typed service configuration (e.g. Postgres, Worker).
+    /// A typed service configuration (e.g. Exec, Postgres, Worker).
     Typed(TypedServiceConfig),
-    /// A legacy or simple exec service configuration.
-    Legacy(ExecServiceConfig),
 }
 
 impl<'de> Deserialize<'de> for ServiceConfig {
@@ -259,7 +252,8 @@ impl<'de> Deserialize<'de> for ServiceConfig {
                 .map_err(D::Error::custom)
         } else {
             serde_json::from_value(value)
-                .map(Self::Legacy)
+                .map(TypedServiceConfig::Exec)
+                .map(Self::Typed)
                 .map_err(D::Error::custom)
         }
     }
@@ -381,35 +375,42 @@ struct PublishedHealthCheckConfigInput {
     timeout: u64,
 }
 
+/// Validate an origin-relative HTTP health check policy for a published service.
+pub fn validate_published_http_health_policy(
+    path: &str,
+    interval_secs: u64,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let path_without_query = path.split('?').next().unwrap_or(path);
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('#')
+        || path.contains(['\r', '\n'])
+        || path_without_query
+            .split('/')
+            .any(is_published_health_dot_segment)
+    {
+        return Err(format!(
+            "published HTTP health path `{path}` must be origin-relative, begin with one `/`, and contain no authority, fragment, line break, or dot segment"
+        ));
+    }
+    if !(1..=60).contains(&interval_secs) {
+        return Err("published HTTP health interval must be between 1 and 60 seconds".to_owned());
+    }
+    if !(1..=10).contains(&timeout_secs) {
+        return Err("published HTTP health timeout must be between 1 and 10 seconds".to_owned());
+    }
+    Ok(())
+}
+
 impl<'de> Deserialize<'de> for PublishedHealthCheckConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         let input = PublishedHealthCheckConfigInput::deserialize(deserializer)?;
-        let path_without_query = input.path.split('?').next().unwrap_or(&input.path);
-        if !input.path.starts_with('/')
-            || input.path.starts_with("//")
-            || input.path.contains('#')
-            || input.path.contains(['\r', '\n'])
-            || path_without_query
-                .split('/')
-                .any(is_published_health_dot_segment)
-        {
-            return Err(D::Error::custom(
-                "a published service health-check path must be origin-relative, begin with one `/`, and contain no authority, fragment, or dot segment",
-            ));
-        }
-        if !(1..=60).contains(&input.interval) {
-            return Err(D::Error::custom(
-                "a published service health-check interval must be between 1 and 60 seconds",
-            ));
-        }
-        if !(1..=10).contains(&input.timeout) {
-            return Err(D::Error::custom(
-                "a published service health-check timeout must be between 1 and 10 seconds",
-            ));
-        }
+        validate_published_http_health_policy(&input.path, input.interval, input.timeout)
+            .map_err(D::Error::custom)?;
 
         Ok(Self {
             kind: input.kind,
@@ -637,24 +638,28 @@ fn remove_process_runtime_properties(schema: &mut schemars::Schema) {
     }
 }
 
-fn forbid_legacy_service_discriminator(schema: &mut schemars::Schema) {
-    let Some(variants) = schema
-        .get_mut("anyOf")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
+fn allow_untyped_exec_service_schema(schema: &mut schemars::Schema) {
+    let Some(object) = schema.as_object_mut() else {
         return;
     };
-    let Some(legacy) = variants.iter_mut().find(|variant| {
-        variant.get("$ref").and_then(serde_json::Value::as_str) == Some("#/$defs/ExecServiceConfig")
-    }) else {
-        return;
-    };
-    let Some(legacy) = legacy.as_object_mut() else {
-        return;
-    };
-    legacy.insert(
-        "not".to_owned(),
-        serde_json::json!({ "required": ["type"] }),
+    let typed_ref = object.remove("$ref");
+    let description = object.get("description").cloned();
+    object.clear();
+    if let Some(description) = description {
+        object.insert("description".to_owned(), description);
+    }
+    let typed_variant = serde_json::json!({
+        "description": "A typed service configuration (e.g. Exec, Postgres, Worker).",
+        "$ref": typed_ref.unwrap_or_else(|| serde_json::Value::String("#/$defs/TypedServiceConfig".to_owned())),
+    });
+    let untyped_exec_variant = serde_json::json!({
+        "description": "An untyped exec service configuration shorthand (omitting `type = \"exec\"`).",
+        "$ref": "#/$defs/ExecServiceConfig",
+        "not": { "required": ["type"] },
+    });
+    object.insert(
+        "anyOf".to_owned(),
+        serde_json::Value::Array(vec![typed_variant, untyped_exec_variant]),
     );
 }
 
@@ -817,9 +822,6 @@ pub struct SiteServiceConfig {
     /// The command to run to build the site.
     #[serde(default)]
     pub build: String,
-    /// The name of the service (injected).
-    #[serde(skip)]
-    pub name: String,
 }
 
 impl ServiceConfig {
@@ -834,7 +836,7 @@ impl ServiceConfig {
     pub const fn published(&self) -> Option<&PublishedServiceConfig> {
         match self {
             Self::Typed(TypedServiceConfig::Published(config)) => Some(config),
-            _ => None,
+            Self::Typed(_) => None,
         }
     }
 
@@ -846,7 +848,7 @@ impl ServiceConfig {
     pub fn common(&self) -> &CommonServiceConfig {
         static EMPTY: LazyLock<CommonServiceConfig> = LazyLock::new(CommonServiceConfig::default);
         match self {
-            Self::Typed(TypedServiceConfig::Exec(c)) | Self::Legacy(c) => &c.common,
+            Self::Typed(TypedServiceConfig::Exec(c)) => &c.common,
             Self::Typed(TypedServiceConfig::Postgres(c)) => &c.common,
             Self::Typed(TypedServiceConfig::Worker(c)) => &c.common,
             Self::Typed(TypedServiceConfig::Container(c)) => &c.common,
@@ -858,7 +860,7 @@ impl ServiceConfig {
     pub fn port(&self) -> Option<u16> {
         match self {
             Self::Typed(TypedServiceConfig::Published(_)) => None,
-            _ => self.common().port,
+            Self::Typed(_) => self.common().port,
         }
     }
 
@@ -866,7 +868,7 @@ impl ServiceConfig {
         static EMPTY: Vec<String> = Vec::new();
         match self {
             Self::Typed(TypedServiceConfig::Published(_)) => &EMPTY,
-            _ => &self.common().listeners,
+            Self::Typed(_) => &self.common().listeners,
         }
     }
 
@@ -874,7 +876,7 @@ impl ServiceConfig {
         static EMPTY: BTreeMap<String, GeneratedFileConfig> = BTreeMap::new();
         match self {
             Self::Typed(TypedServiceConfig::Published(_)) => &EMPTY,
-            _ => &self.common().generated,
+            Self::Typed(_) => &self.common().generated,
         }
     }
 
@@ -886,17 +888,14 @@ impl ServiceConfig {
     pub const fn supports_named_listeners(&self) -> bool {
         matches!(
             self,
-            Self::Legacy(_)
-                | Self::Typed(TypedServiceConfig::Exec(_) | TypedServiceConfig::Worker(_))
+            Self::Typed(TypedServiceConfig::Exec(_) | TypedServiceConfig::Worker(_))
         )
     }
 
     /// Whether this service kind can own host-accessible generated runtime files.
     pub const fn supports_generated_files(&self) -> bool {
         match self {
-            Self::Legacy(config) | Self::Typed(TypedServiceConfig::Exec(config)) => {
-                config.build.is_none()
-            }
+            Self::Typed(TypedServiceConfig::Exec(config)) => config.build.is_none(),
             Self::Typed(TypedServiceConfig::Worker(_)) => true,
             Self::Typed(
                 TypedServiceConfig::Postgres(_)
@@ -911,14 +910,14 @@ impl ServiceConfig {
         static EMPTY: LazyLock<HashMap<String, String>> = LazyLock::new(HashMap::new);
         match self {
             Self::Typed(TypedServiceConfig::Published(_)) => &EMPTY,
-            _ => &self.common().env,
+            Self::Typed(_) => &self.common().env,
         }
     }
 
     pub fn domains(&self) -> Option<&[String]> {
         match self {
             Self::Typed(TypedServiceConfig::Published(config)) => config.domains.as_deref(),
-            _ => self.common().domains.as_deref(),
+            Self::Typed(_) => self.common().domains.as_deref(),
         }
     }
 
@@ -970,20 +969,20 @@ impl ServiceConfig {
         static EMPTY: Vec<String> = Vec::new();
         match self {
             Self::Typed(TypedServiceConfig::Published(_)) => &EMPTY,
-            _ => &self.common().depends_on,
+            Self::Typed(_) => &self.common().depends_on,
         }
     }
 
     pub fn health_check(&self) -> Option<&HealthCheckConfig> {
         match self {
             Self::Typed(TypedServiceConfig::Published(_)) => None,
-            _ => self.common().health_check.as_ref(),
+            Self::Typed(_) => self.common().health_check.as_ref(),
         }
     }
 
     const fn common_mut(&mut self) -> Option<&mut CommonServiceConfig> {
         match self {
-            Self::Typed(TypedServiceConfig::Exec(c)) | Self::Legacy(c) => Some(&mut c.common),
+            Self::Typed(TypedServiceConfig::Exec(c)) => Some(&mut c.common),
             Self::Typed(TypedServiceConfig::Postgres(c)) => Some(&mut c.common),
             Self::Typed(TypedServiceConfig::Worker(c)) => Some(&mut c.common),
             Self::Typed(TypedServiceConfig::Container(c)) => Some(&mut c.common),
@@ -1016,6 +1015,15 @@ mod tests {
     }
 
     #[test]
+    fn untyped_and_explicit_exec_are_runtime_equal() {
+        let untyped: ServiceConfig = toml::from_str("command = 'npm start'").unwrap();
+        let explicit: ServiceConfig =
+            toml::from_str("type = 'exec'\ncommand = 'npm start'").unwrap();
+        assert_eq!(untyped, explicit);
+        assert!(untyped.runtime_eq(&explicit));
+    }
+
+    #[test]
     fn browser_destination_cannot_replace_the_trusted_origin() {
         for path in [
             "https://elsewhere.test",
@@ -1039,7 +1047,7 @@ mod tests {
 
     #[test]
     fn test_serialization_skips_empty_fields() {
-        let service_config = ServiceConfig::Legacy(ExecServiceConfig {
+        let service_config = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
             common: CommonServiceConfig {
                 open_path: None,
                 port: None,
@@ -1054,7 +1062,7 @@ mod tests {
             command: Some("echo hello".to_string()),
             workdir: None,
             build: None,
-        });
+        }));
 
         let config = LocaldConfig {
             project: ProjectConfig {

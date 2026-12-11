@@ -232,39 +232,13 @@ impl PublishedHttpHealthPolicy {
     }
 
     fn validate(&self) -> Result<(), CatalogError> {
-        let path_without_query = self.path.split('?').next().unwrap_or(&self.path);
-        if !self.path.starts_with('/')
-            || self.path.starts_with("//")
-            || self.path.contains('#')
-            || self.path.contains(['\r', '\n'])
-            || path_without_query
-                .split('/')
-                .any(is_published_health_dot_segment)
-        {
-            return Err(CatalogError::Invariant(format!(
-                "published HTTP health path `{}` must be origin-relative, begin with one `/`, and contain no authority, fragment, line break, or dot segment",
-                self.path
-            )));
-        }
-        if !(1..=60).contains(&self.interval_secs) {
-            return Err(CatalogError::Invariant(
-                "published HTTP health interval must be between 1 and 60 seconds".to_owned(),
-            ));
-        }
-        if !(1..=10).contains(&self.timeout_secs) {
-            return Err(CatalogError::Invariant(
-                "published HTTP health timeout must be between 1 and 10 seconds".to_owned(),
-            ));
-        }
-        Ok(())
+        crate::config::validate_published_http_health_policy(
+            &self.path,
+            self.interval_secs,
+            self.timeout_secs,
+        )
+        .map_err(CatalogError::Invariant)
     }
-}
-
-fn is_published_health_dot_segment(segment: &str) -> bool {
-    matches!(
-        segment.to_ascii_lowercase().as_str(),
-        "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
-    )
 }
 
 /// One complete durable declaration admitted from `locald.toml`.

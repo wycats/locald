@@ -21,10 +21,7 @@ command = "echo working"
                 println!("Successfully parsed as Worker");
             }
             ServiceConfig::Typed(TypedServiceConfig::Exec(_)) => {
-                panic!("Parsed as Exec (Typed)");
-            }
-            ServiceConfig::Legacy(_) => {
-                panic!("Parsed as Legacy (Exec)");
+                panic!("Parsed as Exec");
             }
             _ => panic!("Parsed as something else"),
         }

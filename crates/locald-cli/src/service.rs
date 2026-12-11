@@ -191,7 +191,6 @@ pub fn add_site(
         },
         path: path.to_string_lossy().to_string(),
         build: build.unwrap_or_default(),
-        name: String::new(), // Injected at runtime
     }));
 
     config.services.insert(service_name.clone(), service_config);

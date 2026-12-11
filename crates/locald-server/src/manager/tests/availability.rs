@@ -4119,10 +4119,10 @@ async fn availability_convergence_project_stop_batches_before_global_persistence
 
     let mut web = availability_test_service(instance_id, "batched-stop", &project_path, false);
     let mut api = availability_test_service(instance_id, "batched-stop", &project_path, false);
-    api.service_config = ServiceConfig::Legacy(ExecServiceConfig {
+    api.service_config = ServiceConfig::Typed(TypedServiceConfig::Exec(ExecServiceConfig {
         command: Some("api".to_owned()),
         ..Default::default()
-    });
+    }));
     let unrelated = availability_test_service(
         alternate_test_instance_id(),
         "unrelated",

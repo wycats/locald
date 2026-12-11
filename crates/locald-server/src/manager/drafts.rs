@@ -87,8 +87,7 @@ impl ProcessManager {
                         locald_core::config::ServiceConfig::Typed(
                             locald_core::config::TypedServiceConfig::Exec(exec),
                         ) => exec.command.as_deref(),
-                        locald_core::config::ServiceConfig::Typed(_)
-                        | locald_core::config::ServiceConfig::Legacy(_) => None,
+                        locald_core::config::ServiceConfig::Typed(_) => None,
                     })
                     == Some(command.as_str()),
                 "this checkout already has a different draft; inspect it, then explicitly discard it before trying another command"

@@ -1037,9 +1037,7 @@ impl ProcessManager {
                     ServiceConfig::Typed(TypedServiceConfig::Postgres(_)) => Ok(format!(
                         "postgres://postgres:postgres@localhost:{port}/postgres"
                     )),
-                    ServiceConfig::Typed(_) | ServiceConfig::Legacy(_) => {
-                        Ok(format!("http://localhost:{port}"))
-                    }
+                    ServiceConfig::Typed(_) => Ok(format!("http://localhost:{port}")),
                 }
             }
             _ => anyhow::bail!("Unknown field {field} for service {name}"),
