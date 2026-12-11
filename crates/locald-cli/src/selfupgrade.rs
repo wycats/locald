@@ -12,8 +12,6 @@ const REPO: &str = "wycats/locald";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const MACOS_AGENT_LABEL: &str = "com.locald.agent";
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const AGENT_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const AGENT_KILL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -254,9 +252,7 @@ impl UpgradePlatform for MacosUpgradePlatform {
         let uid = nix::unistd::geteuid().as_raw();
         let home = home::home_dir().context("Failed to determine user home directory")?;
         let was_running = is_daemon_running()?;
-        let had_setup = home
-            .join("Library/LaunchAgents/com.locald.agent.plist")
-            .exists()
+        let had_setup = crate::macos::paths::launch_agent_plist_path(&home).exists()
             || Path::new(locald_helper_protocol::HELPER_PATH).exists();
 
         let rollback_controller = if current_exe.is_file() {
@@ -420,7 +416,7 @@ fn check_macos_readiness(installed_exe: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn quiesce_macos_runtime(uid: u32, home: &Path) -> Result<()> {
-    let service = format!("gui/{uid}/{MACOS_AGENT_LABEL}");
+    let service = crate::macos::paths::launch_agent_service(uid);
     let mut bootout = Command::new("/bin/launchctl");
     bootout.args(["bootout", &service]);
     let output = run_command_output_with_timeout(
@@ -430,7 +426,7 @@ fn quiesce_macos_runtime(uid: u32, home: &Path) -> Result<()> {
     )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if !launchctl_service_absent(output.status.code(), &stderr) {
+        if !crate::macos::launchctl::service_absent(output.status.code(), &stderr) {
             anyhow::bail!("launchctl bootout {service} failed: {}", stderr.trim());
         }
     }
@@ -947,14 +943,6 @@ fn parse_matching_agent_pids(ps_output: &str, expected_paths: &[&Path], self_pid
         }
     }
     pids
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn launchctl_service_absent(exit_code: Option<i32>, stderr: &str) -> bool {
-    exit_code == Some(113)
-        || stderr.contains("No such process")
-        || stderr.contains("Could not find service")
-        || stderr.contains("Could not find specified service")
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

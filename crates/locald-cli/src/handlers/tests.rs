@@ -398,7 +398,7 @@ type = "published"
 #[cfg(target_os = "macos")]
 #[test]
 fn launch_agent_plist_pins_daemon_path() {
-    let plist = crate::macos_setup::render_launch_agent_plist(
+    let plist = crate::macos::render_launch_agent_plist(
         std::path::Path::new("/Applications/locald agent/locald-agent"),
         std::path::Path::new("/Users/me/bin/locald"),
     );
@@ -414,7 +414,7 @@ fn launch_agent_plist_pins_daemon_path() {
 #[cfg(target_os = "macos")]
 #[test]
 fn launch_agent_plist_escapes_xml_values() {
-    let plist = crate::macos_setup::render_launch_agent_plist(
+    let plist = crate::macos::render_launch_agent_plist(
         std::path::Path::new("/Applications/A&B/locald-agent"),
         std::path::Path::new("/Users/me/<debug>/locald"),
     );

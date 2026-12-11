@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 pub fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        crate::macos_setup::run_setup()
+        crate::macos::run_setup()
     }
 
     #[cfg(not(target_os = "macos"))]

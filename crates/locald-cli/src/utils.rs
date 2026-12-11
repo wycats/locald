@@ -429,7 +429,7 @@ pub fn check_installation() -> CliResult<()> {
             return Ok(());
         }
 
-        let report = match crate::macos_setup::collect_report(false) {
+        let report = match crate::macos::collect_report(false) {
             Ok(report) => report,
             Err(e) => {
                 eprintln!(

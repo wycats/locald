@@ -3,7 +3,7 @@ use anyhow::Result;
 use crossterm::style::Stylize;
 #[cfg(not(target_os = "macos"))]
 use locald_utils::privileged::AcquireConfig;
-use locald_utils::privileged::{CleanupMode, DoctorReport, Severity, Status};
+use locald_utils::privileged::{CgroupStrategyKind, CleanupMode, DoctorReport, Severity, Status};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
@@ -34,6 +34,30 @@ impl Drop for DoctorThemeGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntegrationStatus {
+    Available,
+    Unavailable,
+    #[allow(dead_code)]
+    Unknown,
+}
+
+#[derive(Debug)]
+struct OptionalIntegration {
+    name: &'static str,
+    status: IntegrationStatus,
+    dependency: Option<&'static str>,
+    impact: &'static str,
+    if_needed: Option<&'static str>,
+    checked: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OptionalIntegrationsRollup {
+    unavailable: Vec<String>,
+    unknown: Vec<String>,
+}
+
 pub fn run(json: bool, verbose: bool) -> Result<i32> {
     #[cfg(target_os = "linux")]
     let (shim_bytes, expected_version): (Option<&[u8]>, Option<&str>) = {
@@ -48,7 +72,7 @@ pub fn run(json: bool, verbose: bool) -> Result<i32> {
     let (shim_bytes, expected_version): (Option<&[u8]>, Option<&str>) = (None, None);
 
     #[cfg(target_os = "macos")]
-    let report = crate::macos_setup::collect_report(verbose)?;
+    let report = crate::macos::collect_report(verbose)?;
 
     #[cfg(not(target_os = "macos"))]
     let report = locald_utils::privileged::collect_report(AcquireConfig {
@@ -66,8 +90,11 @@ pub fn run(json: bool, verbose: bool) -> Result<i32> {
     Ok(i32::from(report.has_critical_failures()))
 }
 
-const fn render_command(cmd: &str) -> Cow<'_, str> {
-    Cow::Borrowed(cmd)
+const fn strategy_label(kind: CgroupStrategyKind) -> &'static str {
+    match kind {
+        CgroupStrategyKind::Systemd => "systemd",
+        CgroupStrategyKind::Direct => "direct",
+    }
 }
 
 fn summarize_resolves(summaries: &[String]) -> String {
@@ -81,11 +108,141 @@ fn summarize_resolves(summaries: &[String]) -> String {
     format!("{head}; and {} more", summaries.len() - MAX)
 }
 
-fn normalize_commands(commands: &[String]) -> Vec<String> {
-    commands
-        .iter()
-        .map(|cmd| render_command(cmd).into_owned())
-        .collect()
+fn collect_extra_remediations(report: &DoctorReport) -> BTreeMap<Vec<String>, Vec<String>> {
+    let mut covered_command_lists: BTreeSet<&[String]> = BTreeSet::new();
+    for fix in &report.fixes {
+        if !fix.commands.is_empty() {
+            covered_command_lists.insert(fix.commands.as_slice());
+        }
+    }
+
+    let mut extra_command_lists: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for problem in &report.problems {
+        if problem.status != Status::Fail || problem.remediation.is_empty() {
+            continue;
+        }
+        if covered_command_lists.contains(problem.remediation.as_slice()) {
+            continue;
+        }
+        extra_command_lists
+            .entry(problem.remediation.clone())
+            .or_default()
+            .push(problem.summary.clone());
+    }
+    extra_command_lists
+}
+
+#[allow(clippy::missing_const_for_fn)] // Non-const on Linux where filesystem/shim probes run.
+fn probe_optional_integrations() -> Vec<OptionalIntegration> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::fs::OpenOptions;
+        use std::path::Path;
+
+        let mut integrations = Vec::new();
+
+        // Buildpacks (CNB) runs through the privileged shim (OCI), not the Docker daemon.
+        let (cnb_available, cnb_checked) = match locald_utils::shim::find() {
+            Ok(Some(path)) => match locald_utils::shim::is_privileged(&path) {
+                Ok(true) => (
+                    true,
+                    Some(format!("privileged locald-shim at {}", path.display())),
+                ),
+                Ok(false) => (
+                    false,
+                    Some(format!(
+                        "locald-shim at {} is not privileged (needs setuid root)",
+                        path.display()
+                    )),
+                ),
+                Err(error) => (
+                    false,
+                    Some(format!(
+                        "failed to inspect locald-shim at {}; {error}",
+                        path.display()
+                    )),
+                ),
+            },
+            Ok(None) => (
+                false,
+                Some("locald-shim not found next to the locald executable".to_string()),
+            ),
+            Err(error) => (
+                false,
+                Some(format!("failed to locate locald-shim; {error}")),
+            ),
+        };
+
+        if cnb_available {
+            integrations.push(OptionalIntegration {
+                name: "Buildpacks (CNB)",
+                status: IntegrationStatus::Available,
+                dependency: Some("privileged locald-shim installed"),
+                impact: "buildpack-based builds enabled",
+                if_needed: None,
+                checked: cnb_checked,
+            });
+        } else {
+            integrations.push(OptionalIntegration {
+                name: "Buildpacks (CNB)",
+                status: IntegrationStatus::Unavailable,
+                dependency: Some("requires privileged locald-shim"),
+                impact: "buildpack-based builds will be unavailable",
+                if_needed: Some("run locald admin setup"),
+                checked: cnb_checked,
+            });
+        }
+
+        let kvm_path = Path::new("/dev/kvm");
+        if kvm_path.exists() {
+            match OpenOptions::new().read(true).write(true).open(kvm_path) {
+                Ok(_) => integrations.push(OptionalIntegration {
+                    name: "Virtualization (KVM)",
+                    status: IntegrationStatus::Available,
+                    dependency: None,
+                    impact: "VM-based workflows enabled",
+                    if_needed: None,
+                    checked: Some("/dev/kvm".to_string()),
+                }),
+                Err(error) => integrations.push(OptionalIntegration {
+                    name: "Virtualization (KVM)",
+                    status: IntegrationStatus::Unavailable,
+                    dependency: None,
+                    impact: "VM-based workflows will be unavailable",
+                    if_needed: Some("enable KVM (/dev/kvm access)"),
+                    checked: Some(format!("/dev/kvm; {error}")),
+                }),
+            }
+        } else {
+            integrations.push(OptionalIntegration {
+                name: "Virtualization (KVM)",
+                status: IntegrationStatus::Unavailable,
+                dependency: None,
+                impact: "VM-based workflows will be unavailable",
+                if_needed: Some("enable KVM (/dev/kvm access)"),
+                checked: Some("/dev/kvm: not found".to_string()),
+            });
+        }
+
+        integrations
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+fn summarize_optional_rollup(integrations: &[OptionalIntegration]) -> OptionalIntegrationsRollup {
+    let mut rollup = OptionalIntegrationsRollup::default();
+    for integration in integrations {
+        match integration.status {
+            IntegrationStatus::Unavailable => rollup.unavailable.push(integration.name.to_string()),
+            IntegrationStatus::Unknown => rollup.unknown.push(integration.name.to_string()),
+            IntegrationStatus::Available => {}
+        }
+    }
+    rollup
 }
 
 fn tty_wrap_width() -> usize {
@@ -137,22 +294,70 @@ fn tty_remark_wrapped(text: impl AsRef<str>) {
 }
 
 fn render_human(report: &DoctorReport, verbose: bool) {
+    let integrations = probe_optional_integrations();
+    let optional_rollup = summarize_optional_rollup(&integrations);
+    let extra_remediations = collect_extra_remediations(report);
+
     if style::colors_enabled() && std::io::stdout().is_terminal() {
-        render_human_cliclack(report, verbose);
+        render_human_cliclack(
+            report,
+            verbose,
+            &integrations,
+            &optional_rollup,
+            &extra_remediations,
+        );
     } else {
-        render_human_plain(report, verbose);
+        render_human_plain(
+            report,
+            verbose,
+            &integrations,
+            &optional_rollup,
+            &extra_remediations,
+        );
     }
 }
 
-fn render_human_plain(report: &DoctorReport, verbose: bool) {
+fn render_optional_rollup_plain(rollup: &OptionalIntegrationsRollup) {
+    if !rollup.unavailable.is_empty() {
+        println!("{} Optional missing (non-blocking):", style::WARN);
+        for item in &rollup.unavailable {
+            println!("  - {item}");
+        }
+    }
+    if !rollup.unknown.is_empty() {
+        println!("{} Optional unknown (non-blocking):", style::WARN);
+        for item in &rollup.unknown {
+            println!("  - {item}");
+        }
+    }
+}
+
+fn render_optional_rollup_cliclack(rollup: &OptionalIntegrationsRollup) {
+    if !rollup.unavailable.is_empty() {
+        let _ = cliclack::log::warning("Optional missing (non-blocking):");
+        for item in &rollup.unavailable {
+            let _ = cliclack::log::remark(item);
+        }
+    }
+    if !rollup.unknown.is_empty() {
+        let _ = cliclack::log::info("Optional unknown (non-blocking):");
+        for item in &rollup.unknown {
+            let _ = cliclack::log::remark(item);
+        }
+    }
+}
+
+fn render_human_plain(
+    report: &DoctorReport,
+    verbose: bool,
+    integrations: &[OptionalIntegration],
+    optional_rollup: &OptionalIntegrationsRollup,
+    extra_command_lists: &BTreeMap<Vec<String>, Vec<String>>,
+) {
     println!(
         "{} Strategy: {} ({})",
         style::PACKAGE,
-        match report.strategy.cgroup_root {
-            locald_utils::privileged::CgroupStrategyKind::Systemd => "systemd",
-            locald_utils::privileged::CgroupStrategyKind::Direct => "direct",
-        }
-        .bold(),
+        strategy_label(report.strategy.cgroup_root).bold(),
         report.strategy.why
     );
 
@@ -165,153 +370,123 @@ fn render_human_plain(report: &DoctorReport, verbose: bool) {
         }
     );
 
-    let optional_rollup = render_optional_integrations();
+    println!("{} Optional integrations:", style::PACKAGE);
+    for integration in integrations {
+        let status_label = match integration.status {
+            IntegrationStatus::Available => "available".green(),
+            IntegrationStatus::Unavailable => "unavailable".yellow(),
+            IntegrationStatus::Unknown => "unknown".yellow(),
+        };
+        println!("- {} (optional): {status_label}", integration.name);
+        if let Some(dependency) = integration.dependency {
+            println!("  - Dependency: {dependency}");
+        }
+        println!("  - Impact: {}", integration.impact);
+        if let Some(if_needed) = integration.if_needed {
+            println!("  - If you need this: {if_needed}");
+        }
+        if let Some(checked) = integration.checked.as_deref() {
+            println!("  - Checked: {checked}");
+        }
+    }
 
     if report.problems.is_empty() {
         println!("{} All critical checks passed (core).", style::CHECK);
-        if !optional_rollup.unavailable.is_empty() {
-            println!("{} Optional missing (non-blocking):", style::WARN);
-            for item in &optional_rollup.unavailable {
-                println!("  - {item}");
-            }
-        }
-        if !optional_rollup.unknown.is_empty() {
-            println!("{} Optional unknown (non-blocking):", style::WARN);
-            for item in &optional_rollup.unknown {
-                println!("  - {item}");
-            }
-        }
-    } else {
-        println!("{} Problems:", style::WARN);
-        for p in &report.problems {
-            let sev = match p.severity {
-                Severity::Critical => "critical".red(),
-                Severity::Warning => "warning".yellow(),
-                Severity::Info => "info".cyan(),
-            };
+        render_optional_rollup_plain(optional_rollup);
+        return;
+    }
 
-            let status = match p.status {
-                Status::Pass => "PASS".green(),
-                Status::Fail => "FAIL".red(),
-                Status::Skip => "SKIP".yellow(),
-            };
+    println!("{} Problems:", style::WARN);
+    for problem in &report.problems {
+        let sev = match problem.severity {
+            Severity::Critical => "critical".red(),
+            Severity::Warning => "warning".yellow(),
+            Severity::Info => "info".cyan(),
+        };
 
-            println!(
-                "- [{status}] {sev}: {} ({})",
-                p.summary,
-                p.id.as_str().dim()
-            );
-            if let Some(details) = &p.details {
-                println!("  {details}");
-            }
+        let status = match problem.status {
+            Status::Pass => "PASS".green(),
+            Status::Fail => "FAIL".red(),
+            Status::Skip => "SKIP".yellow(),
+        };
 
-            if verbose && !p.evidence.is_empty() {
-                for e in &p.evidence {
-                    println!("  {}: {}", e.key.as_str().dim(), e.value);
-                }
-            }
+        println!(
+            "- [{status}] {sev}: {} ({})",
+            problem.summary,
+            problem.id.as_str().dim()
+        );
+        if let Some(details) = &problem.details {
+            println!("  {details}");
         }
 
-        let mut covered_command_lists: BTreeSet<Vec<String>> = BTreeSet::new();
-        for fix in &report.fixes {
-            let cmds = normalize_commands(&fix.commands);
-            if !cmds.is_empty() {
-                covered_command_lists.insert(cmds);
-            }
-        }
-
-        let mut extra_command_lists: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
-        for p in &report.problems {
-            if p.status != Status::Fail {
-                continue;
-            }
-            if p.remediation.is_empty() {
-                continue;
-            }
-
-            let cmds = normalize_commands(&p.remediation);
-            if cmds.is_empty() {
-                continue;
-            }
-
-            if covered_command_lists.contains(&cmds) {
-                continue;
-            }
-
-            extra_command_lists
-                .entry(cmds)
-                .or_default()
-                .push(p.summary.clone());
-        }
-
-        if !report.fixes.is_empty() || !extra_command_lists.is_empty() {
-            println!();
-            println!("{} Suggested next steps:", style::PACKAGE);
-
-            let fix_group_count = report.fixes.len() + extra_command_lists.len();
-
-            for fix in &report.fixes {
-                if fix_group_count == 1 {
-                    println!("- {}", fix.summary.as_str().bold());
-                } else {
-                    println!("- {}", fix.summary);
-                }
-                let mut saw_admin_setup = false;
-                let mut saw_locald_up = false;
-
-                for cmd in normalize_commands(&fix.commands) {
-                    if cmd == "locald admin setup" {
-                        saw_admin_setup = true;
-                    }
-                    if cmd == "locald up" {
-                        saw_locald_up = true;
-                    }
-                    println!("  - {}", cmd.as_str().bold());
-                }
-
-                if saw_admin_setup || saw_locald_up {
-                    println!(
-                        "  - Next: try a web command with locald try, or run locald up in a configured project."
-                    );
-                }
-            }
-
-            for (cmds, summaries) in extra_command_lists {
-                println!("- Run:");
-                for cmd in cmds {
-                    println!("  - {}", cmd.as_str().bold());
-                }
-
-                if !summaries.is_empty() {
-                    println!("  - Resolves: {}", summarize_resolves(&summaries));
-                }
-            }
-
-            if !optional_rollup.unavailable.is_empty() {
-                println!("{} Optional missing (non-blocking):", style::WARN);
-                for item in &optional_rollup.unavailable {
-                    println!("  - {item}");
-                }
-            }
-            if !optional_rollup.unknown.is_empty() {
-                println!("{} Optional unknown (non-blocking):", style::WARN);
-                for item in &optional_rollup.unknown {
-                    println!("  - {item}");
-                }
+        if verbose && !problem.evidence.is_empty() {
+            for item in &problem.evidence {
+                println!("  {}: {}", item.key.as_str().dim(), item.value);
             }
         }
     }
+
+    if report.fixes.is_empty() && extra_command_lists.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("{} Suggested next steps:", style::PACKAGE);
+
+    let fix_group_count = report.fixes.len() + extra_command_lists.len();
+
+    for fix in &report.fixes {
+        if fix_group_count == 1 {
+            println!("- {}", fix.summary.as_str().bold());
+        } else {
+            println!("- {}", fix.summary);
+        }
+        let mut saw_admin_setup = false;
+        let mut saw_locald_up = false;
+
+        for cmd in &fix.commands {
+            if cmd == "locald admin setup" {
+                saw_admin_setup = true;
+            }
+            if cmd == "locald up" {
+                saw_locald_up = true;
+            }
+            println!("  - {}", cmd.as_str().bold());
+        }
+
+        if saw_admin_setup || saw_locald_up {
+            println!(
+                "  - Next: try a web command with locald try, or run locald up in a configured project."
+            );
+        }
+    }
+
+    for (cmds, summaries) in extra_command_lists {
+        println!("- Run:");
+        for cmd in cmds {
+            println!("  - {}", cmd.as_str().bold());
+        }
+
+        if !summaries.is_empty() {
+            println!("  - Resolves: {}", summarize_resolves(summaries));
+        }
+    }
+
+    render_optional_rollup_plain(optional_rollup);
 }
 
-fn render_human_cliclack(report: &DoctorReport, verbose: bool) {
+fn render_human_cliclack(
+    report: &DoctorReport,
+    verbose: bool,
+    integrations: &[OptionalIntegration],
+    optional_rollup: &OptionalIntegrationsRollup,
+    extra_command_lists: &BTreeMap<Vec<String>, Vec<String>>,
+) {
     let _theme = DoctorThemeGuard::install();
 
     let _ = cliclack::log::info(format!(
         "Strategy: {} ({})",
-        match report.strategy.cgroup_root {
-            locald_utils::privileged::CgroupStrategyKind::Systemd => "systemd",
-            locald_utils::privileged::CgroupStrategyKind::Direct => "direct",
-        },
+        strategy_label(report.strategy.cgroup_root),
         report.strategy.why
     ));
 
@@ -323,48 +498,36 @@ fn render_human_cliclack(report: &DoctorReport, verbose: bool) {
         }
     ));
 
-    let optional_rollup = render_optional_integrations_cliclack(verbose);
+    render_optional_integrations_cliclack(integrations, verbose);
 
     if report.problems.is_empty() {
         let _ = cliclack::log::success("All critical checks passed (core).");
-
         // Make the last line summarize what won't work, even when core is OK.
-        if !optional_rollup.unavailable.is_empty() {
-            let _ = cliclack::log::warning("Optional missing (non-blocking):");
-            for item in &optional_rollup.unavailable {
-                let _ = cliclack::log::remark(item);
-            }
-        }
-        if !optional_rollup.unknown.is_empty() {
-            let _ = cliclack::log::info("Optional unknown (non-blocking):");
-            for item in &optional_rollup.unknown {
-                let _ = cliclack::log::remark(item);
-            }
-        }
+        render_optional_rollup_cliclack(optional_rollup);
         return;
     }
 
     let _ = cliclack::log::warning("Problems:");
-    for p in &report.problems {
+    for problem in &report.problems {
         // Avoid ANSI styling inside wrapped lines: `textwrap` doesn't account for
         // escape sequences when measuring width.
-        let sev = match p.severity {
+        let sev = match problem.severity {
             Severity::Critical => "critical",
             Severity::Warning => "warning",
             Severity::Info => "info",
         };
 
-        let status = match p.status {
+        let status = match problem.status {
             Status::Pass => "PASS",
             Status::Fail => "FAIL",
             Status::Skip => "SKIP",
         };
 
         // Headline (wrapped): keep the summary visible, move IDs/details to nested lines.
-        let headline = format!("[{status}] {sev}: {}", p.summary);
+        let headline = format!("[{status}] {sev}: {}", problem.summary);
         let width = tty_wrap_width();
         let headline_wrapped = wrap_for_tty(&headline, width).join("\n");
-        match (p.status, p.severity) {
+        match (problem.status, problem.severity) {
             (Status::Fail, Severity::Critical) => {
                 let _ = cliclack::log::error(headline_wrapped);
             }
@@ -377,48 +540,16 @@ fn render_human_cliclack(report: &DoctorReport, verbose: bool) {
         }
 
         // Avoid ANSI styling inside wrapped remark lines; it breaks width accounting.
-        let _ = cliclack::log::remark(format!("check: {}", p.id));
-        if let Some(details) = &p.details {
+        let _ = cliclack::log::remark(format!("check: {}", problem.id));
+        if let Some(details) = &problem.details {
             tty_remark_wrapped(details);
         }
 
-        if verbose && !p.evidence.is_empty() {
-            for e in &p.evidence {
-                tty_remark_wrapped(format!("{}: {}", e.key, e.value));
+        if verbose && !problem.evidence.is_empty() {
+            for item in &problem.evidence {
+                tty_remark_wrapped(format!("{}: {}", item.key, item.value));
             }
         }
-    }
-
-    let mut covered_command_lists: BTreeSet<Vec<String>> = BTreeSet::new();
-    for fix in &report.fixes {
-        let cmds = normalize_commands(&fix.commands);
-        if !cmds.is_empty() {
-            covered_command_lists.insert(cmds);
-        }
-    }
-
-    let mut extra_command_lists: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
-    for p in &report.problems {
-        if p.status != Status::Fail {
-            continue;
-        }
-        if p.remediation.is_empty() {
-            continue;
-        }
-
-        let cmds = normalize_commands(&p.remediation);
-        if cmds.is_empty() {
-            continue;
-        }
-
-        if covered_command_lists.contains(&cmds) {
-            continue;
-        }
-
-        extra_command_lists
-            .entry(cmds)
-            .or_default()
-            .push(p.summary.clone());
     }
 
     if report.fixes.is_empty() && extra_command_lists.is_empty() {
@@ -441,7 +572,7 @@ fn render_human_cliclack(report: &DoctorReport, verbose: bool) {
         let mut saw_admin_setup = false;
         let mut saw_locald_up = false;
 
-        for cmd in normalize_commands(&fix.commands) {
+        for cmd in &fix.commands {
             if cmd == "locald admin setup" {
                 saw_admin_setup = true;
             }
@@ -465,353 +596,27 @@ fn render_human_cliclack(report: &DoctorReport, verbose: bool) {
         }
 
         if !summaries.is_empty() {
-            tty_remark_wrapped(format!("Resolves: {}", summarize_resolves(&summaries)));
+            tty_remark_wrapped(format!("Resolves: {}", summarize_resolves(summaries)));
         }
     }
 
     // After the actionable Fix block, summarize any missing optional integrations.
-    if !optional_rollup.unavailable.is_empty() {
-        let _ = cliclack::log::warning("Optional missing (non-blocking):");
-        for item in &optional_rollup.unavailable {
-            let _ = cliclack::log::remark(item);
-        }
-    }
-    if !optional_rollup.unknown.is_empty() {
-        let _ = cliclack::log::info("Optional unknown (non-blocking):");
-        for item in &optional_rollup.unknown {
-            let _ = cliclack::log::remark(item);
-        }
-    }
+    render_optional_rollup_cliclack(optional_rollup);
 }
 
-#[derive(Debug, Default)]
-struct OptionalIntegrationsRollup {
-    unavailable: Vec<String>,
-    unknown: Vec<String>,
-}
-
-fn render_optional_integrations() -> OptionalIntegrationsRollup {
-    #[allow(unused_mut)]
-    let mut rollup = OptionalIntegrationsRollup::default();
-    println!("{} Optional integrations:", style::PACKAGE);
-
-    #[cfg(target_os = "linux")]
-    {
-        use std::path::Path;
-
-        // Buildpacks (CNB) runs through the privileged shim (OCI), not the Docker daemon.
-        let (cnb_available, cnb_checked) = match locald_utils::shim::find() {
-            Ok(Some(path)) => match locald_utils::shim::is_privileged(&path) {
-                Ok(true) => (
-                    true,
-                    Some(format!("privileged locald-shim at {}", path.display())),
-                ),
-                Ok(false) => (
-                    false,
-                    Some(format!(
-                        "locald-shim at {} is not privileged (needs setuid root)",
-                        path.display()
-                    )),
-                ),
-                Err(e) => (
-                    false,
-                    Some(format!(
-                        "failed to inspect locald-shim at {}; {e}",
-                        path.display()
-                    )),
-                ),
-            },
-            Ok(None) => (
-                false,
-                Some("locald-shim not found next to the locald executable".to_string()),
-            ),
-            Err(e) => (false, Some(format!("failed to locate locald-shim; {e}"))),
-        };
-
-        if cnb_available {
-            println!("- Buildpacks (CNB) (optional): {}", "available".green());
-            println!("  - Dependency: privileged locald-shim installed");
-            println!("  - Impact: buildpack-based builds enabled");
-            if let Some(details) = cnb_checked.as_deref() {
-                println!("  - Checked: {details}");
-            }
-        } else {
-            rollup.unavailable.push("Buildpacks (CNB)".to_string());
-            println!("- Buildpacks (CNB) (optional): {}", "unavailable".yellow());
-            println!("  - Dependency: requires privileged locald-shim");
-            println!("  - Impact: buildpack-based builds will be unavailable");
-            println!("  - If you need this: run locald admin setup");
-            if let Some(details) = cnb_checked.as_deref() {
-                println!("  - Checked: {details}");
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            use std::fs::OpenOptions;
-
-            let kvm_path = Path::new("/dev/kvm");
-            if kvm_path.exists() {
-                match OpenOptions::new().read(true).write(true).open(kvm_path) {
-                    Ok(_) => {
-                        println!("- Virtualization (KVM) (optional): {}", "available".green());
-                        println!("  - Checked: /dev/kvm");
-                        println!("  - Impact: VM-based workflows enabled");
-                    }
-                    Err(e) => {
-                        rollup.unavailable.push("Virtualization (KVM)".to_string());
-                        println!(
-                            "- Virtualization (KVM) (optional): {}",
-                            "unavailable".yellow()
-                        );
-                        println!("  - Checked: /dev/kvm; {e}");
-                        println!("  - Impact: VM-based workflows will be unavailable");
-                        println!("  - If you need this: enable KVM (/dev/kvm access)");
-                    }
-                }
-            } else {
-                rollup.unavailable.push("Virtualization (KVM)".to_string());
-                println!(
-                    "- Virtualization (KVM) (optional): {}",
-                    "unavailable".yellow()
-                );
-                println!("  - Checked: /dev/kvm: not found");
-                println!("  - Impact: VM-based workflows will be unavailable");
-                println!("  - If you need this: enable KVM (/dev/kvm access)");
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            rollup.unknown.push("Virtualization".to_string());
-            println!("- Virtualization (optional): {}", "unknown".yellow());
-            println!("  - Checked: not supported on this platform");
-            println!("  - Impact: VM-based workflows status unknown");
-        }
-    }
-
-    #[cfg(not(unix))]
-    {}
-
-    rollup
-}
-
-fn render_optional_integrations_cliclack(
-    #[allow(unused_variables)] verbose: bool,
-) -> OptionalIntegrationsRollup {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[allow(dead_code)]
-    enum IntegrationStatus {
-        Available,
-        Unavailable,
-        Unknown,
-    }
-
-    struct IntegrationLine {
-        name: String,
-        headline: String,
-        status: IntegrationStatus,
-        details: Vec<String>,
-    }
-
-    fn log_integration(line: IntegrationLine) {
-        match line.status {
-            IntegrationStatus::Available => {
-                let _ = cliclack::log::success(line.headline);
-            }
-            IntegrationStatus::Unavailable => {
-                let _ = cliclack::log::warning(line.headline);
-            }
-            IntegrationStatus::Unknown => {
-                let _ = cliclack::log::info(line.headline);
-            }
-        }
-
-        for detail in line.details {
-            tty_remark_wrapped(detail);
-        }
-    }
-
-    // We print a roll-up summary for this section so "unavailable" doesn't get lost
-    // among otherwise-similar lines.
-    #[allow(unused_mut, unused_variables)]
-    let mut lines: Vec<IntegrationLine> = Vec::new();
-    #[allow(unused_mut, unused_variables)]
-    let mut available_count: usize = 0;
-    #[allow(unused_mut, unused_variables)]
-    let mut unavailable_count: usize = 0;
-
-    #[cfg(target_os = "linux")]
-    {
-        use std::path::Path;
-
-        // Buildpacks (CNB) runs through the privileged shim (OCI), not the Docker daemon.
-        let (cnb_available, cnb_checked) = match locald_utils::shim::find() {
-            Ok(Some(path)) => match locald_utils::shim::is_privileged(&path) {
-                Ok(true) => (
-                    true,
-                    Some(format!("privileged locald-shim at {}", path.display())),
-                ),
-                Ok(false) => (
-                    false,
-                    Some(format!(
-                        "locald-shim at {} is not privileged (needs setuid root)",
-                        path.display()
-                    )),
-                ),
-                Err(e) => (
-                    false,
-                    Some(format!(
-                        "failed to inspect locald-shim at {}; {e}",
-                        path.display()
-                    )),
-                ),
-            },
-            Ok(None) => (
-                false,
-                Some("locald-shim not found next to the locald executable".to_string()),
-            ),
-            Err(e) => (false, Some(format!("failed to locate locald-shim; {e}"))),
-        };
-
-        if cnb_available {
-            available_count += 1;
-            lines.push(IntegrationLine {
-                name: "Buildpacks (CNB)".to_string(),
-                headline: "Buildpacks (CNB) (optional): available".to_string(),
-                status: IntegrationStatus::Available,
-                details: {
-                    let mut details = Vec::new();
-                    details.push("Impact: buildpack-based builds enabled".to_string());
-                    if verbose {
-                        details.push("Dependency: privileged locald-shim installed".to_string());
-                        if let Some(details_str) = cnb_checked.as_deref() {
-                            details.push(format!("Checked: {details_str}"));
-                        }
-                    }
-                    details
-                },
-            });
-        } else {
-            unavailable_count += 1;
-            lines.push(IntegrationLine {
-                name: "Buildpacks (CNB)".to_string(),
-                headline: "Buildpacks (CNB) (optional): unavailable".to_string(),
-                status: IntegrationStatus::Unavailable,
-                details: {
-                    let mut details = Vec::new();
-                    details.push("Impact: buildpack-based builds will be unavailable".to_string());
-                    details.push("If you need this: run locald admin setup".to_string());
-                    if verbose {
-                        details.push("Dependency: requires privileged locald-shim".to_string());
-                        if let Some(details_str) = cnb_checked.as_deref() {
-                            details.push(format!("Checked: {details_str}"));
-                        }
-                    }
-                    details
-                },
-            });
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            use std::fs::OpenOptions;
-
-            let kvm_path = Path::new("/dev/kvm");
-            if kvm_path.exists() {
-                match OpenOptions::new().read(true).write(true).open(kvm_path) {
-                    Ok(_) => {
-                        available_count += 1;
-                        lines.push(IntegrationLine {
-                            name: "Virtualization (KVM)".to_string(),
-                            headline: "Virtualization (KVM) (optional): available".to_string(),
-                            status: IntegrationStatus::Available,
-                            details: {
-                                let mut details = Vec::new();
-                                details.push("Impact: VM-based workflows enabled".to_string());
-                                if verbose {
-                                    details.push("Checked: /dev/kvm".to_string());
-                                }
-                                details
-                            },
-                        });
-                    }
-                    Err(e) => {
-                        unavailable_count += 1;
-                        lines.push(IntegrationLine {
-                            name: "Virtualization (KVM)".to_string(),
-                            headline: "Virtualization (KVM) (optional): unavailable".to_string(),
-                            status: IntegrationStatus::Unavailable,
-                            details: {
-                                let mut details = Vec::new();
-                                details.push(
-                                    "Impact: VM-based workflows will be unavailable".to_string(),
-                                );
-                                details.push(
-                                    "If you need this: enable KVM (/dev/kvm access)".to_string(),
-                                );
-                                if verbose {
-                                    details.push(format!("Checked: /dev/kvm; {e}"));
-                                }
-                                details
-                            },
-                        });
-                    }
-                }
-            } else {
-                unavailable_count += 1;
-                lines.push(IntegrationLine {
-                    name: "Virtualization (KVM)".to_string(),
-                    headline: "Virtualization (KVM) (optional): unavailable".to_string(),
-                    status: IntegrationStatus::Unavailable,
-                    details: {
-                        let mut details = Vec::new();
-                        details.push("Impact: VM-based workflows will be unavailable".to_string());
-                        details.push("If you need this: enable KVM (/dev/kvm access)".to_string());
-                        if verbose {
-                            details.push("Checked: /dev/kvm: not found".to_string());
-                        }
-                        details
-                    },
-                });
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            lines.push(IntegrationLine {
-                name: "Virtualization".to_string(),
-                headline: "Virtualization (optional): unknown".to_string(),
-                status: IntegrationStatus::Unknown,
-                details: {
-                    let mut details = Vec::new();
-                    details.push("Impact: VM-based workflows status unknown".to_string());
-                    if verbose {
-                        details.push("Checked: not supported on this platform".to_string());
-                    }
-                    details
-                },
-            });
-        }
-    }
-
-    #[cfg(not(unix))]
-    {}
-
-    let unknown_count = lines
+fn render_optional_integrations_cliclack(integrations: &[OptionalIntegration], verbose: bool) {
+    let available_count = integrations
         .iter()
-        .filter(|l| l.status == IntegrationStatus::Unknown)
+        .filter(|item| item.status == IntegrationStatus::Available)
         .count();
-
-    // Roll-up for the whole section.
-    let mut rollup = OptionalIntegrationsRollup::default();
-    for l in &lines {
-        match l.status {
-            IntegrationStatus::Unavailable => rollup.unavailable.push(l.name.clone()),
-            IntegrationStatus::Unknown => rollup.unknown.push(l.name.clone()),
-            IntegrationStatus::Available => {}
-        }
-    }
+    let unavailable_count = integrations
+        .iter()
+        .filter(|item| item.status == IntegrationStatus::Unavailable)
+        .count();
+    let unknown_count = integrations
+        .iter()
+        .filter(|item| item.status == IntegrationStatus::Unknown)
+        .count();
 
     let heading = if unknown_count == 0 {
         format!(
@@ -829,9 +634,139 @@ fn render_optional_integrations_cliclack(
         let _ = cliclack::log::info(heading);
     }
 
-    for line in lines {
-        log_integration(line);
+    for integration in integrations {
+        let status_text = match integration.status {
+            IntegrationStatus::Available => "available",
+            IntegrationStatus::Unavailable => "unavailable",
+            IntegrationStatus::Unknown => "unknown",
+        };
+        let headline = format!("{} (optional): {status_text}", integration.name);
+        match integration.status {
+            IntegrationStatus::Available => {
+                let _ = cliclack::log::success(headline);
+            }
+            IntegrationStatus::Unavailable => {
+                let _ = cliclack::log::warning(headline);
+            }
+            IntegrationStatus::Unknown => {
+                let _ = cliclack::log::info(headline);
+            }
+        }
+
+        tty_remark_wrapped(format!("Impact: {}", integration.impact));
+        if let Some(if_needed) = integration.if_needed {
+            tty_remark_wrapped(format!("If you need this: {if_needed}"));
+        }
+        if verbose {
+            if let Some(dependency) = integration.dependency {
+                tty_remark_wrapped(format!("Dependency: {dependency}"));
+            }
+            if let Some(checked) = integration.checked.as_deref() {
+                tty_remark_wrapped(format!("Checked: {checked}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use locald_utils::privileged::{FixAdvice, FixKey, Problem, StrategyReport};
+
+    fn sample_report(problems: Vec<Problem>, fixes: Vec<FixAdvice>) -> DoctorReport {
+        DoctorReport {
+            strategy: StrategyReport {
+                cgroup_root: CgroupStrategyKind::Direct,
+                why: "test".to_string(),
+            },
+            mode: CleanupMode::Enabled,
+            problems,
+            fixes,
+        }
     }
 
-    rollup
+    fn problem_with_remediation(status: Status, summary: &str, commands: &[&str]) -> Problem {
+        Problem {
+            id: summary.to_string(),
+            severity: Severity::Critical,
+            status,
+            summary: summary.to_string(),
+            details: None,
+            remediation: commands.iter().map(|cmd| (*cmd).to_string()).collect(),
+            evidence: vec![],
+            fix: None,
+        }
+    }
+
+    #[test]
+    fn extra_remediations_deduplicate_against_fixes_and_group_by_commands() {
+        let report = sample_report(
+            vec![
+                problem_with_remediation(Status::Fail, "covered", &["sudo locald admin setup"]),
+                problem_with_remediation(Status::Pass, "passing", &["locald trust"]),
+                problem_with_remediation(Status::Fail, "first extra", &["locald trust"]),
+                problem_with_remediation(Status::Fail, "second extra", &["locald trust"]),
+            ],
+            vec![FixAdvice {
+                key: FixKey::RunAdminSetup,
+                summary: "Run admin setup".to_string(),
+                commands: vec!["sudo locald admin setup".to_string()],
+            }],
+        );
+
+        let extras = collect_extra_remediations(&report);
+        assert_eq!(extras.len(), 1);
+        assert_eq!(
+            extras.get(&vec!["locald trust".to_string()]),
+            Some(&vec!["first extra".to_string(), "second extra".to_string()])
+        );
+    }
+
+    #[test]
+    fn summarize_resolves_caps_at_three_items() {
+        let items: Vec<String> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(summarize_resolves(&items[..3]), "a; b; c");
+        assert_eq!(summarize_resolves(&items), "a; b; c; and 2 more");
+    }
+
+    #[test]
+    fn optional_rollup_separates_unavailable_and_unknown() {
+        let integrations = vec![
+            OptionalIntegration {
+                name: "CNB",
+                status: IntegrationStatus::Available,
+                dependency: None,
+                impact: "enabled",
+                if_needed: None,
+                checked: None,
+            },
+            OptionalIntegration {
+                name: "KVM",
+                status: IntegrationStatus::Unavailable,
+                dependency: None,
+                impact: "disabled",
+                if_needed: None,
+                checked: None,
+            },
+            OptionalIntegration {
+                name: "Other",
+                status: IntegrationStatus::Unknown,
+                dependency: None,
+                impact: "unknown",
+                if_needed: None,
+                checked: None,
+            },
+        ];
+
+        assert_eq!(
+            summarize_optional_rollup(&integrations),
+            OptionalIntegrationsRollup {
+                unavailable: vec!["KVM".to_string()],
+                unknown: vec!["Other".to_string()],
+            }
+        );
+    }
 }

@@ -1,19 +1,20 @@
 //! Installation transaction for the authenticated macOS privileged helper.
 
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result};
 use locald_helper_protocol::code_signing;
 use locald_helper_protocol::{
     AUTHORITY_PATH, HELPER_PATH, HELPER_PLIST_PATH, HelperAuthority, MACH_SERVICE, load_authority,
 };
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::fs::{atomic_install_file_at, remove_file_if_present_anchored};
+use super::launchctl;
+use super::paths::{HELPER_SERVICE, console_user_uid};
 
 const ROOT_UID: u32 = 0;
 const WHEEL_GID: u32 = 0;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 struct InstallPaths {
@@ -32,7 +33,9 @@ impl InstallPaths {
     }
 
     #[cfg(test)]
+    #[allow(clippy::expect_used)]
     fn under(root: &Path) -> Self {
+        let root = root.canonicalize().expect("canonical install root");
         Self {
             authority: root.join("Library/Application Support/locald/helper-authority.json"),
             helper: root.join("Library/PrivilegedHelperTools/com.locald.helper"),
@@ -64,53 +67,20 @@ struct SystemLaunchctl;
 
 impl Launchctl for SystemLaunchctl {
     fn bootout(&self, service: &str) -> Result<()> {
-        let output = std::process::Command::new("launchctl")
-            .args(["bootout", service])
-            .output()
-            .context("failed to run launchctl bootout for helper")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("No such process") || stderr.contains("Could not find service") {
-                tracing::debug!(service, "existing helper was not loaded");
-            } else {
-                anyhow::bail!("launchctl bootout {service} failed: {}", stderr.trim());
-            }
-        }
-        Ok(())
+        launchctl::bootout_if_present(service, "helper")
     }
 
     fn bootstrap(&self, domain: &str, plist: &Path) -> Result<()> {
-        let output = std::process::Command::new("launchctl")
-            .args(["bootstrap", domain])
-            .arg(plist)
-            .output()
-            .context("failed to run launchctl bootstrap for helper")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "launchctl bootstrap {domain} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(())
+        launchctl::bootstrap(domain, plist, "helper")
     }
 
     fn enable(&self, service: &str) -> Result<()> {
-        let output = std::process::Command::new("launchctl")
-            .args(["enable", service])
-            .output()
-            .context("failed to run launchctl enable for helper")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "launchctl enable {service} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(())
+        launchctl::enable(service, "helper")
     }
 }
 
 /// Build authority for the exact executable running explicit setup.
-pub fn authority_for_current_executable(configured_uid: u32) -> Result<HelperAuthority> {
+pub(super) fn authority_for_current_executable(configured_uid: u32) -> Result<HelperAuthority> {
     ensure_configured_console_user(configured_uid)?;
     let executable_path = std::env::current_exe()
         .context("could not resolve the locald executable used for setup")?
@@ -128,9 +98,8 @@ pub fn authority_for_current_executable(configured_uid: u32) -> Result<HelperAut
 }
 
 fn ensure_configured_console_user(configured_uid: u32) -> Result<()> {
-    let console_uid = std::fs::metadata("/dev/console")
-        .context("could not inspect /dev/console during helper setup")?
-        .uid();
+    let console_uid =
+        console_user_uid().context("could not inspect /dev/console during helper setup")?;
     validate_configured_console_user(configured_uid, console_uid)
 }
 
@@ -144,7 +113,7 @@ fn validate_configured_console_user(configured_uid: u32, console_uid: u32) -> Re
 }
 
 /// Atomically install helper authority, executable, and `LaunchDaemon`, then restart it.
-pub fn install(helper_bytes: &[u8], authority: &HelperAuthority) -> Result<()> {
+pub(super) fn install(helper_bytes: &[u8], authority: &HelperAuthority) -> Result<()> {
     let paths = InstallPaths::system();
     install_with(
         &paths,
@@ -159,7 +128,7 @@ pub fn install(helper_bytes: &[u8], authority: &HelperAuthority) -> Result<()> {
 }
 
 /// Perform the authenticated, non-mutating setup postflight.
-pub fn probe() -> Result<()> {
+pub(super) fn probe() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -170,7 +139,7 @@ pub fn probe() -> Result<()> {
 }
 
 /// Remove helper authority together with the helper and `LaunchDaemon`.
-pub fn remove() -> Result<()> {
+pub(crate) fn remove() -> Result<()> {
     remove_with(&InstallPaths::system(), &SystemLaunchctl)
 }
 
@@ -187,30 +156,51 @@ fn install_with(
     authority_bytes.push(b'\n');
     let plist = render_launch_daemon_plist();
 
-    ensure_parent(&paths.authority, owner, true)
+    let authority_dir = ensure_parent(&paths.authority, owner, true)
         .context("could not prepare the helper-authority directory")?;
-    ensure_parent(&paths.helper, owner, false)
+    let helper_dir = ensure_parent(&paths.helper, owner, false)
         .context("could not prepare the privileged-helper directory")?;
-    ensure_parent(&paths.plist, owner, false)
+    let plist_dir = ensure_parent(&paths.plist, owner, false)
         .context("could not prepare the LaunchDaemons directory")?;
     // Stop any previously registered helper before replacing files on disk.
     // If publication fails after this point, privileged binding remains
     // unavailable until setup is rerun instead of leaving an older in-memory
     // helper serving the Mach service.
     launchctl
-        .bootout("system/com.locald.helper")
+        .bootout(HELPER_SERVICE)
         .context("could not stop the installed privileged helper")?;
     // Publish the fail-closed helper first. If setup is interrupted before the
     // authority follows, the new helper refuses to open its listener.
-    atomic_install_file(&paths.helper, helper_bytes, 0o755, owner)
-        .context("could not publish the privileged-helper binary")?;
-    atomic_install_file(&paths.authority, &authority_bytes, 0o600, owner)
-        .context("could not publish the helper authority")?;
-    atomic_install_file(&paths.plist, plist.as_bytes(), 0o644, owner)
-        .context("could not publish the helper LaunchDaemon plist")?;
+    atomic_install_file_at(
+        &helper_dir,
+        &paths.helper,
+        helper_bytes,
+        0o755,
+        owner.uid,
+        owner.gid,
+    )
+    .context("could not publish the privileged-helper binary")?;
+    atomic_install_file_at(
+        &authority_dir,
+        &paths.authority,
+        &authority_bytes,
+        0o600,
+        owner.uid,
+        owner.gid,
+    )
+    .context("could not publish the helper authority")?;
+    atomic_install_file_at(
+        &plist_dir,
+        &paths.plist,
+        plist.as_bytes(),
+        0o644,
+        owner.uid,
+        owner.gid,
+    )
+    .context("could not publish the helper LaunchDaemon plist")?;
 
     launchctl
-        .enable("system/com.locald.helper")
+        .enable(HELPER_SERVICE)
         .context("could not enable the privileged helper")?;
     launchctl
         .bootstrap("system", &paths.plist)
@@ -219,10 +209,10 @@ fn install_with(
 }
 
 fn remove_with(paths: &InstallPaths, launchctl: &impl Launchctl) -> Result<()> {
-    launchctl.bootout("system/com.locald.helper")?;
+    launchctl.bootout(HELPER_SERVICE)?;
     let mut failures = Vec::new();
     for path in [&paths.plist, &paths.helper, &paths.authority] {
-        if let Err(error) = remove_installed_file(path) {
+        if let Err(error) = remove_file_if_present_anchored(path) {
             failures.push(format!("{}: {error}", path.display()));
         }
     }
@@ -236,20 +226,7 @@ fn remove_with(paths: &InstallPaths, launchctl: &impl Launchctl) -> Result<()> {
     }
 }
 
-fn remove_installed_file(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {
-            if let Some(parent) = path.parent() {
-                File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn ensure_parent(path: &Path, owner: FileOwner, repair_existing: bool) -> Result<()> {
+fn ensure_parent(path: &Path, owner: FileOwner, repair_existing: bool) -> Result<OwnedFd> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("installation path has no parent: {}", path.display()))?;
@@ -272,11 +249,15 @@ fn ensure_parent(path: &Path, owner: FileOwner, repair_existing: bool) -> Result
             parent.display()
         );
     }
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-        .open(parent)
-        .with_context(|| format!("could not open installation directory {}", parent.display()))?;
+    let directory = nix::fcntl::open(
+        parent,
+        nix::fcntl::OFlag::O_RDONLY
+            | nix::fcntl::OFlag::O_DIRECTORY
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .with_context(|| format!("could not open installation directory {}", parent.display()))?;
     if created || repair_existing {
         nix::unistd::fchown(
             &directory,
@@ -287,73 +268,23 @@ fn ensure_parent(path: &Path, owner: FileOwner, repair_existing: bool) -> Result
         nix::sys::stat::fchmod(&directory, nix::sys::stat::Mode::from_bits_truncate(0o755))
             .with_context(|| format!("could not set permissions on {}", parent.display()))?;
     }
-    let metadata = directory
-        .metadata()
+    let metadata = nix::sys::stat::fstat(&directory)
         .with_context(|| format!("could not validate {}", parent.display()))?;
-    let actual_mode = metadata.mode() & 0o7777;
-    if metadata.uid() != owner.uid || metadata.gid() != owner.gid || actual_mode & 0o022 != 0 {
+    let actual_mode = u32::from(metadata.st_mode) & 0o7777;
+    if metadata.st_uid != owner.uid || metadata.st_gid != owner.gid || actual_mode & 0o022 != 0 {
         anyhow::bail!(
             "installation directory {} must be owned by {}:{} and not be group/other writable; found {}:{} with mode {actual_mode:04o}",
             parent.display(),
             owner.uid,
             owner.gid,
-            metadata.uid(),
-            metadata.gid()
+            metadata.st_uid,
+            metadata.st_gid
         );
     }
-    Ok(())
+    Ok(directory)
 }
 
-fn atomic_install_file(path: &Path, bytes: &[u8], mode: u32, owner: FileOwner) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("installation path has no parent: {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("installation path has no file name: {}", path.display()))?;
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = parent.join(format!(
-        ".{}.tmp.{}.{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        sequence
-    ));
-
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .with_context(|| format!("could not create {}", temporary.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("could not write {}", temporary.display()))?;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("could not set permissions on {}", temporary.display()))?;
-        nix::unistd::fchown(
-            &file,
-            Some(nix::unistd::Uid::from_raw(owner.uid)),
-            Some(nix::unistd::Gid::from_raw(owner.gid)),
-        )
-        .with_context(|| format!("could not set ownership on {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("could not sync {}", temporary.display()))?;
-        std::fs::rename(&temporary, path)
-            .with_context(|| format!("could not publish {}", path.display()))?;
-        File::open(parent)
-            .with_context(|| format!("could not open {} for synchronization", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("could not synchronize {}", parent.display()))?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-pub fn render_launch_daemon_plist() -> String {
+pub(super) fn render_launch_daemon_plist() -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -388,6 +319,7 @@ pub fn render_launch_daemon_plist() -> String {
 )]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Mutex;
 
     #[derive(Default)]
