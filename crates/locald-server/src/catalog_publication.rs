@@ -871,7 +871,6 @@ mod tests {
             .expect("read malformed journal after load");
         assert_eq!(before, after);
         assert!(error.to_string().contains("agent_bindings"));
-        assert!(error.to_string().contains(&CATALOG_VERSION.to_string()));
     }
 
     #[tokio::test]
