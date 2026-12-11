@@ -11,6 +11,7 @@ use crate::identity::{
     ResolvedProjectIdentity, WorktreeId, derive_project_id, derive_project_instance_id,
     inspect_git_project_identity, inspect_repository_id, resolve_git_project_identity,
 };
+use crate::storage::atomic::{self, AtomicWriteError};
 use crate::{
     DomainClaim, DomainError, DomainIndex, DomainName, DomainPattern, DomainTarget, ServiceKey,
     ServiceName,
@@ -24,7 +25,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 /// The current identity, domain-ownership, and published-declaration schema.
@@ -3090,16 +3090,44 @@ fn evidence_record(
     record
 }
 
+fn map_atomic_error(error: AtomicWriteError) -> CatalogError {
+    match error {
+        AtomicWriteError::InvalidPath { path, reason } => {
+            CatalogError::InvalidData { path, reason }
+        }
+        AtomicWriteError::Io {
+            operation,
+            path,
+            source,
+        } => CatalogError::Io {
+            operation,
+            path,
+            source,
+        },
+        AtomicWriteError::PublishedNotDurable { path, reason } => {
+            CatalogError::PublishedNotDurable { path, reason }
+        }
+    }
+}
+
+fn serialize_catalog(catalog: &ProjectCatalog, path: &Path) -> Result<Vec<u8>, CatalogError> {
+    let mut content =
+        serde_json::to_vec_pretty(catalog).map_err(|source| CatalogError::InvalidData {
+            path: path.to_path_buf(),
+            reason: source.to_string(),
+        })?;
+    content.push(b'\n');
+    Ok(content)
+}
+
 async fn file_exists(path: &Path) -> Result<bool, CatalogError> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => Ok(true),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(CatalogError::Io {
+    atomic::path_entry_exists(path)
+        .await
+        .map_err(|source| CatalogError::Io {
             operation: "inspect catalog path",
             path: path.to_path_buf(),
             source,
-        }),
-    }
+        })
 }
 
 async fn publish_new_catalog(catalog: &ProjectCatalog, path: &Path) -> Result<bool, CatalogError> {
@@ -3120,39 +3148,10 @@ where
     Sync: FnOnce(PathBuf) -> SyncFuture,
     SyncFuture: std::future::Future<Output = Result<(), CatalogError>>,
 {
-    let temporary = write_temporary_catalog(catalog, path).await?;
-    match tokio::fs::hard_link(&temporary, path).await {
-        Ok(()) => {
-            let sync_result = parent_sync(path.to_path_buf()).await;
-            let cleanup_result = remove_temporary(&temporary).await;
-            if let Err(error) = sync_result {
-                let reason = match cleanup_result {
-                    Ok(()) => error.to_string(),
-                    Err(cleanup_error) => {
-                        format!("{error}; temporary catalog cleanup also failed: {cleanup_error}")
-                    }
-                };
-                return Err(CatalogError::PublishedNotDurable {
-                    path: path.to_path_buf(),
-                    reason,
-                });
-            }
-            cleanup_result?;
-            Ok(true)
-        }
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-            remove_temporary(&temporary).await?;
-            Ok(false)
-        }
-        Err(source) => {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            Err(CatalogError::Io {
-                operation: "publish catalog",
-                path: path.to_path_buf(),
-                source,
-            })
-        }
-    }
+    let content = serialize_catalog(catalog, path)?;
+    atomic::publish_new_file_with_parent_sync(path, "catalog.json", &content, parent_sync)
+        .await
+        .map_err(map_atomic_error)
 }
 
 async fn replace_catalog(catalog: &ProjectCatalog, path: &Path) -> Result<(), CatalogError> {
@@ -3173,106 +3172,14 @@ where
     Sync: FnOnce(PathBuf) -> SyncFuture,
     SyncFuture: std::future::Future<Output = Result<(), CatalogError>>,
 {
-    let temporary = write_temporary_catalog(catalog, path).await?;
-    if let Err(source) = tokio::fs::rename(&temporary, path).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(CatalogError::Io {
-            operation: "replace catalog",
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    parent_sync(path.to_path_buf())
+    let content = serialize_catalog(catalog, path)?;
+    atomic::replace_file_with_parent_sync(path, "catalog.json", &content, parent_sync)
         .await
-        .map_err(|error| CatalogError::PublishedNotDurable {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        })
-}
-
-async fn write_temporary_catalog(
-    catalog: &ProjectCatalog,
-    path: &Path,
-) -> Result<PathBuf, CatalogError> {
-    let parent = path.parent().ok_or_else(|| CatalogError::InvalidData {
-        path: path.to_path_buf(),
-        reason: "catalog path has no parent directory".to_owned(),
-    })?;
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|source| CatalogError::Io {
-            operation: "create catalog directory",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("catalog.json");
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let mut content =
-        serde_json::to_vec_pretty(catalog).map_err(|source| CatalogError::InvalidData {
-            path: path.to_path_buf(),
-            reason: source.to_string(),
-        })?;
-    content.push(b'\n');
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .await
-        .map_err(|source| CatalogError::Io {
-            operation: "create temporary catalog",
-            path: temporary.clone(),
-            source,
-        })?;
-    file.write_all(&content)
-        .await
-        .map_err(|source| CatalogError::Io {
-            operation: "write and sync temporary catalog",
-            path: temporary.clone(),
-            source,
-        })?;
-    file.sync_all().await.map_err(|source| CatalogError::Io {
-        operation: "write and sync temporary catalog",
-        path: temporary.clone(),
-        source,
-    })?;
-    Ok(temporary)
-}
-
-async fn remove_temporary(path: &Path) -> Result<(), CatalogError> {
-    tokio::fs::remove_file(path)
-        .await
-        .map_err(|source| CatalogError::Io {
-            operation: "remove temporary catalog",
-            path: path.to_path_buf(),
-            source,
-        })
+        .map_err(map_atomic_error)
 }
 
 async fn sync_parent(path: &Path) -> Result<(), CatalogError> {
-    let parent = path.parent().ok_or_else(|| CatalogError::InvalidData {
-        path: path.to_path_buf(),
-        reason: "catalog path has no parent directory".to_owned(),
-    })?;
-    let directory = tokio::fs::File::open(parent)
-        .await
-        .map_err(|source| CatalogError::Io {
-            operation: "open catalog directory for sync",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    directory
-        .sync_all()
-        .await
-        .map_err(|source| CatalogError::Io {
-            operation: "sync catalog directory",
-            path: parent.to_path_buf(),
-            source,
-        })
+    atomic::sync_parent(path).await.map_err(map_atomic_error)
 }
 
 #[cfg(test)]

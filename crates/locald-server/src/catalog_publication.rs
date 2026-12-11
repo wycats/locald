@@ -8,13 +8,13 @@
 
 use locald_core::ProjectCatalog;
 use locald_core::catalog::CATALOG_VERSION;
+use locald_core::storage::atomic::{self, AtomicWriteError};
 use locald_hosts::HostSet;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 pub(crate) const CATALOG_PUBLICATION_VERSION: u32 = 1;
@@ -503,7 +503,9 @@ impl CatalogPublicationJournal {
         catalog_path: &Path,
     ) -> Result<(), CatalogPublicationError> {
         let Some(current) = self.load(catalog_path).await? else {
-            ensure_parent(&self.journal_path).await?;
+            atomic::ensure_parent_durably(&self.journal_path)
+                .await
+                .map_err(|error| map_atomic_error(error, "clear catalog publication journal"))?;
             sync_parent(
                 &self.journal_path,
                 "confirm cleared catalog publication journal",
@@ -537,33 +539,34 @@ impl CatalogPublicationJournal {
     }
 }
 
-async fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, CatalogPublicationError> {
-    match fs::read(path).await {
-        Ok(content) => Ok(Some(content)),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            match fs::symlink_metadata(path).await {
-                Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Ok(_) => Err(CatalogPublicationError::Io {
-                    operation: "read catalog publication journal",
-                    path: path.to_path_buf(),
-                    source,
-                }),
-                Err(metadata_error) => Err(CatalogPublicationError::Io {
-                    operation: "inspect unreadable catalog publication journal",
-                    path: path.to_path_buf(),
-                    source: io::Error::new(
-                        metadata_error.kind(),
-                        format!("{source}; metadata inspection failed: {metadata_error}"),
-                    ),
-                }),
+fn map_atomic_error(error: AtomicWriteError, operation: &'static str) -> CatalogPublicationError {
+    match error {
+        AtomicWriteError::InvalidPath { path, reason } => {
+            CatalogPublicationError::InvalidData { path, reason }
+        }
+        AtomicWriteError::Io {
+            operation: io_op,
+            path,
+            source,
+        } => CatalogPublicationError::Io {
+            operation: io_op,
+            path,
+            source,
+        },
+        AtomicWriteError::PublishedNotDurable { path, reason } => {
+            CatalogPublicationError::PublishedNotDurable {
+                operation,
+                path,
+                reason,
             }
         }
-        Err(source) => Err(CatalogPublicationError::Io {
-            operation: "read catalog publication journal",
-            path: path.to_path_buf(),
-            source,
-        }),
     }
+}
+
+async fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, CatalogPublicationError> {
+    atomic::read_optional_bytes(path, "read catalog publication journal")
+        .await
+        .map_err(|error| map_atomic_error(error, "read catalog publication journal"))
 }
 
 fn normalize_embedded_catalog_source_version(value: &mut serde_json::Value) -> Result<(), String> {
@@ -674,133 +677,30 @@ async fn write_atomic_bytes(
     content: &[u8],
     operation: &'static str,
 ) -> Result<(), CatalogPublicationError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CatalogPublicationError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "journal path has no parent directory".to_owned(),
-        })?;
-    ensure_parent(path).await?;
-    let temporary = parent.join(format!(".{JOURNAL_FILE}.{}.tmp", Uuid::new_v4()));
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
+    atomic::replace_file(path, JOURNAL_FILE, content)
         .await
-        .map_err(|source| CatalogPublicationError::Io {
-            operation: "create temporary catalog publication journal",
-            path: temporary.clone(),
-            source,
-        })?;
-    let write_result = async {
-        output.write_all(content).await?;
-        output.sync_all().await
-    }
-    .await;
-    drop(output);
-    if let Err(source) = write_result {
-        let _ = fs::remove_file(&temporary).await;
-        return Err(CatalogPublicationError::Io {
-            operation: "write and sync temporary catalog publication journal",
-            path: temporary,
-            source,
-        });
-    }
-    if let Err(source) = fs::rename(&temporary, path).await {
-        let _ = fs::remove_file(&temporary).await;
-        return Err(CatalogPublicationError::Io {
-            operation,
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    sync_parent(path, operation).await
-}
-
-async fn ensure_parent(path: &Path) -> Result<(), CatalogPublicationError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CatalogPublicationError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "journal path has no parent directory".to_owned(),
-        })?;
-    let mut missing = Vec::new();
-    let mut existing_ancestor = parent;
-    loop {
-        match fs::try_exists(existing_ancestor).await {
-            Ok(true) => break,
-            Ok(false) => missing.push(existing_ancestor.to_path_buf()),
-            Err(source) => {
-                return Err(CatalogPublicationError::Io {
-                    operation: "inspect catalog publication journal directory",
-                    path: existing_ancestor.to_path_buf(),
-                    source,
-                });
-            }
-        }
-        existing_ancestor =
-            existing_ancestor
-                .parent()
-                .ok_or_else(|| CatalogPublicationError::InvalidData {
-                    path: path.to_path_buf(),
-                    reason: "could not find an existing directory ancestor".to_owned(),
-                })?;
-    }
-    fs::create_dir_all(parent)
-        .await
-        .map_err(|source| CatalogPublicationError::Io {
-            operation: "create catalog publication journal directory",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    if !missing.is_empty() {
-        for directory in &missing {
-            sync_directory_before_publication(directory).await?;
-        }
-        sync_directory_before_publication(existing_ancestor).await?;
-    }
-    Ok(())
-}
-
-async fn sync_directory_before_publication(path: &Path) -> Result<(), CatalogPublicationError> {
-    let directory = fs::File::open(path)
-        .await
-        .map_err(|source| CatalogPublicationError::Io {
-            operation: "open newly created catalog publication directory for sync",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    directory
-        .sync_all()
-        .await
-        .map_err(|source| CatalogPublicationError::Io {
-            operation: "sync newly created catalog publication directory",
-            path: path.to_path_buf(),
-            source,
-        })
+        .map_err(|error| map_atomic_error(error, operation))
 }
 
 async fn sync_parent(path: &Path, operation: &'static str) -> Result<(), CatalogPublicationError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CatalogPublicationError::InvalidData {
-            path: path.to_path_buf(),
-            reason: "journal path has no parent directory".to_owned(),
-        })?;
-    let directory = fs::File::open(parent).await.map_err(|source| {
-        CatalogPublicationError::PublishedNotDurable {
-            operation,
-            path: path.to_path_buf(),
-            reason: source.to_string(),
-        }
-    })?;
-    directory
-        .sync_all()
+    atomic::sync_parent(path)
         .await
-        .map_err(|source| CatalogPublicationError::PublishedNotDurable {
-            operation,
-            path: path.to_path_buf(),
-            reason: source.to_string(),
+        .map_err(|error| match error {
+            AtomicWriteError::InvalidPath { path, reason } => {
+                CatalogPublicationError::InvalidData { path, reason }
+            }
+            AtomicWriteError::Io { source, .. } => CatalogPublicationError::PublishedNotDurable {
+                operation,
+                path: path.to_path_buf(),
+                reason: source.to_string(),
+            },
+            AtomicWriteError::PublishedNotDurable { path, reason } => {
+                CatalogPublicationError::PublishedNotDurable {
+                    operation,
+                    path,
+                    reason,
+                }
+            }
         })
 }
 

@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use locald_core::attachments::{AttachmentStore, AttachmentStoreSnapshot};
 use locald_core::catalog::CATALOG_VERSION;
+use locald_core::storage::atomic::{self, AtomicWriteError};
 use locald_core::{PreparedAvailabilityBatch, ProjectCatalog};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
@@ -16,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use thiserror::Error;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 pub(crate) const LIFECYCLE_TRANSACTION_VERSION: u32 = 1;
@@ -905,7 +905,15 @@ impl LifecycleJournal {
         transaction_id: Uuid,
     ) -> Result<JournalClearDisposition, LifecycleJournalError> {
         let Some(transaction) = self.load().await? else {
-            ensure_parent(&self.journal_path).await?;
+            atomic::ensure_parent_durably(&self.journal_path)
+                .await
+                .map_err(|error| {
+                    map_atomic_error(
+                        error,
+                        "lifecycle journal path",
+                        "clear lifecycle transaction journal",
+                    )
+                })?;
             sync_parent(&self.journal_path, "confirm cleared lifecycle transaction").await?;
             return Ok(JournalClearDisposition::AlreadyClear);
         };
@@ -1060,11 +1068,43 @@ fn same_serialized_payload<T: Serialize>(
     Ok(left == right)
 }
 
+fn map_atomic_error(
+    error: AtomicWriteError,
+    entity: &'static str,
+    operation: &'static str,
+) -> LifecycleJournalError {
+    match error {
+        AtomicWriteError::InvalidPath { path, reason } => LifecycleJournalError::InvalidData {
+            entity,
+            path,
+            reason,
+        },
+        AtomicWriteError::Io {
+            operation: io_op,
+            path,
+            source,
+        } => LifecycleJournalError::Io {
+            operation: io_op,
+            path,
+            source,
+        },
+        AtomicWriteError::PublishedNotDurable { path, reason } => {
+            LifecycleJournalError::PublishedNotDurable {
+                operation,
+                path,
+                reason,
+            }
+        }
+    }
+}
+
 async fn persist_bytes_create_once(
     path: &Path,
     content: &[u8],
 ) -> Result<V1BackupDisposition, LifecycleJournalError> {
-    ensure_parent(path).await?;
+    atomic::ensure_parent_durably(path)
+        .await
+        .map_err(|error| map_atomic_error(error, "v1 backup path", "create v1 backup"))?;
     match read_optional_bytes(path, "read existing v1 backup").await? {
         Some(existing) if existing == content => {
             sync_parent(path, "confirm v1 backup durability").await?;
@@ -1078,42 +1118,9 @@ async fn persist_bytes_create_once(
         None => {}
     }
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| LifecycleJournalError::InvalidData {
-            entity: "v1 backup path",
-            path: path.to_path_buf(),
-            reason: "path has no parent directory".to_owned(),
-        })?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("v1-backup");
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
+    let temporary = atomic::write_temporary_file(path, "v1-backup", content)
         .await
-        .map_err(|source| LifecycleJournalError::Io {
-            operation: "create temporary v1 backup",
-            path: temporary.clone(),
-            source,
-        })?;
-    let write_result = async {
-        output.write_all(content).await?;
-        output.sync_all().await
-    }
-    .await;
-    drop(output);
-    if let Err(source) = write_result {
-        let _ = fs::remove_file(&temporary).await;
-        return Err(LifecycleJournalError::Io {
-            operation: "write and sync temporary v1 backup",
-            path: temporary,
-            source,
-        });
-    }
+        .map_err(|error| map_atomic_error(error, "v1 backup path", "create v1 backup"))?;
 
     let link_result = fs::hard_link(&temporary, path).await;
     finish_create_once_publication(path, content, &temporary, link_result).await
@@ -1178,34 +1185,9 @@ async fn read_optional_bytes(
     path: &Path,
     operation: &'static str,
 ) -> Result<Option<Vec<u8>>, LifecycleJournalError> {
-    match fs::read(path).await {
-        Ok(content) => Ok(Some(content)),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            match fs::symlink_metadata(path).await {
-                Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Ok(_) => Err(LifecycleJournalError::Io {
-                    operation,
-                    path: path.to_path_buf(),
-                    source,
-                }),
-                Err(metadata_error) => Err(LifecycleJournalError::Io {
-                    operation,
-                    path: path.to_path_buf(),
-                    source: io::Error::new(
-                        metadata_error.kind(),
-                        format!(
-                            "{source}; failed to inspect the unreadable directory entry: {metadata_error}"
-                        ),
-                    ),
-                }),
-            }
-        }
-        Err(source) => Err(LifecycleJournalError::Io {
-            operation,
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+    atomic::read_optional_bytes(path, operation)
+        .await
+        .map_err(|error| map_atomic_error(error, "lifecycle journal path", operation))
 }
 
 async fn read_versioned<T: DeserializeOwned>(
@@ -1362,141 +1344,32 @@ async fn write_atomic_bytes(
     content: &[u8],
     operation: &'static str,
 ) -> Result<(), LifecycleJournalError> {
-    ensure_parent(path).await?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| LifecycleJournalError::InvalidData {
-            entity: "lifecycle journal path",
-            path: path.to_path_buf(),
-            reason: "path has no parent directory".to_owned(),
-        })?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("lifecycle-journal");
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
+    atomic::replace_file(path, "lifecycle-journal", content)
         .await
-        .map_err(|source| LifecycleJournalError::Io {
-            operation: "create temporary lifecycle journal state",
-            path: temporary.clone(),
-            source,
-        })?;
-    let write_result = async {
-        output.write_all(content).await?;
-        output.sync_all().await
-    }
-    .await;
-    drop(output);
-    if let Err(source) = write_result {
-        let _ = fs::remove_file(&temporary).await;
-        return Err(LifecycleJournalError::Io {
-            operation: "write and sync temporary lifecycle journal state",
-            path: temporary,
-            source,
-        });
-    }
-    if let Err(source) = fs::rename(&temporary, path).await {
-        let _ = fs::remove_file(&temporary).await;
-        return Err(LifecycleJournalError::Io {
-            operation,
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    sync_parent(path, operation).await
-}
-
-async fn ensure_parent(path: &Path) -> Result<(), LifecycleJournalError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LifecycleJournalError::InvalidData {
-            entity: "lifecycle journal path",
-            path: path.to_path_buf(),
-            reason: "path has no parent directory".to_owned(),
-        })?;
-    let mut missing = Vec::new();
-    let mut existing_ancestor = parent;
-    loop {
-        match fs::try_exists(existing_ancestor).await {
-            Ok(true) => break,
-            Ok(false) => missing.push(existing_ancestor.to_path_buf()),
-            Err(source) => {
-                return Err(LifecycleJournalError::Io {
-                    operation: "inspect lifecycle journal directory",
-                    path: existing_ancestor.to_path_buf(),
-                    source,
-                });
-            }
-        }
-        existing_ancestor =
-            existing_ancestor
-                .parent()
-                .ok_or_else(|| LifecycleJournalError::InvalidData {
-                    entity: "lifecycle journal path",
-                    path: path.to_path_buf(),
-                    reason: "could not find an existing directory ancestor".to_owned(),
-                })?;
-    }
-    fs::create_dir_all(parent)
-        .await
-        .map_err(|source| LifecycleJournalError::Io {
-            operation: "create lifecycle journal directory",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    if !missing.is_empty() {
-        for directory in &missing {
-            sync_directory_before_publication(directory).await?;
-        }
-        sync_directory_before_publication(existing_ancestor).await?;
-    }
-    Ok(())
-}
-
-async fn sync_directory_before_publication(path: &Path) -> Result<(), LifecycleJournalError> {
-    let directory = fs::File::open(path)
-        .await
-        .map_err(|source| LifecycleJournalError::Io {
-            operation: "open newly created lifecycle journal directory for sync",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    directory
-        .sync_all()
-        .await
-        .map_err(|source| LifecycleJournalError::Io {
-            operation: "sync newly created lifecycle journal directory",
-            path: path.to_path_buf(),
-            source,
-        })
+        .map_err(|error| map_atomic_error(error, "lifecycle journal path", operation))
 }
 
 async fn sync_parent(path: &Path, operation: &'static str) -> Result<(), LifecycleJournalError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LifecycleJournalError::InvalidData {
-            entity: "lifecycle journal path",
-            path: path.to_path_buf(),
-            reason: "path has no parent directory".to_owned(),
-        })?;
-    let directory = fs::File::open(parent).await.map_err(|source| {
-        LifecycleJournalError::PublishedNotDurable {
-            operation,
-            path: path.to_path_buf(),
-            reason: source.to_string(),
-        }
-    })?;
-    directory
-        .sync_all()
+    atomic::sync_parent(path)
         .await
-        .map_err(|source| LifecycleJournalError::PublishedNotDurable {
-            operation,
-            path: path.to_path_buf(),
-            reason: source.to_string(),
+        .map_err(|error| match error {
+            AtomicWriteError::InvalidPath { path, reason } => LifecycleJournalError::InvalidData {
+                entity: "lifecycle journal path",
+                path,
+                reason,
+            },
+            AtomicWriteError::Io { source, .. } => LifecycleJournalError::PublishedNotDurable {
+                operation,
+                path: path.to_path_buf(),
+                reason: source.to_string(),
+            },
+            AtomicWriteError::PublishedNotDurable { path, reason } => {
+                LifecycleJournalError::PublishedNotDurable {
+                    operation,
+                    path,
+                    reason,
+                }
+            }
         })
 }
 
