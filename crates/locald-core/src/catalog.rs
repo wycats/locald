@@ -133,7 +133,6 @@ pub struct ProjectInstanceRecord {
     /// The last complete project configuration admitted for this instance.
     ///
     /// Zero means that no configuration generation has been admitted yet.
-    #[serde(default)]
     pub configuration_revision: u64,
 }
 
@@ -402,19 +401,16 @@ pub struct ProjectCatalog {
     pub legacy_paths: BTreeMap<PathBuf, ProjectInstanceId>,
     pub unresolved_legacy: BTreeMap<PathBuf, UnresolvedLegacyProject>,
     pub domain_index: DomainIndex,
-    #[serde(default)]
     agent_bindings: BTreeMap<AgentConversationKey, ProjectInstanceId>,
     /// Durable declarations grouped by instance and then by configured name.
     ///
     /// The nested representation preserves canonical JSON object keys without
     /// serializing a compound [`crate::ServiceKey`] as an opaque string.
-    #[serde(default)]
     published_services:
         BTreeMap<ProjectInstanceId, BTreeMap<ServiceName, PublishedServiceDeclaration>>,
     /// Last admitted revision retained after an instance is explicitly
     /// forgotten, preventing deterministic Git identity reuse from creating
     /// the same declaration generation again.
-    #[serde(default)]
     retired_configuration_revisions: BTreeMap<ProjectInstanceId, u64>,
     #[serde(skip, default = "ProjectCatalog::path")]
     storage_path: PathBuf,
@@ -448,12 +444,6 @@ impl ProjectCatalog {
     #[must_use]
     pub fn with_path(storage_path: PathBuf) -> Self {
         Self::empty_at(storage_path)
-    }
-
-    /// Return this image's serialized schema version.
-    #[must_use]
-    pub const fn schema_version(&self) -> u32 {
-        self.version
     }
 
     /// Get the standard identity catalog path.
@@ -610,10 +600,7 @@ impl ProjectCatalog {
 
     /// Decode one exact durable catalog image for journal recovery without
     /// publishing or reconciling it.
-    pub fn decode_for_lifecycle_recovery(
-        content: &[u8],
-        path: &Path,
-    ) -> Result<Self, CatalogError> {
+    fn decode_for_lifecycle_recovery(content: &[u8], path: &Path) -> Result<Self, CatalogError> {
         if content.iter().all(u8::is_ascii_whitespace) {
             return Err(CatalogError::InvalidData {
                 path: path.to_path_buf(),
@@ -644,44 +631,6 @@ impl ProjectCatalog {
     }
 
     fn deserialize_current(value: Value, path: &Path) -> Result<Self, CatalogError> {
-        if value.get("agent_bindings").is_none() {
-            return Err(CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "current catalog is missing `agent_bindings`".to_owned(),
-            });
-        }
-        if value.get("published_services").is_none() {
-            return Err(CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "current catalog is missing `published_services`".to_owned(),
-            });
-        }
-        if value.get("retired_configuration_revisions").is_none() {
-            return Err(CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "current catalog is missing `retired_configuration_revisions`".to_owned(),
-            });
-        }
-        let instances = value
-            .get("instances")
-            .and_then(Value::as_object)
-            .ok_or_else(|| CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: "current catalog is missing object `instances`".to_owned(),
-            })?;
-        if let Some(instance_id) = instances.iter().find_map(|(instance_id, record)| {
-            record
-                .get("configuration_revision")
-                .is_none()
-                .then_some(instance_id)
-        }) {
-            return Err(CatalogError::InvalidData {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "current catalog instance `{instance_id}` is missing `configuration_revision`"
-                ),
-            });
-        }
         let mut catalog: Self =
             serde_json::from_value(value).map_err(|source| CatalogError::InvalidData {
                 path: path.to_path_buf(),

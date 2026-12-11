@@ -519,27 +519,18 @@ impl DomainIndex {
             })
     }
 
-    /// Return all project-service domains for hosts synchronization.
+    /// Return validated exact names that require explicit hosts-file mappings
+    /// on the current host platform.
     #[must_use]
-    pub fn service_domains(&self) -> Vec<String> {
-        self.claims
-            .iter()
-            .filter(|(_, target)| matches!(target, DomainTarget::Service { .. }))
-            .map(|(domain, _)| domain.to_string())
-            .collect()
-    }
-
-    /// Return the exact hostnames that require explicit hosts-file mappings.
-    ///
-    /// Project-service domains remain in the compatibility projection. Platform
-    /// `.local` aliases also require an entry because, unlike `.localhost`, they
-    /// do not resolve to loopback by definition.
-    #[must_use]
-    pub fn hosts_domains(&self) -> Vec<String> {
-        self.hosts_domain_names()
-            .into_iter()
-            .map(|domain| domain.to_string())
-            .collect()
+    pub fn platform_hosts_domain_names(&self) -> Vec<DomainName> {
+        #[cfg(target_os = "macos")]
+        {
+            self.macos_hosts_domain_names()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.hosts_domain_names()
+        }
     }
 
     /// Return validated exact names that require explicit hosts-file mappings.
@@ -1077,7 +1068,11 @@ mod tests {
         );
         assert!(index.validate().is_ok());
         assert_eq!(
-            index.hosts_domains(),
+            index
+                .hosts_domain_names()
+                .into_iter()
+                .map(|domain| domain.to_string())
+                .collect::<Vec<_>>(),
             [
                 "dev.docs.local",
                 "dev.locald.local",
@@ -1101,7 +1096,11 @@ mod tests {
             .expect("service claims");
 
         assert_eq!(
-            index.hosts_domains(),
+            index
+                .hosts_domain_names()
+                .into_iter()
+                .map(|domain| domain.to_string())
+                .collect::<Vec<_>>(),
             [
                 "app.localhost",
                 "dev.docs.local",
@@ -1251,9 +1250,9 @@ mod tests {
         );
         assert!(
             index
-                .hosts_domains()
+                .hosts_domain_names()
                 .iter()
-                .all(|domain| !domain.starts_with("*."))
+                .all(|domain| !domain.as_str().starts_with("*."))
         );
         assert!(
             index

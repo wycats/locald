@@ -234,16 +234,9 @@ const fn valid_phase_transition(
 pub(crate) fn host_set_for_catalog(
     catalog: &ProjectCatalog,
 ) -> Result<HostSet, CatalogPublicationError> {
-    #[cfg(target_os = "macos")]
     let domains = catalog
         .domain_index()
-        .macos_hosts_domain_names()
-        .into_iter()
-        .map(|domain| domain.to_string());
-    #[cfg(not(target_os = "macos"))]
-    let domains = catalog
-        .domain_index()
-        .hosts_domain_names()
+        .platform_hosts_domain_names()
         .into_iter()
         .map(|domain| domain.to_string());
 
@@ -379,12 +372,6 @@ impl CatalogPublicationJournal {
             });
         }
         normalize_embedded_catalog_source_version(&mut value).map_err(|reason| {
-            CatalogPublicationError::InvalidData {
-                path: self.journal_path.clone(),
-                reason,
-            }
-        })?;
-        validate_embedded_catalog_agent_bindings(&value).map_err(|reason| {
             CatalogPublicationError::InvalidData {
                 path: self.journal_path.clone(),
                 reason,
@@ -607,52 +594,6 @@ fn normalize_embedded_catalog_source_version(value: &mut serde_json::Value) -> R
         return Err(format!(
             "catalog source version {source_version} cannot be replayed by schema version {CATALOG_VERSION}"
         ));
-    }
-    Ok(())
-}
-
-fn validate_embedded_catalog_agent_bindings(value: &serde_json::Value) -> Result<(), String> {
-    for image_name in ["catalog_base", "catalog_target"] {
-        let Some(image) = value.get(image_name) else {
-            continue;
-        };
-        let Some(version) = image.get("version").and_then(serde_json::Value::as_u64) else {
-            continue;
-        };
-        if version != u64::from(CATALOG_VERSION) {
-            return Err(format!(
-                "embedded {image_name} at catalog schema version {version} does not match {CATALOG_VERSION}"
-            ));
-        }
-        if image.get("agent_bindings").is_none() {
-            return Err(format!(
-                "embedded {image_name} at catalog schema version {version} is missing `agent_bindings`"
-            ));
-        }
-        if image.get("published_services").is_none() {
-            return Err(format!(
-                "embedded {image_name} at catalog schema version {version} is missing `published_services`"
-            ));
-        }
-        if image.get("retired_configuration_revisions").is_none() {
-            return Err(format!(
-                "embedded {image_name} at catalog schema version {version} is missing `retired_configuration_revisions`"
-            ));
-        }
-        let instances = image
-            .get("instances")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| format!("embedded {image_name} is missing object `instances`"))?;
-        if let Some(instance_id) = instances.iter().find_map(|(instance_id, record)| {
-            record
-                .get("configuration_revision")
-                .is_none()
-                .then_some(instance_id)
-        }) {
-            return Err(format!(
-                "embedded {image_name} instance `{instance_id}` is missing `configuration_revision`"
-            ));
-        }
     }
     Ok(())
 }

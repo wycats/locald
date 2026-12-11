@@ -299,15 +299,7 @@ impl PublicationStore {
 
     #[must_use]
     fn hosts_domain_names(&self) -> Vec<DomainName> {
-        let index = self.domain_index.snapshot();
-        #[cfg(target_os = "macos")]
-        {
-            index.macos_hosts_domain_names()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            index.hosts_domain_names()
-        }
+        self.domain_index.snapshot().platform_hosts_domain_names()
     }
 
     pub(super) fn ensure_lifecycle_publication_available(&self) -> Result<()> {
