@@ -8,10 +8,14 @@ These principles guide _how_ we build `locald`, ensuring a high-velocity, high-q
 
 Anything that _can_ go wrong in a local environment _must_ be caught in the local environment. We do not use CI as a remote runner for linting, formatting, or unit tests.
 
-- **Mechanism**: We use `lefthook` to enforce pre-commit (fast checks) and pre-push (heavy checks) hooks.
-- **Failure Mode**: If a PR fails in CI due to a lint error or a broken unit test, it is considered a process failure, not just a code failure.
+- **Mechanism**: We use tiered local validation:
+  - `pre-commit` (`lefthook`): fast formatting and frontend lint/typecheck on staged files.
+  - `pre-push` (`lefthook` → `cargo xtask check --rust --tripwire --pre-push` plus path-scoped dashboard/docs/vscode lanes): fail-fast tripwire, `rustfmt`, Clippy (including macOS crates on macOS), workspace unit tests (including in-process CLI surface manifest parity), and stable CLI snapshot tests when `locald-cli` changes. Non-host-platform-only diffs (for example, Linux-only `locald-shim`/`locald-vmm`/`locald-e2e` edits pushed from macOS) defer cleanly to CI.
+  - `cargo xtask check`: full local CI parity (full integration test suite, IPC ping verification, narrowed `--all-features` CLI tests, dashboard, and docs).
+- **Failure Mode**: If a PR fails in CI due to a lint error, formatting issue, or a broken unit test on the author's platform, it is considered a process failure, not just a code failure.
 - **Role of CI**: CI is reserved for:
   - Compliance checks.
+  - Full integration, `--all-features`, and end-to-end test matrices.
   - Security scans.
   - AI Code Review.
   - Visual Regression Testing.

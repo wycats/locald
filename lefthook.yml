@@ -59,4 +59,4 @@ pre-push:
         - ".cargo/**"
         - ".config/nextest.toml"
         - "docs/surface/cli-manifest.json"
-      run: cargo xtask check --rust --tripwire
+      run: cargo xtask check --rust --tripwire --pre-push

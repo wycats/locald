@@ -697,6 +697,13 @@ jobs:
             --exclude locald-vmm \
             --exclude locald-e2e
 
+      - name: Run CLI and macOS integration tests (${{ matrix.label }})
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        run: |
+          cargo nextest run --profile ci -p locald-cli \
+            ${{ matrix.cargo_args }} \
+            --test cli --test doctor_json --test phase113_integration_boundaries_audit
+
   rust-tests-coverage:
     name: Rust Tests + Coverage
     if: ${{ needs.changes.outputs.only_macos != 'true' }}
@@ -895,6 +902,10 @@ jobs:
           sudo target/debug/locald admin setup
           CARGO_BIN_EXE_locald="$PWD/target/debug/locald" \
             cargo test -p locald-e2e --test daemon_lifecycle --all-features
+          echo "::endgroup::"
+
+          echo "::group::Testing stable CLI snapshots (help.md)"
+          cargo test -p locald-cli --test cli
           echo "::endgroup::"
 
       # =========================================================================
