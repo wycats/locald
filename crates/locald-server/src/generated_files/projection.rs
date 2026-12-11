@@ -33,9 +33,11 @@ enum OwnershipVerificationMode {
     IdentityProvenanceAndDigest,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum OwnershipVerificationOutcome {
-    Matched,
+    /// Entry matched; carries the open descriptor so callers that re-verify the
+    /// visible path keep the original inode pinned against immediate inode reuse.
+    Matched(cap_std::fs::File),
     Missing,
     NotRegularFile,
     IdentityMismatch,
@@ -113,12 +115,12 @@ fn verify_owned_entry(
         }
     }
 
-    Ok(OwnershipVerificationOutcome::Matched)
+    Ok(OwnershipVerificationOutcome::Matched(file))
 }
 
 /// Verify an entry under cleanup/retention policy: `Missing` resolves to
-/// `Ok(false)` (already gone), `Matched` resolves to `Ok(true)`, and any
-/// mismatch produces a `RetainedProjectionError`.
+/// `Ok(false)` (already gone), `Matched` resolves to `Ok(true)` (dropping the
+/// open descriptor), and any mismatch produces a `RetainedProjectionError`.
 fn verify_retained_owned_entry(
     dir: &Dir,
     entry_path: &Path,
@@ -128,7 +130,7 @@ fn verify_retained_owned_entry(
 ) -> Result<bool> {
     let outcome = verify_owned_entry(dir, entry_path, projection, mode, Some(ctx))?;
     let reason = match outcome {
-        OwnershipVerificationOutcome::Matched => return Ok(true),
+        OwnershipVerificationOutcome::Matched(_) => return Ok(true),
         OwnershipVerificationOutcome::Missing => return Ok(false),
         OwnershipVerificationOutcome::NotRegularFile => "it is not a regular file",
         OwnershipVerificationOutcome::IdentityMismatch => "its file identity changed",
@@ -535,14 +537,16 @@ fn validate_visible_projection_at_publication(projection: &ProjectionOwnership) 
         &projection.parent_relative_path,
         &projection.parent_identity,
     )?;
-    match verify_owned_entry(
+    // Keep the verified descriptor open through the post-digest path re-check so
+    // the original inode stays pinned and cannot be recycled by a replacement.
+    let _pinned_file = match verify_owned_entry(
         &parent,
         &projection.file_name,
         projection,
         OwnershipVerificationMode::IdentityProvenanceAndDigest,
         None,
     )? {
-        OwnershipVerificationOutcome::Matched => {}
+        OwnershipVerificationOutcome::Matched(file) => file,
         OwnershipVerificationOutcome::Missing => {
             anyhow::bail!(
                 "generated-file project_path entry disappeared at the final publication boundary"
@@ -565,7 +569,7 @@ fn validate_visible_projection_at_publication(projection: &ProjectionOwnership) 
                 "generated-file project_path content changed at the final publication boundary"
             );
         }
-    }
+    };
 
     // Re-open through the current project path after reading so a concurrent
     // ancestor or final-entry replacement cannot be hidden by the open file
@@ -1010,16 +1014,18 @@ where
         Err(error) if error_proves_stale_projection_parent(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if verify_owned_entry(
+    // Keep the verified descriptor open across `after_digest` and the final path
+    // re-check so a concurrent unlink+create cannot recycle the original inode.
+    let OwnershipVerificationOutcome::Matched(_pinned_file) = verify_owned_entry(
         &parent,
         &projection.file_name,
         projection,
         OwnershipVerificationMode::IdentityProvenanceAndDigest,
         None,
-    )? != OwnershipVerificationOutcome::Matched
-    {
+    )?
+    else {
         return Ok(false);
-    }
+    };
     after_digest(&parent)?;
 
     let current_parent = match open_exact_project_parent(
