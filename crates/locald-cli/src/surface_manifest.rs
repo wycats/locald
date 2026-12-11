@@ -119,4 +119,28 @@ mod tests {
 
         assert!(!cli_manifest_cmd.hidden);
     }
+
+    #[test]
+    #[cfg(not(any(
+        feature = "channel-nightly",
+        feature = "experimental-cnb",
+        feature = "experimental-containers",
+        feature = "experimental-plugins",
+        feature = "experimental-vmm",
+    )))]
+    fn cli_manifest_matches_committed_surface() {
+        let manifest = from_clap_command(Cli::command());
+        let actual = serde_json::to_value(&manifest).expect("serialize CLI manifest");
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/surface/cli-manifest.json");
+        let expected_raw =
+            std::fs::read_to_string(&manifest_path).expect("read docs/surface/cli-manifest.json");
+        let expected: serde_json::Value =
+            serde_json::from_str(&expected_raw).expect("parse docs/surface/cli-manifest.json");
+        assert_eq!(
+            actual, expected,
+            "docs/surface/cli-manifest.json is out of date; regenerate with \
+             `cargo run -p locald-cli --no-default-features -- __surface cli-manifest > docs/surface/cli-manifest.json`"
+        );
+    }
 }

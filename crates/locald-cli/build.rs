@@ -363,30 +363,38 @@ fn main() {
     println!("cargo:rustc-env=LOCALD_CHANNEL={channel}");
 
     // Build version string with channel suffix for non-stable.
-    // Format: 0.1.0 (stable), 0.1.0-beta, 0.1.0-nightly.1735567200
+    // Format: 0.1.0 (stable), 0.1.0-beta, 0.1.0-nightly.1735567200 (CI / timestamped),
+    // or 0.1.0-nightly.dev (local cache-friendly nightly).
+    println!("cargo:rerun-if-env-changed=LOCALD_NIGHTLY_TIMESTAMP");
+    println!("cargo:rerun-if-env-changed=CI");
+    let use_nightly_timestamp = env::var("LOCALD_NIGHTLY_TIMESTAMP").map_or_else(
+        |_| env::var("CI").is_ok_and(|value| !value.is_empty()),
+        |value| value == "1" || value.eq_ignore_ascii_case("true"),
+    );
     let full_version = match channel {
         "beta" => format!("{version}-beta"),
         "nightly" => {
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Time went backwards")
-                .as_secs();
-            format!("{version}-nightly.{timestamp}")
+            if use_nightly_timestamp {
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("Time went backwards")
+                    .as_secs();
+                format!("{version}-nightly.{timestamp}")
+            } else {
+                format!("{version}-nightly.dev")
+            }
         }
         // "stable" and any unexpected value use the base version.
         _ => version.clone(),
     };
     println!("cargo:rustc-env=LOCALD_BUILD_VERSION={full_version}");
 
-    // Re-run if Cargo.toml or CLI sources change.
+    // Re-run if Cargo.toml changes.
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=src");
-    // Embedded launchers also compile locald-utils. Rebuild when lifecycle
-    // control changes, even when the agent/shim entry point is unchanged.
-    println!("cargo:rerun-if-changed=../locald-utils/src");
-    println!("cargo:rerun-if-changed=../locald-utils/Cargo.toml");
-    // Only nightly builds embed a build timestamp in LOCALD_BUILD_VERSION.
-    if channel == "nightly" {
+    // Only timestamped nightly builds need to re-run build.rs when Rust sources
+    // change to refresh the embedded build timestamp in LOCALD_BUILD_VERSION.
+    if channel == "nightly" && use_nightly_timestamp {
+        println!("cargo:rerun-if-changed=src");
         println!("cargo:rerun-if-changed=../locald-server/src");
         println!("cargo:rerun-if-changed=../locald-builder/src");
         println!("cargo:rerun-if-changed=../locald-core/src");
@@ -417,6 +425,8 @@ fn main() {
                     "../locald-shim/src",
                     "../locald-hosts/src",
                     "../locald-hosts/Cargo.toml",
+                    "../locald-utils/src",
+                    "../locald-utils/Cargo.toml",
                 ],
             },
             &out_dir,
@@ -450,6 +460,8 @@ fn main() {
                             "../locald-agent/src",
                             "../locald-core/src",
                             "../locald-core/Cargo.toml",
+                            "../locald-utils/src",
+                            "../locald-utils/Cargo.toml",
                         ],
                     },
                     &out_dir,
