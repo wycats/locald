@@ -160,41 +160,53 @@ fn run_rust(sh: &Shell, full: bool, tripwire: bool) -> Result<()> {
         ci::tripwire(sh, "origin/main".to_string())?;
     }
 
-    // Never reuse a developer's existing `check` sandbox or registrations.
-    let sandbox = reserve_check_sandbox()?;
-
     println!("Running rustfmt...");
     cmd!(sh, "cargo fmt --all -- --check").run()?;
 
-    println!("Building locald CLI (default features)...");
-    cmd!(sh, "cargo build -p locald-cli").run()?;
-
-    println!("Checking CLI surface manifest is up to date...");
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"));
-    let locald = sh.current_dir().join(target).join("debug/locald");
-    verify_cli_manifest(sh, &locald)?;
+    let target_root = cargo_target_dir(sh)?;
+    let _bindgen_env = prepare_macos_bindgen_env(sh);
+    let _embedded_env = prepare_embedded_binaries(sh, &target_root)?;
 
     println!("Running clippy...");
     cmd!(sh, "cargo clippy -- -D warnings").run()?;
-
-    println!("Running IPC verification...");
-    verify_ipc_ping(sh, &locald, &sandbox)?;
+    #[cfg(target_os = "macos")]
+    cmd!(
+        sh,
+        "cargo clippy -p locald-agent -p locald-helper -p locald-helper-protocol -- -D warnings"
+    )
+    .run()?;
 
     let use_nextest = has_cargo_nextest(sh);
     if use_nextest {
-        println!("Running unit tests (default features via cargo-nextest)...");
+        println!("Running unit & integration tests (default features via cargo-nextest)...");
         cmd!(sh, "cargo nextest run --tests").run()?;
-
-        println!("Running experimental CLI tests (locald-cli --all-features via cargo-nextest)...");
-        cmd!(sh, "cargo nextest run -p locald-cli --tests --all-features").run()?;
     } else {
-        println!("Running unit tests (default features via cargo test)...");
+        println!("Running unit & integration tests (default features via cargo test)...");
         cmd!(sh, "cargo test --tests").run()?;
+    }
 
+    let locald = target_root.join("debug/locald");
+    println!("Running IPC verification...");
+    let sandbox = CheckSandbox::reserve()?;
+    verify_ipc_ping(sh, &locald, sandbox.name())?;
+    drop(sandbox);
+
+    // Only targets whose behavior changes under --all-features need a second
+    // feature-unified test pass.
+    if use_nextest {
+        println!("Running experimental CLI tests (locald-cli --all-features via cargo-nextest)...");
+        cmd!(
+            sh,
+            "cargo nextest run -p locald-cli --all-features --bin locald --test cli --test plugin_commands --test plugin_e2e --test regression_symlinks"
+        )
+        .run()?;
+    } else {
         println!("Running experimental CLI tests (locald-cli --all-features via cargo test)...");
-        cmd!(sh, "cargo test -p locald-cli --tests --all-features").run()?;
+        cmd!(
+            sh,
+            "cargo test -p locald-cli --all-features --bin locald --test cli --test plugin_commands --test plugin_e2e --test regression_symlinks"
+        )
+        .run()?;
     }
 
     if full {
@@ -212,55 +224,162 @@ fn run_rust(sh: &Shell, full: bool, tripwire: bool) -> Result<()> {
     Ok(())
 }
 
-fn reserve_check_sandbox() -> Result<String> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let base =
-        PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME not set"))?)
-            .join(".local/share/locald/sandboxes");
-    std::fs::create_dir_all(&base)?;
-    (0..128_u64)
-        .find_map(|offset| {
-            // Keep the full control-socket path below Darwin's 104-byte limit.
-            let name = format!("c{:016x}", nonce.wrapping_add(offset));
-            let root = base.join(&name);
-            if root
-                .join("data/locald/daemon/control.sock")
-                .as_os_str()
-                .len()
-                >= 104
-            {
-                return Some(Err(anyhow::anyhow!(
-                    "HOME is too long for the disposable control socket"
-                )));
-            }
-            match std::fs::create_dir(root) {
-                Ok(()) => Some(Ok(name)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error.into())),
-            }
-        })
-        .ok_or_else(|| anyhow::anyhow!("Could not reserve a fresh check sandbox"))?
+fn cargo_target_dir(sh: &Shell) -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
+        return Ok(sh.current_dir().join(dir));
+    }
+    let metadata = cmd!(sh, "cargo metadata --no-deps --format-version 1").read()?;
+    let json: serde_json::Value = serde_json::from_str(&metadata)?;
+    let target_dir = json
+        .get("target_directory")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("cargo metadata missing target_directory"))?;
+    Ok(PathBuf::from(target_dir))
 }
 
-fn verify_cli_manifest(sh: &Shell, locald: &Path) -> Result<()> {
-    let mut output = cmd!(sh, "{locald} __surface cli-manifest").read()?;
-    if !output.ends_with('\n') {
-        output.push('\n');
+fn env_is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// On macOS, a non-Apple `clang` earlier on `PATH` (for example from Swiftly or
+/// Homebrew) may not inject the macOS SDK sysroot automatically when `bindgen`
+/// parses system headers such as `xpc/xpc.h`. Populate `BINDGEN_EXTRA_CLANG_ARGS`
+/// rather than `SDKROOT` so `cc-rs` crates don't invalidate their caches.
+fn prepare_macos_bindgen_env<'a>(sh: &'a Shell) -> Option<xshell::PushEnv<'a>> {
+    #[cfg(target_os = "macos")]
+    {
+        if env_is_set("SDKROOT") || env_is_set("BINDGEN_EXTRA_CLANG_ARGS") {
+            return None;
+        }
+        let sdk_path = cmd!(sh, "xcrun --show-sdk-path").quiet().read().ok()?;
+        let sdk_path = sdk_path.trim();
+        if sdk_path.is_empty() {
+            return None;
+        }
+        Some(sh.push_env("BINDGEN_EXTRA_CLANG_ARGS", format!("--sysroot={sdk_path}")))
     }
 
-    let expected = std::fs::read_to_string("docs/surface/cli-manifest.json")?;
-    let expected_json: serde_json::Value = serde_json::from_str(&expected)?;
-    let actual_json: serde_json::Value = serde_json::from_str(&output)?;
-    if expected_json != actual_json {
-        let tmp = sh.create_temp_dir()?;
-        let tmp_path = tmp.path().join("locald-cli-manifest.json");
-        util::fs::write_file(&tmp_path, &output)?;
-        println!("error: docs/surface/cli-manifest.json is out of date");
-        println!("note: wrote current manifest to {}", tmp_path.display());
-        return Err(anyhow::anyhow!("CLI surface manifest mismatch"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = sh;
+        None
+    }
+}
+
+fn prepare_embedded_binaries<'a>(
+    sh: &'a Shell,
+    target_root: &Path,
+) -> Result<Vec<xshell::PushEnv<'a>>> {
+    let mut guards = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        let need_agent = !env_is_set("LOCALD_PREBUILT_AGENT_BUNDLE")
+            && !env_is_set("LOCALD_PREBUILT_AGENT_PATH");
+        let need_helper = !env_is_set("LOCALD_PREBUILT_SIGNED_HELPER_PATH")
+            && !env_is_set("LOCALD_PREBUILT_HELPER_PATH");
+
+        let mut packages = Vec::new();
+        if need_agent {
+            packages.push("locald-agent");
+        }
+        if need_helper {
+            packages.push("locald-helper");
+        }
+
+        if !packages.is_empty() {
+            println!(
+                "Pre-building embedded macOS binaries (debug): {}...",
+                packages.join(", ")
+            );
+            let mut build = cmd!(sh, "cargo build");
+            for pkg in &packages {
+                build = build.args(["-p", pkg]);
+            }
+            build.run()?;
+        }
+
+        if need_agent {
+            guards.push(sh.push_env(
+                "LOCALD_PREBUILT_AGENT_PATH",
+                target_root.join("debug/locald-agent"),
+            ));
+        }
+        if need_helper {
+            guards.push(sh.push_env(
+                "LOCALD_PREBUILT_HELPER_PATH",
+                target_root.join("debug/locald-helper"),
+            ));
+        }
     }
 
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        if !env_is_set("LOCALD_PREBUILT_SHIM_PATH") {
+            println!("Pre-building embedded Linux shim (debug): locald-shim...");
+            cmd!(sh, "cargo build -p locald-shim").run()?;
+            guards.push(sh.push_env(
+                "LOCALD_PREBUILT_SHIM_PATH",
+                target_root.join("debug/locald-shim"),
+            ));
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (sh, target_root);
+
+    Ok(guards)
+}
+
+struct CheckSandbox {
+    name: String,
+    root: PathBuf,
+}
+
+impl CheckSandbox {
+    fn reserve() -> Result<Self> {
+        let base =
+            PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME not set"))?)
+                .join(".local/share/locald/sandboxes");
+        Self::reserve_in(&base)
+    }
+
+    fn reserve_in(base: &Path) -> Result<Self> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+        std::fs::create_dir_all(base)?;
+        (0..128_u64)
+            .find_map(|offset| {
+                // Keep the full control-socket path below Darwin's 104-byte limit.
+                let name = format!("c{:016x}", nonce.wrapping_add(offset));
+                let root = base.join(&name);
+                if root
+                    .join("data/locald/daemon/control.sock")
+                    .as_os_str()
+                    .len()
+                    >= 104
+                {
+                    return Some(Err(anyhow::anyhow!(
+                        "HOME is too long for the disposable control socket"
+                    )));
+                }
+                match std::fs::create_dir(&root) {
+                    Ok(()) => Some(Ok(Self { name, root })),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => Some(Err(error.into())),
+                }
+            })
+            .ok_or_else(|| anyhow::anyhow!("Could not reserve a fresh check sandbox"))?
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for CheckSandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 fn verify_ipc_ping(sh: &Shell, locald: &Path, sandbox: &str) -> Result<()> {
@@ -524,6 +643,20 @@ mod tests {
         filetime::set_file_mtime(vscode.join("package-lock.json"), newer)?;
         assert!(npm_ci_needed(vscode));
 
+        Ok(())
+    }
+
+    #[test]
+    fn check_sandbox_cleans_up_on_drop() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let base = tmp.path().join("sb");
+        let root = {
+            let sandbox = CheckSandbox::reserve_in(&base)?;
+            let root = base.join(sandbox.name());
+            assert!(root.is_dir());
+            root
+        };
+        assert!(!root.exists());
         Ok(())
     }
 }

@@ -89,14 +89,19 @@ fn ensure_frontend_artifacts(root: &Path, dist: &Path, src: &Path, name: &str) {
 fn run_pnpm_build(project_root: &Path, name: &str) -> std::io::Result<()> {
     let repo_root = project_root.parent().unwrap_or(project_root);
 
-    // Prefer pnpm since the repo uses pnpm-lock.yaml.
-    let status = Command::new("pnpm")
-        .current_dir(repo_root)
-        .args(["install", "--frozen-lockfile"])
-        .status()?;
-    if !status.success() {
-        println!("cargo:error=Failed to run 'pnpm install' for {name}");
-        std::process::exit(1);
+    // Prefer pnpm since the repo uses pnpm-lock.yaml, and skip redundant
+    // workspace installs when node_modules is already fresh (e.g. when both
+    // locald-dashboard and locald-docs build in the same invocation).
+    if pnpm_install_needed(repo_root, project_root) {
+        let status = Command::new("pnpm")
+            .current_dir(repo_root)
+            .env("CI", "1")
+            .args(["install", "--frozen-lockfile"])
+            .status()?;
+        if !status.success() {
+            println!("cargo:error=Failed to run 'pnpm install' for {name}");
+            std::process::exit(1);
+        }
     }
 
     let status = Command::new("pnpm")
@@ -109,6 +114,30 @@ fn run_pnpm_build(project_root: &Path, name: &str) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+fn pnpm_install_needed(repo_root: &Path, pkg_dir: &Path) -> bool {
+    let modules_yaml = repo_root.join("node_modules/.modules.yaml");
+    if !modules_yaml.is_file() || !pkg_dir.join("node_modules").exists() {
+        return true;
+    }
+
+    let Ok(modules_mtime) = fs::metadata(&modules_yaml).and_then(|m| m.modified()) else {
+        return true;
+    };
+
+    [
+        repo_root.join("pnpm-lock.yaml"),
+        repo_root.join("package.json"),
+        pkg_dir.join("package.json"),
+    ]
+    .iter()
+    .any(|path| {
+        path.exists()
+            && !fs::metadata(path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime <= modules_mtime)
+    })
 }
 
 fn is_dist_stale(root: &Path, dist: &Path, src: &Path) -> bool {

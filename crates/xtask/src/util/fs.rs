@@ -133,8 +133,3 @@ pub fn sync_tree(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<()> {
 
     Ok(())
 }
-
-pub fn write_file(path: impl AsRef<Path>, contents: &str) -> Result<()> {
-    std::fs::write(path.as_ref(), contents)?;
-    Ok(())
-}

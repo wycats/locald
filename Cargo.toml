@@ -111,9 +111,11 @@ single_match_else = "allow"
 #
 # Cargo enables incremental compilation for `dev` by default, but we make it
 # explicit so it stays true if defaults ever change or if we later add more
-# profile tuning.
+# profile tuning. `line-tables-only` preserves full file:line backtraces while
+# cutting dev/test target disk growth across worktrees.
 [profile.dev]
 incremental = true
+debug = "line-tables-only"
 
 [profile.test]
 incremental = true
