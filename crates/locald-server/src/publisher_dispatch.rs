@@ -305,39 +305,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn current_macos_audit_proof() -> [u8; protocol::MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES] {
-        const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
-        const TASK_AUDIT_TOKEN_WORDS: usize =
-            protocol::MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES / std::mem::size_of::<u32>();
-
-        let mut words = [0_u32; TASK_AUDIT_TOKEN_WORDS];
-        let mut word_count = libc::mach_msg_type_number_t::try_from(words.len())
-            .expect("audit-token word count fits the Mach ABI");
-        // SAFETY: `words` is writable storage for exactly `word_count` Mach
-        // natural words, and the current task port remains valid for the call.
-        #[allow(unsafe_code, deprecated)]
-        let result = unsafe {
-            libc::task_info(
-                libc::mach_task_self(),
-                TASK_AUDIT_TOKEN,
-                words.as_mut_ptr().cast(),
-                &raw mut word_count,
-            )
-        };
-        assert_eq!(result, libc::KERN_SUCCESS, "obtain current audit token");
-        assert_eq!(
-            usize::try_from(word_count).ok(),
-            Some(words.len()),
-            "current audit token has the expected length"
-        );
-
-        let mut proof = [0_u8; protocol::MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES];
-        for (bytes, word) in proof
-            .chunks_exact_mut(std::mem::size_of::<u32>())
-            .zip(words)
-        {
-            bytes.copy_from_slice(&word.to_ne_bytes());
-        }
-        proof
+        locald_utils::unix_cmsg::current_macos_audit_token().expect("obtain current audit token")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

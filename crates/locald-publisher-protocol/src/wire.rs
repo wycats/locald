@@ -308,7 +308,7 @@ pub enum AttemptState {
 }
 
 /// Privacy-safe publication state vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicationState {
     /// The declaration exists without a publisher lease.

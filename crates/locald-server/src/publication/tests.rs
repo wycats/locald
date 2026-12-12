@@ -1366,20 +1366,25 @@ async fn authority_shutdown_cancels_preparation_and_rejects_successors() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_sandbox_no_host_suspend_guarantee_activates_without_logind() {
+    use locald_publisher_client::ExplicitSandboxWakeMonitor;
+
     let declaration = declaration(instance(30), 1, "thirty.localhost");
     let (registry, _clock, _key) = registry(Duration::ZERO, declaration);
     let authority = authority(registry);
 
-    let system = FakeWakeMonitor::default();
+    let system = Arc::new(FakeWakeMonitor::default());
     system.fail_registration_with(WakeError::Unavailable);
-    let fallback = FakeWakeMonitor::default();
-    let monitor = LinuxSandboxExplicitNoHostSuspendWakeMonitor { system, fallback };
+    let fallback = Arc::new(FakeWakeMonitor::default());
+    let monitor = ExplicitSandboxWakeMonitor::with_fallback(
+        Arc::clone(&system) as _,
+        Arc::clone(&fallback) as _,
+    );
 
     authority
         .activate_wake_monitor(&monitor)
         .expect("explicit no-host-suspend policy activates without ambient wake services");
-    assert_eq!(monitor.system.registration_attempts(), 1);
-    assert_eq!(monitor.fallback.registration_attempts(), 1);
+    assert_eq!(system.registration_attempts(), 1);
+    assert_eq!(fallback.registration_attempts(), 1);
     authority
         .ensure_wake_trustworthy()
         .expect("the explicit no-host-suspend precondition admits publication operations");
@@ -1390,19 +1395,23 @@ async fn linux_sandbox_no_host_suspend_guarantee_activates_without_logind() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_sandbox_no_host_suspend_guarantee_prefers_system_wake_observation() {
+    use locald_publisher_client::ExplicitSandboxWakeMonitor;
+
     let declaration = declaration(instance(31), 1, "thirty-one.localhost");
     let (registry, _clock, _key) = registry(Duration::ZERO, declaration);
     let authority = authority(registry);
-    let monitor = LinuxSandboxExplicitNoHostSuspendWakeMonitor {
-        system: FakeWakeMonitor::default(),
-        fallback: FakeWakeMonitor::default(),
-    };
+    let system = Arc::new(FakeWakeMonitor::default());
+    let fallback = Arc::new(FakeWakeMonitor::default());
+    let monitor = ExplicitSandboxWakeMonitor::with_fallback(
+        Arc::clone(&system) as _,
+        Arc::clone(&fallback) as _,
+    );
 
     authority
         .activate_wake_monitor(&monitor)
         .expect("available system wake observation activates");
-    assert_eq!(monitor.system.registration_attempts(), 1);
-    assert_eq!(monitor.fallback.registration_attempts(), 0);
+    assert_eq!(system.registration_attempts(), 1);
+    assert_eq!(fallback.registration_attempts(), 0);
 
     authority.shutdown().await;
 }
@@ -1410,22 +1419,25 @@ async fn linux_sandbox_no_host_suspend_guarantee_prefers_system_wake_observation
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_sandbox_no_host_suspend_guarantee_propagates_system_failure() {
+    use locald_publisher_client::ExplicitSandboxWakeMonitor;
+
     let declaration = declaration(instance(32), 1, "thirty-two.localhost");
     let (registry, _clock, _key) = registry(Duration::ZERO, declaration);
     let authority = authority(registry);
-    let system = FakeWakeMonitor::default();
+    let system = Arc::new(FakeWakeMonitor::default());
     system.fail_registration_with(WakeError::Failed("lost logind".to_owned()));
-    let monitor = LinuxSandboxExplicitNoHostSuspendWakeMonitor {
-        system,
-        fallback: FakeWakeMonitor::default(),
-    };
+    let fallback = Arc::new(FakeWakeMonitor::default());
+    let monitor = ExplicitSandboxWakeMonitor::with_fallback(
+        Arc::clone(&system) as _,
+        Arc::clone(&fallback) as _,
+    );
 
     let error = authority
         .activate_wake_monitor(&monitor)
         .expect_err("an active system monitor failure must fail closed");
     assert!(error.to_string().contains("lost logind"));
-    assert_eq!(monitor.system.registration_attempts(), 1);
-    assert_eq!(monitor.fallback.registration_attempts(), 0);
+    assert_eq!(system.registration_attempts(), 1);
+    assert_eq!(fallback.registration_attempts(), 0);
 
     authority.shutdown().await;
 }

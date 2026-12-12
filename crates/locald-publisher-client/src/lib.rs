@@ -46,6 +46,8 @@ pub use installation::{
     SandboxPublisherContext, probe_installation, probe_sandbox_publisher,
 };
 pub use supervisor::{LeaseSnapshot, LeaseState};
+#[cfg(target_os = "linux")]
+pub use wake::{ExplicitSandboxWakeMonitor, NoHostSuspendWakeMonitor};
 pub use wake::{
     InactiveWakeMonitor, SystemWakeMonitor, WakeError, WakeMonitor, WakeRegistration, WakeSink,
 };

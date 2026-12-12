@@ -25,54 +25,6 @@ pub(super) const WAIT_READY_TTL: Duration = Duration::from_millis(protocol::WAIT
 pub(super) const PREPARATION_TTL: Duration =
     Duration::from_millis(protocol::PREPARATION_TIMEOUT_MS);
 
-/// No-op half of the explicit Linux-sandbox no-host-suspend guarantee.
-///
-/// This private monitor observes nothing. It is reachable only after the
-/// composite monitor has found system wake observation unavailable and the
-/// daemon has authenticated the dedicated no-host-suspend marker.
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-pub(super) struct LinuxSandboxNoHostSuspendWakeMonitor;
-
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-pub(super) struct LinuxSandboxNoHostSuspendWakeRegistration;
-
-#[cfg(target_os = "linux")]
-impl WakeRegistration for LinuxSandboxNoHostSuspendWakeRegistration {}
-
-#[cfg(target_os = "linux")]
-impl WakeMonitor for LinuxSandboxNoHostSuspendWakeMonitor {
-    fn register(&self, _sink: Arc<dyn WakeSink>) -> Result<Box<dyn WakeRegistration>, WakeError> {
-        Ok(Box::new(LinuxSandboxNoHostSuspendWakeRegistration))
-    }
-}
-
-/// Prefer real Linux wake observation, falling back only when an explicitly
-/// guaranteed sandbox has no system wake service.
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-pub(super) struct LinuxSandboxExplicitNoHostSuspendWakeMonitor<System, Fallback> {
-    pub(super) system: System,
-    pub(super) fallback: Fallback,
-}
-
-#[cfg(target_os = "linux")]
-impl<System, Fallback> WakeMonitor
-    for LinuxSandboxExplicitNoHostSuspendWakeMonitor<System, Fallback>
-where
-    System: WakeMonitor,
-    Fallback: WakeMonitor,
-{
-    fn register(&self, sink: Arc<dyn WakeSink>) -> Result<Box<dyn WakeRegistration>, WakeError> {
-        match self.system.register(Arc::clone(&sink)) {
-            Ok(registration) => Ok(registration),
-            Err(WakeError::Unavailable) => self.fallback.register(sink),
-            Err(error @ WakeError::Failed(_)) => Err(error),
-        }
-    }
-}
-
 /// One daemon-lifetime, suspend-inclusive monotonic clock reading.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PublicationInstant(pub(super) Duration);
@@ -610,12 +562,7 @@ impl fmt::Debug for LeaseHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AttemptState {
-    Pending,
-    InFlight,
-    Terminal,
-}
+pub(super) use protocol::AttemptState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TerminalAttemptFailure {

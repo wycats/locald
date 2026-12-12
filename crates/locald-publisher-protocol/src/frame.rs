@@ -9,8 +9,10 @@ use crate::{
     PublisherRequest, RequestEnvelope, ResponseEnvelope, WAIT_TIMEOUT_MS,
 };
 
-const REQUEST_HEADER_BYTES: usize = 5;
-const RESPONSE_HEADER_BYTES: usize = 4;
+/// Fixed header length in bytes for a framed publisher request (`prelude + u32 len`).
+pub const REQUEST_HEADER_BYTES: usize = 5;
+/// Fixed header length in bytes for a framed publisher response (`u32 len`).
+pub const RESPONSE_HEADER_BYTES: usize = 4;
 
 /// Descriptor prelude carried by the first request byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,16 +255,27 @@ fn ensure_v1(body: &[u8]) -> Result<(), FrameError> {
     }
 }
 
+/// Parse and validate the 4-byte big-endian JSON body length prefix of a frame.
+///
+/// # Errors
+///
+/// Returns [`FrameError::BodyTooLarge`] if the declared length exceeds
+/// [`MAX_FRAME_JSON_BYTES`].
+pub const fn parse_frame_body_length(header: [u8; 4]) -> Result<usize, FrameError> {
+    let length = u32::from_be_bytes(header) as usize;
+    if length > MAX_FRAME_JSON_BYTES {
+        Err(FrameError::BodyTooLarge)
+    } else {
+        Ok(length)
+    }
+}
+
 fn exact_body(frame: &[u8], header_bytes: usize) -> Result<&[u8], FrameError> {
-    let header = frame
+    let header: [u8; 4] = frame
         .get(..header_bytes)
+        .and_then(|slice| slice.try_into().ok())
         .ok_or(FrameError::TruncatedResponseHeader)?;
-    let length = u32::from_be_bytes(
-        header
-            .try_into()
-            .map_err(|_| FrameError::TruncatedResponseHeader)?,
-    ) as usize;
-    ensure_body_bound(length)?;
+    let length = parse_frame_body_length(header)?;
     let body = &frame[header_bytes..];
     if body.len() != length {
         return Err(FrameError::LengthMismatch {

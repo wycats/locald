@@ -81,34 +81,7 @@ impl From<&ServiceConfig> for ServiceType {
 }
 
 /// Reachability state for a declared published service.
-///
-/// b.3.3 persists the declaration and can therefore report waiting, paused,
-/// and missing states. The remaining states are part of the stable response
-/// contract and become reachable when publisher leases and health-gated
-/// routing land in the following slices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PublicationState {
-    WaitingForPublisher,
-    CheckingEndpoint,
-    EndpointUnhealthy,
-    Ready,
-    RoutePaused,
-    InstanceMissing,
-}
-
-impl std::fmt::Display for PublicationState {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::WaitingForPublisher => "waiting_for_publisher",
-            Self::CheckingEndpoint => "checking_endpoint",
-            Self::EndpointUnhealthy => "endpoint_unhealthy",
-            Self::Ready => "ready",
-            Self::RoutePaused => "route_paused",
-            Self::InstanceMissing => "instance_missing",
-        })
-    }
-}
+pub use locald_publisher_protocol::PublicationState;
 
 /// Privacy-safe publication status for one externally fulfilled service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
