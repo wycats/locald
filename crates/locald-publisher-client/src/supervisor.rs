@@ -395,15 +395,9 @@ impl SharedSession {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RenewalCause {
-    Wake,
-    Deadline,
-}
-
 pub(super) trait SupervisorDriver: Send + fmt::Debug + 'static {
     fn renewal_wait(&self) -> Result<Duration, ClientError>;
-    fn renew(&mut self, cause: RenewalCause) -> Result<(), ClientError>;
+    fn renew(&mut self) -> Result<(), ClientError>;
     fn begin_rebind(
         &mut self,
         replacement: Option<RebindReplacementAuthority>,
@@ -774,11 +768,7 @@ fn run_supervisor<D: SupervisorDriver>(
         }
 
         if signals.wake_pending.swap(false, Ordering::AcqRel) {
-            if finish_maintenance(
-                &driver.renew(RenewalCause::Wake),
-                MaintenanceOperation::Renew,
-                shared,
-            ) {
+            if finish_call_result(&driver.renew(), MaintenanceOperation::Renew, shared) {
                 break;
             }
             if !authority_is_current(fence, signals, shared) {
@@ -804,11 +794,7 @@ fn run_supervisor<D: SupervisorDriver>(
             }
         };
         if renewal_wait.is_zero() {
-            if finish_maintenance(
-                &driver.renew(RenewalCause::Deadline),
-                MaintenanceOperation::Renew,
-                shared,
-            ) {
+            if finish_call_result(&driver.renew(), MaintenanceOperation::Renew, shared) {
                 break;
             }
             if !authority_is_current(fence, signals, shared) {
@@ -931,14 +917,6 @@ enum MaintenanceOperation {
     Renew,
     BeginRebind,
     Rebind,
-}
-
-fn finish_maintenance(
-    result: &Result<(), ClientError>,
-    operation: MaintenanceOperation,
-    shared: &SupervisorShared,
-) -> bool {
-    finish_call_result(result, operation, shared)
 }
 
 fn finish_call_result<T>(

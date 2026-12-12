@@ -47,11 +47,12 @@ pub trait WakeMonitor: Send + Sync + fmt::Debug {
     fn register(&self, sink: Arc<dyn WakeSink>) -> Result<Box<dyn WakeRegistration>, WakeError>;
 }
 
-/// Deliberately inactive monitor used while production publisher transport is
-/// not advertised. Acquisition fails before a lease can depend on it.
+/// Test-only wake monitor that explicitly reports wake observation as unavailable.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct InactiveWakeMonitor;
+pub(crate) struct InactiveWakeMonitor;
 
+#[cfg(test)]
 impl WakeMonitor for InactiveWakeMonitor {
     fn register(&self, _sink: Arc<dyn WakeSink>) -> Result<Box<dyn WakeRegistration>, WakeError> {
         Err(WakeError::Unavailable)
