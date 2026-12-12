@@ -480,7 +480,7 @@ pub(super) struct OwnedReceive {
     pub(super) unexpected_control: bool,
 }
 
-fn receive_owned_chunk(
+pub(super) fn receive_owned_chunk(
     stream: &UnixStream,
     buffer: &mut [u8],
     flags: MsgFlags,

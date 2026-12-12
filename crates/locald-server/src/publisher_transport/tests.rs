@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "macos"))]
+use super::framing::receive_owned_chunk;
 use super::framing::{
     ReceivedRequest, make_close_on_exec, peer_connection_closed, receive_owned_request_chunk,
     receive_request, validate_response_frame,
