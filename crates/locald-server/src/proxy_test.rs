@@ -932,7 +932,14 @@ async fn test_loading_passthrough_hands_slow_warm_pages_to_the_browser() {
         .body(Body::empty())
         .unwrap();
     let response = app.clone().oneshot(initial).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-locald-interstitial")
+            .and_then(|v| v.to_str().ok()),
+        Some("loading")
+    );
     let loading_page = response_body(response).await;
     assert!(loading_page.contains("Waiting for first response"));
     assert!(
@@ -1040,4 +1047,68 @@ async fn test_loading_handoff_is_shared_across_service_aliases_and_redirects() {
         .unwrap();
     let response = app.oneshot(cached_navigation).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn test_post_requests_bypass_loading_race_and_fast_get_marks_backend_responsive() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let backend = Router::new()
+        .route(
+            "/submit",
+            axum::routing::post(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                "post-committed"
+            }),
+        )
+        .route("/fast", get(|| async { "fast-home" }))
+        .route(
+            "/slow-ssr",
+            get(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                "slow-ssr-page"
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, backend).await.unwrap();
+    });
+
+    let resolver = Arc::new(MockResolver {
+        port: Some(port),
+        status: ServiceState::Running,
+    });
+    let app = ProxyManager::new(resolver, Router::new(), None).make_app();
+
+    // A slow POST with Accept: text/html must never be aborted by the 500ms loading race.
+    let post_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/submit")
+        .header("Host", "app.localhost")
+        .header("Accept", "text/html")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(post_req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, "post-committed");
+
+    // A fast (<500ms) GET marks the backend responsive so a subsequent slow SSR GET is not intercepted.
+    let fast_req = Request::builder()
+        .uri("/fast")
+        .header("Host", "app.localhost")
+        .header("Accept", "text/html")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(fast_req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, "fast-home");
+
+    let slow_ssr_req = Request::builder()
+        .uri("/slow-ssr")
+        .header("Host", "app.localhost")
+        .header("Accept", "text/html")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(slow_ssr_req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await, "slow-ssr-page");
 }

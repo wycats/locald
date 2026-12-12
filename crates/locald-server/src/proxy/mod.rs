@@ -18,7 +18,8 @@ use axum_server::tls_rustls::RustlsConfig;
 use hyper::StatusCode;
 use hyper_util::rt::TokioIo;
 use pages::{
-    error_response, loading_response, published_service_response, unavailable_project_response,
+    LoadingPhase, error_response, loading_response, published_service_response,
+    unavailable_project_response,
 };
 use published::{proxy_to_published, published_alias_redirect, published_https_redirect};
 use tokio::io::copy_bidirectional;
@@ -414,7 +415,7 @@ async fn proxy_to_domain_resolution(
 
     if port.is_none() {
         if matches!(status, ServiceState::Building) {
-            return loading_response(&service_name);
+            return loading_response(host, &service_name, LoadingPhase::Building);
         }
 
         let availability = state.resolver.project_availability_by_domain(host).await;
@@ -452,6 +453,7 @@ async fn proxy_to_domain_resolution(
     }
 
     let header_passthrough = req.headers().get("x-locald-passthrough").is_some();
+    let is_get = req.method() == Method::GET;
     let accepts_html = req
         .headers()
         .get(hyper::header::ACCEPT)
@@ -460,7 +462,7 @@ async fn proxy_to_domain_resolution(
         .unwrap_or(false);
     let responsive_observation = state.responsive_backends.observe(backend);
     let backend_is_responsive = accepts_html && responsive_observation.is_some();
-    let is_passthrough = header_passthrough || backend_is_responsive;
+    let is_passthrough = header_passthrough || backend_is_responsive || !is_get;
 
     *req.uri_mut() = uri;
 
@@ -487,7 +489,10 @@ async fn proxy_to_domain_resolution(
     tokio::select! {
         res = backend_future => {
             match res {
-                Ok(res) => res.into_response(),
+                Ok(res) => {
+                    state.responsive_backends.mark(backend);
+                    res.into_response()
+                }
                 Err(e) => {
                     error!("Proxy error: {e}");
                     error_response(StatusCode::BAD_GATEWAY, format!("Proxy error: {e}"))
@@ -495,7 +500,7 @@ async fn proxy_to_domain_resolution(
             }
         }
         () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-            loading_response(&service_name)
+            loading_response(host, &service_name, LoadingPhase::Starting)
         }
     }
 }
