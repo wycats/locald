@@ -856,11 +856,11 @@ async fn fake_clock_restart_restores_a_still_live_persisted_demand() {
             Arc::new(AtomicUsize::new(0)),
         ),
     );
-    let restore_plan = reopened
+    reopened
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile empty restart evidence");
-    reopened.restore_policy_owned_projects(restore_plan).await;
+    reopened.restore_policy_owned_projects().await;
 
     assert!(reopened.project_runtime_is_ready(instance_id).await);
     reopened
@@ -927,11 +927,11 @@ async fn fake_clock_restart_never_restores_expired_demand_or_cooldown() {
         SharedAvailabilityClock::new(clock.clone()),
     )
     .await;
-    let restore_plan = reopened
+    reopened
         .reconcile_stale_runtime_state()
         .await
         .expect("retire stale runtime evidence");
-    reopened.restore_policy_owned_projects(restore_plan).await;
+    reopened.restore_policy_owned_projects().await;
 
     assert!(!reopened.project_runtime_exists(instance_id).await);
     let snapshot = reopened
@@ -1006,11 +1006,11 @@ async fn fake_clock_restart_restores_always_on_but_preserves_its_pause() {
             Arc::new(AtomicUsize::new(0)),
         ),
     );
-    let restore_plan = reopened
+    reopened
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile Always On restart evidence");
-    reopened.restore_policy_owned_projects(restore_plan).await;
+    reopened.restore_policy_owned_projects().await;
     assert!(reopened.project_runtime_is_ready(instance_id).await);
 
     reopened
@@ -1033,13 +1033,11 @@ async fn fake_clock_restart_restores_always_on_but_preserves_its_pause() {
             Arc::new(AtomicUsize::new(0)),
         ),
     );
-    let restore_plan = paused_reopen
+    paused_reopen
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile paused Always On restart evidence");
-    paused_reopen
-        .restore_policy_owned_projects(restore_plan)
-        .await;
+    paused_reopen.restore_policy_owned_projects().await;
     assert!(!paused_reopen.project_runtime_exists(instance_id).await);
     let paused = paused_reopen
         .availability
@@ -2904,9 +2902,7 @@ async fn restart_hydrates_failed_retry_but_restores_healthy_desired_up_immediate
             Arc::new(AtomicUsize::new(0)),
         ),
     );
-    reopened
-        .restore_policy_owned_projects(RuntimeRestorePlan)
-        .await;
+    reopened.restore_policy_owned_projects().await;
     assert!(!reopened.project_runtime_exists(instance_id).await);
     let retry = reopened
         .availability
@@ -2994,9 +2990,7 @@ async fn restart_hydrates_failed_retry_but_restores_healthy_desired_up_immediate
             Arc::new(AtomicUsize::new(0)),
         ),
     );
-    healthy_reopened
-        .restore_policy_owned_projects(RuntimeRestorePlan)
-        .await;
+    healthy_reopened.restore_policy_owned_projects().await;
     assert!(healthy_reopened.project_runtime_is_ready(healthy_id).await);
 }
 
@@ -4361,11 +4355,11 @@ async fn availability_convergence_restore_retires_paused_runtime_snapshot() {
         .await
         .expect("persist stale runtime snapshot");
 
-    let restore_plan = manager
+    manager
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile paused runtime evidence");
-    manager.restore_policy_owned_projects(restore_plan).await;
+    manager.restore_policy_owned_projects().await;
 
     let restored_evidence = manager
         .services
@@ -4760,11 +4754,11 @@ async fn stale_runtime_reconciliation_does_not_restore_without_availability_poli
         .await
         .expect("persist legacy Running evidence");
 
-    let restore_plan = manager
+    manager
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile legacy runtime evidence");
-    manager.restore_policy_owned_projects(restore_plan).await;
+    manager.restore_policy_owned_projects().await;
 
     assert!(
         manager
@@ -4826,11 +4820,11 @@ async fn fresh_daemon_restores_an_availability_managed_always_on_project() {
         ),
     );
 
-    let restore_plan = fresh
+    fresh
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile empty runtime snapshot");
-    fresh.restore_policy_owned_projects(restore_plan).await;
+    fresh.restore_policy_owned_projects().await;
 
     assert!(
         fresh
@@ -4903,11 +4897,11 @@ async fn always_on_restore_without_launch_context_fails_with_stable_guidance() {
         MockServiceFactory::counting_start(Arc::new(AtomicUsize::new(0))),
     );
 
-    let restore_plan = fresh
+    fresh
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile empty runtime snapshot");
-    fresh.restore_policy_owned_projects(restore_plan).await;
+    fresh.restore_policy_owned_projects().await;
 
     assert!(
         fresh
@@ -5007,11 +5001,11 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
     )
     .expect("create fresh process manager");
     fresh.set_host_syncer(MockHostSetWriter::noop());
-    let restore_plan = fresh
+    fresh
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile fresh manager state");
-    fresh.restore_policy_owned_projects(restore_plan).await;
+    fresh.restore_policy_owned_projects().await;
 
     assert!(
         fresh

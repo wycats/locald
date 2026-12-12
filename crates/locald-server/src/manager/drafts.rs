@@ -336,7 +336,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
     // the declaration, never the recovery machinery being tested.
     #[tokio::test]
     async fn unrelated_app_recovers_while_checkout_verification_is_held_saved_and_unsaved() {
-        use crate::manager::{ConfigPublicationHook, RuntimeRestorePlan};
+        use crate::manager::ConfigPublicationHook;
         use std::time::Duration;
         use tokio::sync::Notify;
         for saved in [false, true] {
@@ -399,11 +399,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             );
             let recovery = tokio::spawn({
                 let restored = restored.clone();
-                async move {
-                    restored
-                        .restore_policy_owned_projects(RuntimeRestorePlan)
-                        .await
-                }
+                async move { restored.restore_policy_owned_projects().await }
             });
             tokio::time::timeout(Duration::from_secs(3), reached.notified())
                 .await
@@ -517,7 +513,6 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
     }
     #[tokio::test]
     async fn unrelated_app_recovers_with_unresolved_process_ownership_saved_and_unsaved() {
-        use crate::manager::RuntimeRestorePlan;
         use locald_core::state::{
             HealthSource, HealthStatus, PersistedServiceState, ServerState, ServiceState,
         };
@@ -596,7 +591,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             restored.prepare_previous_runtime_recovery().await.unwrap();
             tokio::time::timeout(
                 Duration::from_secs(10),
-                restored.restore_policy_owned_projects(RuntimeRestorePlan),
+                restored.restore_policy_owned_projects(),
             )
             .await
             .expect("uncertain ownership must not hold another project's recovery");
@@ -798,9 +793,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         );
         pm.shutdown().await.unwrap();
         let resumed = manager(dir.path(), true).await;
-        resumed
-            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
-            .await;
+        resumed.restore_policy_owned_projects().await;
         assert!(resumed.project_status(&path).await.unwrap().is_running);
         assert_eq!(
             first.urls,
@@ -809,9 +802,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         resumed.project_pause_availability(&path).await.unwrap();
         resumed.shutdown().await.unwrap();
         let paused = manager(dir.path(), true).await;
-        paused
-            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
-            .await;
+        paused.restore_policy_owned_projects().await;
         let status = paused.project_status(&path).await.unwrap();
         assert!(!status.is_running);
         assert!(status.availability.unwrap().paused);
@@ -887,9 +878,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         );
         pm.shutdown().await.unwrap();
         let reopened = manager(dir.path(), true).await;
-        reopened
-            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
-            .await;
+        reopened.restore_policy_owned_projects().await;
         assert_eq!(
             attempts,
             std::fs::read_to_string(path.join("attempts")).unwrap()
@@ -933,9 +922,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
                 );
                 pm.shutdown().await.unwrap();
                 let reopened = manager(dir.path(), true).await;
-                reopened
-                    .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
-                    .await;
+                reopened.restore_policy_owned_projects().await;
                 assert_eq!(
                     std::fs::read_to_string(path.join("attempts")).unwrap(),
                     attempts,
@@ -1077,9 +1064,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
         assert!(status.availability.unwrap().next_transition_at.is_none());
         pm.shutdown().await.unwrap();
         let reopened = manager(dir.path(), true).await;
-        reopened
-            .restore_policy_owned_projects(crate::manager::RuntimeRestorePlan)
-            .await;
+        reopened.restore_policy_owned_projects().await;
         assert_eq!(
             std::fs::read_to_string(path.join("attempts")).unwrap(),
             "once\n"

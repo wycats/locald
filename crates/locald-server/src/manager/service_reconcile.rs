@@ -1105,7 +1105,6 @@ impl ProcessManager {
                 readiness.clone(),
                 port,
                 state.pid,
-                None,
                 Some(path.to_path_buf()),
             );
 

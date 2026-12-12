@@ -96,24 +96,83 @@ impl ServiceProjectionToken {
     }
 }
 
-impl ProcessManager {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn build_service_status(
-        instance_id: ProjectInstanceId,
-        configured_name: String,
-        name: String,
+/// Inputs collected under the `services` lock to project a [`ServiceStatus`]
+/// asynchronously after releasing the lock.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) struct ServiceStatusSnapshot {
+    pub(crate) instance_id: ProjectInstanceId,
+    pub(crate) configured_name: String,
+    pub(crate) name: String,
+    pub(crate) domain: Option<String>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) proxy_ports: (Option<u16>, Option<u16>),
+    pub(crate) health_status: HealthStatus,
+    pub(crate) health_source: HealthSource,
+    pub(crate) runtime: RuntimeSnapshot,
+    pub(crate) service_config: Option<ServiceConfig>,
+    pub(crate) workspace: Option<String>,
+    pub(crate) constellation: Option<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl ServiceStatusSnapshot {
+    pub(crate) fn from_service(
+        key: &ServiceKey,
+        service: &Service,
+        display_name: String,
         domain: Option<String>,
-        path: Option<PathBuf>,
         proxy_ports: (Option<u16>, Option<u16>),
-        mut health_status: HealthStatus,
-        health_source: HealthSource,
-        snapshot: RuntimeSnapshot,
-        service_config: Option<&ServiceConfig>,
-        workspace: Option<String>,
-        constellation: Option<String>,
-        mut warnings: Vec<String>,
-    ) -> ServiceStatus {
+        read_only_controller: bool,
+    ) -> Self {
+        let runtime = match &service.runtime_state {
+            ServiceRuntime::Controller(c) if read_only_controller => {
+                RuntimeSnapshot::ControllerReadOnly(c.clone())
+            }
+            ServiceRuntime::Controller(c) => RuntimeSnapshot::Controller(c.clone()),
+            ServiceRuntime::None => RuntimeSnapshot::Static {
+                is_running: false,
+                pid: None,
+                port: None,
+            },
+        };
+        Self {
+            instance_id: service.instance_id,
+            configured_name: key.name().as_str().to_owned(),
+            name: display_name,
+            domain,
+            path: Some(service.path.clone()),
+            proxy_ports,
+            health_status: service.health_status,
+            health_source: service.health_source,
+            runtime,
+            service_config: Some(service.service_config.clone()),
+            workspace: service.config.project.workspace.clone(),
+            constellation: service.config.project.constellation.clone(),
+            warnings: service.warnings.clone(),
+        }
+    }
+}
+
+impl ProcessManager {
+    pub(crate) async fn build_service_status(input: ServiceStatusSnapshot) -> ServiceStatus {
         use locald_core::ipc::ServiceType;
+
+        let ServiceStatusSnapshot {
+            instance_id,
+            configured_name,
+            name,
+            domain,
+            path,
+            proxy_ports,
+            mut health_status,
+            health_source,
+            runtime: snapshot,
+            service_config,
+            workspace,
+            constellation,
+            mut warnings,
+        } = input;
+        let service_config = service_config.as_ref();
 
         let (status, pid, port) = match snapshot {
             RuntimeSnapshot::Static {
@@ -521,73 +580,31 @@ impl ProcessManager {
         key: &ServiceKey,
     ) -> Option<(ServiceStatus, ServiceProjectionToken)> {
         let proxy_ports = { *self.proxy_ports.lock().await };
-        let (
-            domain,
-            path,
-            health_status,
-            health_source,
-            snapshot,
-            service_config,
-            workspace,
-            constellation,
-            warnings,
-            projection,
-            display_name,
-        ) = {
-            let mut services = self.services.lock().await;
-            let service = services.get_mut(key)?;
+        let (snapshot, projection) = {
+            let services = self.services.lock().await;
+            let service = services.get(key)?;
             let display_name = Self::service_display_name(key, service);
-            // We reap here to ensure status is up to date for single service query too
-            Self::reap_dead_services(&display_name, service);
-
-            let snapshot = match &service.runtime_state {
-                ServiceRuntime::Controller(c) => RuntimeSnapshot::Controller(c.clone()),
-                ServiceRuntime::None => RuntimeSnapshot::Static {
-                    is_running: false,
-                    pid: None,
-                    port: None,
-                },
+            let domain = self.domain_for_service(service.instance_id, &display_name);
+            let projection = ServiceProjectionToken {
+                instance_id: service.instance_id,
+                controller_generation: service.controller_generation,
+                projection_generation: service.projection_generation,
+                has_controller: matches!(service.runtime_state, ServiceRuntime::Controller(_)),
             };
-
             (
-                self.domain_for_service(service.instance_id, &display_name),
-                Some(service.path.clone()),
-                service.health_status,
-                service.health_source,
-                snapshot,
-                service.service_config.clone(),
-                service.config.project.workspace.clone(),
-                service.config.project.constellation.clone(),
-                service.warnings.clone(),
-                ServiceProjectionToken {
-                    instance_id: service.instance_id,
-                    controller_generation: service.controller_generation,
-                    projection_generation: service.projection_generation,
-                    has_controller: matches!(service.runtime_state, ServiceRuntime::Controller(_)),
-                },
-                display_name,
+                ServiceStatusSnapshot::from_service(
+                    key,
+                    service,
+                    display_name,
+                    domain,
+                    proxy_ports,
+                    false,
+                ),
+                projection,
             )
         };
 
-        Some((
-            Self::build_service_status(
-                key.instance(),
-                key.name().as_str().to_owned(),
-                display_name,
-                domain,
-                path,
-                proxy_ports,
-                health_status,
-                health_source,
-                snapshot,
-                Some(&service_config),
-                workspace,
-                constellation,
-                warnings,
-            )
-            .await,
-            projection,
-        ))
+        Some((Self::build_service_status(snapshot).await, projection))
     }
 
     pub(super) async fn broadcast_service_update(&self, key: &ServiceKey) {
@@ -632,15 +649,8 @@ impl ProcessManager {
         let mut runtime_identities = HashMap::new();
 
         {
-            let mut services = self.services.lock().await;
+            let services = self.services.lock().await;
 
-            // First pass: Reap dead processes
-            for (key, service) in services.iter_mut() {
-                let name = Self::service_display_name(key, service);
-                Self::reap_dead_services(&name, service);
-            }
-
-            // Second pass: Collect snapshots
             for (key, service) in services.iter() {
                 if instance_filter.is_some_and(|instance_id| service.instance_id != instance_id) {
                     continue;
@@ -664,31 +674,15 @@ impl ProcessManager {
                             matches!(&service.runtime_state, ServiceRuntime::Controller(_)),
                         ),
                     );
-                let snapshot = match &service.runtime_state {
-                    ServiceRuntime::Controller(c) => RuntimeSnapshot::ControllerReadOnly(c.clone()),
-                    ServiceRuntime::None => RuntimeSnapshot::Static {
-                        is_running: false,
-                        pid: None,
-                        port: None,
-                    },
-                };
-
-                snapshots.push((
-                    service.instance_id,
-                    key.name().as_str().to_owned(),
-                    Self::service_display_name(key, service),
-                    self.domain_for_service(
-                        service.instance_id,
-                        &Self::service_display_name(key, service),
-                    ),
-                    Some(service.path.clone()),
-                    service.health_status,
-                    service.health_source,
-                    snapshot,
-                    service.service_config.clone(),
-                    service.config.project.workspace.clone(),
-                    service.config.project.constellation.clone(),
-                    service.warnings.clone(),
+                let display_name = Self::service_display_name(key, service);
+                let domain = self.domain_for_service(service.instance_id, &display_name);
+                snapshots.push(ServiceStatusSnapshot::from_service(
+                    key,
+                    service,
+                    display_name,
+                    domain,
+                    proxy_ports,
+                    true,
                 ));
             }
         }
@@ -730,40 +724,9 @@ impl ProcessManager {
             };
 
         let mut results = Vec::new();
-        for (
-            instance_id,
-            configured_name,
-            name,
-            domain,
-            path,
-            health_status,
-            health_source,
-            snapshot,
-            service_config,
-            workspace,
-            constellation,
-            warnings,
-        ) in snapshots
-        {
-            results.push((
-                instance_id,
-                Self::build_service_status(
-                    instance_id,
-                    configured_name,
-                    name,
-                    domain,
-                    path,
-                    proxy_ports,
-                    health_status,
-                    health_source,
-                    snapshot,
-                    Some(&service_config),
-                    workspace,
-                    constellation,
-                    warnings,
-                )
-                .await,
-            ));
+        for snapshot in snapshots {
+            let instance_id = snapshot.instance_id;
+            results.push((instance_id, Self::build_service_status(snapshot).await));
         }
         for (record, declaration) in published {
             let instance_id = record.id;
@@ -995,12 +958,6 @@ impl ProcessManager {
                 None
             }
         }
-    }
-
-    pub async fn get_service_path(&self, name: &str) -> Option<PathBuf> {
-        let services = self.services.lock().await;
-        let key = Self::unique_service_key(&services, name).ok().flatten()?;
-        services.get(&key).map(|s| s.path.clone())
     }
 
     pub(super) async fn resolve_unique_service_key(

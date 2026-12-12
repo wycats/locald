@@ -871,11 +871,7 @@ async fn startup_hydrates_all_failed_retries_before_restoring_any_runtime() {
 
     let convergence = tokio::spawn({
         let manager = manager.clone();
-        async move {
-            manager
-                .restore_policy_owned_projects(RuntimeRestorePlan)
-                .await
-        }
+        async move { manager.restore_policy_owned_projects().await }
     });
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
@@ -2062,7 +2058,7 @@ async fn service_stop_ignores_runtime_snapshot_that_has_not_materialized() {
         })
         .await
         .expect("persist pending service restore");
-    let restore_plan = manager
+    manager
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile pending service restore");
@@ -2073,7 +2069,7 @@ async fn service_stop_ignores_runtime_snapshot_that_has_not_materialized() {
         .expect("a stale runtime snapshot is not a live service");
     assert!(manager.services.lock().await.is_empty());
 
-    manager.restore_policy_owned_projects(restore_plan).await;
+    manager.restore_policy_owned_projects().await;
     assert!(
         manager
             .get_service_controller("legacy-service-stop:web")
@@ -2156,11 +2152,11 @@ async fn stale_runtime_reconciliation_does_not_retarget_ambiguous_reused_path() 
         .await
         .expect("persist ambiguous legacy Running evidence");
 
-    let restore_plan = manager
+    manager
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile ambiguous legacy runtime evidence");
-    manager.restore_policy_owned_projects(restore_plan).await;
+    manager.restore_policy_owned_projects().await;
 
     assert!(manager.services.lock().await.is_empty());
     assert!(
@@ -2529,97 +2525,85 @@ async fn test_url_generation_clean_ports() {
         port: Some(3000),
     };
 
+    let build = |configured_name: &str,
+                 display_name: &str,
+                 domain: Option<&str>,
+                 path: Option<PathBuf>,
+                 proxy_ports: (Option<u16>, Option<u16>),
+                 service_config: Option<ServiceConfig>| {
+        ProcessManager::build_service_status(crate::manager::ServiceStatusSnapshot {
+            instance_id: test_instance_id(),
+            configured_name: configured_name.to_owned(),
+            name: display_name.to_owned(),
+            domain: domain.map(str::to_owned),
+            path,
+            proxy_ports,
+            health_status,
+            health_source,
+            runtime: running_snapshot(),
+            service_config,
+            workspace: None,
+            constellation: None,
+            warnings: Vec::new(),
+        })
+    };
+
     // Case 1: HTTP on port 80 -> No port in URL
-    let status = ProcessManager::build_service_status(
-        test_instance_id(),
-        name.clone(),
-        name.clone(),
-        Some("app.test".to_string()),
+    let status = build(
+        &name,
+        &name,
+        Some("app.test"),
         path.clone(),
-        (Some(80), None), // HTTP=80, HTTPS=None
-        health_status,
-        health_source,
-        running_snapshot(),
+        (Some(80), None),
         None,
-        None,
-        None,
-        Vec::new(),
     )
     .await;
     assert_eq!(status.url, Some("http://app.test".to_string()));
 
     // Case 2: HTTPS on port 443 -> No port in URL
-    let status = ProcessManager::build_service_status(
-        test_instance_id(),
-        name.clone(),
-        name.clone(),
-        Some("app.test".to_string()),
+    let status = build(
+        &name,
+        &name,
+        Some("app.test"),
         path.clone(),
-        (Some(80), Some(443)), // HTTP=80, HTTPS=443
-        health_status,
-        health_source,
-        running_snapshot(),
+        (Some(80), Some(443)),
         None,
-        None,
-        None,
-        Vec::new(),
     )
     .await;
     assert_eq!(status.url, Some("https://app.test".to_string()));
 
     // Case 3: HTTP on non-standard port -> Port in URL
-    let status = ProcessManager::build_service_status(
-        test_instance_id(),
-        name.clone(),
-        name.clone(),
-        Some("app.test".to_string()),
+    let status = build(
+        &name,
+        &name,
+        Some("app.test"),
         path.clone(),
         (Some(8080), None),
-        health_status,
-        health_source,
-        running_snapshot(),
         None,
-        None,
-        None,
-        Vec::new(),
     )
     .await;
     assert_eq!(status.url, Some("http://app.test:8080".to_string()));
 
     // Case 4: HTTPS on non-standard port -> Port in URL
-    let status = ProcessManager::build_service_status(
-        test_instance_id(),
-        name.clone(),
-        name.clone(),
-        Some("app.test".to_string()),
+    let status = build(
+        &name,
+        &name,
+        Some("app.test"),
         path.clone(),
         (None, Some(8443)),
-        health_status,
-        health_source,
-        running_snapshot(),
         None,
-        None,
-        None,
-        Vec::new(),
     )
     .await;
     assert_eq!(status.url, Some("https://app.test:8443".to_string()));
 
     // Case 5: Privileged ports (80/443). URLs should NOT contain port numbers.
-    let status = ProcessManager::build_service_status(
-        test_instance_id(),
-        name.clone(),
-        name.clone(),
-        Some("myapp.localhost".to_string()),
+    let status = build(
+        &name,
+        &name,
+        Some("myapp.localhost"),
         path.clone(),
         (Some(80), Some(443)),
-        health_status,
-        health_source,
-        running_snapshot(),
         None,
-        None,
-        None,
-        Vec::new(),
     )
     .await;
     assert_eq!(status.url, Some("https://myapp.localhost".to_string()));
@@ -2632,20 +2616,13 @@ async fn test_url_generation_clean_ports() {
     let worker_config = ServiceConfig::Typed(TypedServiceConfig::Worker(
         locald_core::config::WorkerServiceConfig::default(),
     ));
-    let status = ProcessManager::build_service_status(
-        test_instance_id(),
-        "worker".to_owned(),
-        "worker".to_owned(),
-        Some("worker.app.test".to_owned()),
+    let status = build(
+        "worker",
+        "worker",
+        Some("worker.app.test"),
         path,
         (Some(80), Some(443)),
-        health_status,
-        health_source,
-        running_snapshot(),
-        Some(&worker_config),
-        None,
-        None,
-        Vec::new(),
+        Some(worker_config),
     )
     .await;
     assert_eq!(status.service_type, locald_core::ipc::ServiceType::Worker);

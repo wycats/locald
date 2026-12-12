@@ -39,7 +39,7 @@ pub(super) async fn async_main(
 
     listeners::start_notify_server(&manager, notify_path).await?;
 
-    let restore_plan = recovery::recover_previous_runtime(&manager, &progress).await?;
+    recovery::recover_previous_runtime(&manager, &progress).await?;
     let front_door = listeners::bind_front_door(&manager, &startup_policy, &progress).await?;
     let front_door_ports = front_door.ports;
 
@@ -92,9 +92,7 @@ pub(super) async fn async_main(
 
     let restore_manager = manager.clone();
     tokio::spawn(async move {
-        restore_manager
-            .restore_policy_owned_projects(restore_plan)
-            .await;
+        restore_manager.restore_policy_owned_projects().await;
     });
 
     let manager_reaper = manager.clone();

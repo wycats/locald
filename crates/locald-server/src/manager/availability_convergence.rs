@@ -115,6 +115,7 @@ impl ProcessManager {
     }
 
     /// Re-evaluate every project that has entered the availability lifecycle.
+    #[cfg(test)]
     pub async fn converge_all_project_availability(&self) {
         self.converge_all_project_availability_with_prior_dispatch(None)
             .await;

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 
 use crate::catalog_publication;
 use crate::lifecycle_transaction::{self, LifecycleRecoveryPreflight};
-use crate::manager::{ProcessManager, RuntimeRestorePlan};
+use crate::manager::ProcessManager;
 
 #[derive(Debug)]
 pub(super) struct StartupCatalogAuthority {
@@ -176,7 +176,7 @@ pub(super) async fn recover_catalog_and_manager(
 pub(super) async fn recover_previous_runtime(
     manager: &ProcessManager,
     progress: &locald_utils::daemon::Handle,
-) -> Result<RuntimeRestorePlan> {
+) -> Result<()> {
     // Classify previous ownership before activation. Each project's preparation
     // confirms its own old processes stopped before permitting a replacement.
     progress.stage("reading previous runtime ownership");
@@ -186,11 +186,11 @@ pub(super) async fn recover_previous_runtime(
             crate::generated_files::recover_startup_write_probes(&locald_core::storage::data_dir())
                 .await
                 .context("Failed to recover shared generated-file write probes")?;
-            let restore_plan = manager
+            manager
                 .prepare_previous_runtime_recovery()
                 .await
                 .context("Failed to classify daemon runtime state")?;
-            Ok::<_, anyhow::Error>(restore_plan)
+            Ok::<_, anyhow::Error>(())
         },
     ))
     .await

@@ -518,9 +518,7 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         .await
         .unwrap();
     reopened.prepare_previous_runtime_recovery().await.unwrap();
-    reopened
-        .restore_policy_owned_projects(RuntimeRestorePlan)
-        .await;
+    reopened.restore_policy_owned_projects().await;
 
     // Every project (all 18 > INSPECTION_LIMIT) completes verification during
     // startup without hitting "checkout verification is busy".

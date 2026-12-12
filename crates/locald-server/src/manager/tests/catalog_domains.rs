@@ -1966,7 +1966,7 @@ async fn explicit_legacy_stop_retires_pending_restore_evidence() {
         })
         .await
         .expect("persist legacy stop intent");
-    let restore_plan = manager
+    manager
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile legacy stop evidence");
@@ -1975,7 +1975,7 @@ async fn explicit_legacy_stop_retires_pending_restore_evidence() {
         .stop_project(&project_path)
         .await
         .expect("explicitly stop legacy project");
-    manager.restore_policy_owned_projects(restore_plan).await;
+    manager.restore_policy_owned_projects().await;
 
     assert!(
         manager
@@ -2089,11 +2089,11 @@ command = "unused-by-test-factory"
         ),
     );
 
-    let restore_plan = manager
+    manager
         .reconcile_stale_runtime_state()
         .await
         .expect("reconcile stale worktree evidence");
-    manager.restore_policy_owned_projects(restore_plan).await;
+    manager.restore_policy_owned_projects().await;
 
     assert!(manager.services.lock().await.is_empty());
     let registry = manager.publication.registry().lock().await;
