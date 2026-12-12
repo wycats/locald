@@ -3,7 +3,7 @@
 //! A PID or group shared by two records is one recovery operation; uncertainty
 //! blocks every affected instance and never authorizes signalling by PID alone.
 
-use super::{ProcessManager, RuntimeRestorePlan};
+use super::ProcessManager;
 use anyhow::Result;
 use locald_core::state::{PersistedProcessIdentity, PersistedServiceState};
 use locald_core::{ProjectInstanceId, Registry, ServiceKey};
@@ -143,7 +143,7 @@ fn classified_groups(
 impl ProcessManager {
     /// Decode the previous ownership ledger before admitting any replacement.
     /// No process or checkout is inspected, signalled, or awaited here.
-    pub(crate) async fn prepare_previous_runtime_recovery(&self) -> Result<RuntimeRestorePlan> {
+    pub(crate) async fn prepare_previous_runtime_recovery(&self) -> Result<()> {
         let _persistence_guard = self.services.lock_persistence().await;
         if self
             .services
@@ -152,7 +152,7 @@ impl ProcessManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .initialized
         {
-            return Ok(RuntimeRestorePlan);
+            return Ok(());
         }
         let previous = self.services.state_manager().load().await?;
         let catalog = self.publication.registry().lock().await.clone();
@@ -172,7 +172,7 @@ impl ProcessManager {
             groups,
             generated,
         };
-        Ok(RuntimeRestorePlan)
+        Ok(())
     }
 
     fn previous_runtime_groups(&self) -> Vec<Arc<RecoveryGroup>> {
@@ -662,7 +662,7 @@ impl ProcessManager {
     /// to finish before returning. Normal daemon startup uses preparation plus
     /// per-instance recovery so an unrelated project is not held here.
     #[cfg(test)]
-    pub(crate) async fn reconcile_stale_runtime_state(&self) -> Result<RuntimeRestorePlan> {
+    pub(crate) async fn reconcile_stale_runtime_state(&self) -> Result<()> {
         self.prepare_previous_runtime_recovery().await?;
         let mut failures = Vec::new();
         for group in self.previous_runtime_groups() {
@@ -702,7 +702,7 @@ impl ProcessManager {
         {
             generated.complete.store(true, AtomicOrdering::Release);
         }
-        Ok(RuntimeRestorePlan)
+        Ok(())
     }
 }
 

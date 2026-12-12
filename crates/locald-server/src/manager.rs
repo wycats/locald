@@ -13,6 +13,7 @@ mod project_verification;
 mod publisher_runtime;
 mod runtime_recovery;
 mod service_projection;
+pub(crate) use service_projection::ServiceStatusSnapshot;
 mod service_reconcile;
 mod service_runtime;
 #[cfg(test)]
@@ -199,11 +200,6 @@ pub(crate) struct Service {
     pub health_source: HealthSource,
     pub warnings: Vec<String>,
 }
-
-impl Service {}
-
-#[derive(Debug, Default)]
-pub(crate) struct RuntimeRestorePlan;
 
 /// Manages the lifecycle of services (processes, containers, databases).
 ///
@@ -513,10 +509,6 @@ impl ProcessManager {
     pub async fn set_https_port(&self, port: Option<u16>) {
         self.proxy_ports.lock().await.1 = port;
         self.proxy_ports_changed.notify_waiters();
-    }
-
-    fn reap_dead_services(_name: &str, _service: &mut Service) {
-        // Controllers handle their own reaping/status updates
     }
 
     /// Return a cloneable domain-ownership snapshot handle for routing and TLS.

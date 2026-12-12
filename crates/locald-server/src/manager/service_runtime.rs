@@ -4,8 +4,8 @@ use super::availability_runtime::AvailabilityRuntime;
 use super::config_apply::{ConfigApplyOptions, ConfigIdentityExpectation};
 use super::runtime_recovery::PreviousRuntimeRecovery;
 use super::{
-    DaemonShuttingDown, ProcessManager, RuntimeRestorePlan, SERVICE_READINESS_POLL_INTERVAL,
-    Service, ServiceNotFoundError, ServiceRuntime,
+    DaemonShuttingDown, ProcessManager, SERVICE_READINESS_POLL_INTERVAL, Service,
+    ServiceNotFoundError, ServiceRuntime,
 };
 use crate::config_loader::ConfigLoader;
 use crate::generated_files::GeneratedFileSet;
@@ -388,7 +388,7 @@ impl ProcessManager {
     }
 
     /// Restore only daemon-owned availability policy.
-    pub(crate) async fn restore_policy_owned_projects(&self, _plan: RuntimeRestorePlan) {
+    pub(crate) async fn restore_policy_owned_projects(&self) {
         if self.is_shutting_down() {
             return;
         }
@@ -1362,10 +1362,12 @@ impl ProcessManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn stop_project(&self, project_path: &Path) -> Result<()> {
         self.stop_project_unless_shutting_down(project_path).await
     }
 
+    #[cfg(test)]
     pub(super) async fn stop_project_unless_shutting_down(
         &self,
         project_path: &Path,

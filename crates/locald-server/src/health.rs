@@ -275,7 +275,6 @@ impl HealthMonitor {
         requirement: ReadinessRequirement,
         port: Option<u16>,
         pid: Option<u32>,
-        _container_id: Option<String>,
         cwd: Option<std::path::PathBuf>,
     ) {
         let controller = ControllerIdentity {
@@ -293,66 +292,8 @@ impl HealthMonitor {
             );
         }
 
-        match requirement {
-            ReadinessRequirement::ExplicitHttp {
-                port,
-                path,
-                interval,
-                timeout,
-            } => self.spawn_http_monitor(
-                key,
-                display_name,
-                controller,
-                port,
-                path,
-                interval,
-                timeout,
-            ),
-            ReadinessRequirement::ExplicitTcp {
-                port,
-                interval,
-                timeout,
-            } => self.spawn_tcp_monitor(
-                key,
-                display_name,
-                controller,
-                port,
-                interval,
-                timeout,
-                false,
-            ),
-            ReadinessRequirement::ExplicitCommand {
-                command,
-                interval,
-                timeout,
-            } => self.spawn_command_monitor(
-                key,
-                display_name,
-                controller,
-                command,
-                cwd,
-                interval,
-                timeout,
-            ),
-            ReadinessRequirement::AssignedPortTcp { port } => self.spawn_tcp_monitor(
-                key,
-                display_name,
-                controller,
-                port,
-                Duration::from_secs(DEFAULT_HEALTH_CHECK_INTERVAL_SECS),
-                Duration::from_secs(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS),
-                false,
-            ),
-            ReadinessRequirement::ControllerAndAssignedPortTcp { port } => self.spawn_tcp_monitor(
-                key,
-                display_name,
-                controller,
-                port,
-                Duration::from_secs(DEFAULT_HEALTH_CHECK_INTERVAL_SECS),
-                Duration::from_secs(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS),
-                true,
-            ),
-            ReadinessRequirement::ProcessRunning => {}
+        if !matches!(requirement, ReadinessRequirement::ProcessRunning) {
+            self.spawn_readiness_monitor(key, display_name, controller, requirement, cwd);
         }
     }
 
@@ -422,6 +363,59 @@ impl HealthMonitor {
         });
     }
 
+    async fn publish_service_update_if_current(
+        &self,
+        key: &ServiceKey,
+        display_name: &str,
+        controller: ControllerIdentity,
+        mutate: impl FnOnce(&mut crate::manager::Service) -> bool,
+    ) {
+        let pending_update = {
+            let mut services = self.services.lock().await;
+            let Some(service) = services
+                .get_mut(key)
+                .filter(|service| Self::matches_controller(service, controller))
+            else {
+                return;
+            };
+            if !mutate(service) {
+                return;
+            }
+            let projection_generation =
+                crate::manager::ProcessManager::advance_service_projection(service);
+            let proxy_ports = *self.proxy_ports.lock().await;
+            let domain = self
+                .domain_index
+                .snapshot()
+                .domain_for_service(service.instance_id, display_name)
+                .map(ToString::to_string);
+            (
+                projection_generation,
+                crate::manager::ServiceStatusSnapshot::from_service(
+                    key,
+                    service,
+                    display_name.to_owned(),
+                    domain,
+                    proxy_ports,
+                    false,
+                ),
+            )
+        };
+
+        let (projection_generation, snapshot) = pending_update;
+        let status = crate::manager::ProcessManager::build_service_status(snapshot).await;
+
+        let services = self.services.lock().await;
+        if services.get(key).is_some_and(|service| {
+            Self::matches_controller(service, controller)
+                && service.projection_generation == projection_generation
+        }) {
+            let _ = self
+                .event_sender
+                .send(locald_core::ipc::Event::ServiceUpdate(Box::new(status)));
+        }
+    }
+
     async fn update_health(
         &self,
         key: &ServiceKey,
@@ -430,107 +424,24 @@ impl HealthMonitor {
         status: HealthStatus,
         source: HealthSource,
     ) {
-        let (changed, snapshot_info) = {
-            let mut services = self.services.lock().await;
-            if let Some(service) = services
-                .get_mut(key)
-                .filter(|service| Self::matches_controller(service, controller))
-                .filter(|service| service.health_status == HealthStatus::Starting)
+        self.publish_service_update_if_current(key, display_name, controller, |service| {
+            if service.health_status != HealthStatus::Starting
+                || (service.health_status == status && service.health_source == source)
             {
-                if service.health_status != status || service.health_source != source {
-                    info!(
-                        "Service {} health changed to {:?} (source: {:?})",
-                        display_name, status, source
-                    );
-                    service.health_status = status;
-                    service.health_source = source;
-                    if status == HealthStatus::Healthy {
-                        service.pending_port_guard = None;
-                    }
-                    let projection_generation =
-                        crate::manager::ProcessManager::advance_service_projection(service);
-
-                    let proxy_ports = { *self.proxy_ports.lock().await };
-
-                    let snapshot = match &service.runtime_state {
-                        crate::manager::ServiceRuntime::Controller(c) => {
-                            crate::manager::RuntimeSnapshot::Controller(c.clone())
-                        }
-                        crate::manager::ServiceRuntime::None => {
-                            crate::manager::RuntimeSnapshot::Static {
-                                is_running: false,
-                                pid: None,
-                                port: None,
-                            }
-                        }
-                    };
-
-                    (
-                        true,
-                        Some((
-                            projection_generation,
-                            self.domain_index
-                                .snapshot()
-                                .domain_for_service(service.instance_id, display_name)
-                                .map(ToString::to_string),
-                            Some(service.path.clone()),
-                            proxy_ports,
-                            snapshot,
-                            service.service_config.clone(),
-                            service.config.project.workspace.clone(),
-                            service.config.project.constellation.clone(),
-                            service.warnings.clone(),
-                        )),
-                    )
-                } else {
-                    (false, None)
-                }
-            } else {
-                (false, None)
+                return false;
             }
-        };
-
-        if changed {
-            if let Some((
-                projection_generation,
-                domain,
-                path,
-                proxy_ports,
-                snapshot,
-                service_config,
-                workspace,
-                constellation,
-                warnings,
-            )) = snapshot_info
-            {
-                let status = crate::manager::ProcessManager::build_service_status(
-                    key.instance(),
-                    key.name().as_str().to_owned(),
-                    display_name.to_string(),
-                    domain,
-                    path,
-                    proxy_ports,
-                    status,
-                    source,
-                    snapshot,
-                    Some(&service_config),
-                    workspace,
-                    constellation,
-                    warnings,
-                )
-                .await;
-
-                let services = self.services.lock().await;
-                if services.get(key).is_some_and(|service| {
-                    Self::matches_controller(service, controller)
-                        && service.projection_generation == projection_generation
-                }) {
-                    let _ = self
-                        .event_sender
-                        .send(locald_core::ipc::Event::ServiceUpdate(Box::new(status)));
-                }
+            info!(
+                "Service {} health changed to {:?} (source: {:?})",
+                display_name, status, source
+            );
+            service.health_status = status;
+            service.health_source = source;
+            if status == HealthStatus::Healthy {
+                service.pending_port_guard = None;
             }
-        }
+            true
+        })
+        .await;
     }
 
     async fn update_warnings(
@@ -540,275 +451,90 @@ impl HealthMonitor {
         controller: ControllerIdentity,
         warnings: Vec<String>,
     ) {
-        let (changed, snapshot_info) = {
-            let mut services = self.services.lock().await;
-            if let Some(service) = services
-                .get_mut(key)
-                .filter(|service| Self::matches_controller(service, controller))
-            {
-                if service.warnings == warnings {
-                    (false, None)
-                } else {
-                    info!("Service {} warnings changed: {:?}", display_name, warnings);
-                    service.warnings.clone_from(&warnings);
-                    let projection_generation =
-                        crate::manager::ProcessManager::advance_service_projection(service);
+        self.publish_service_update_if_current(key, display_name, controller, |service| {
+            if service.warnings == warnings {
+                return false;
+            }
+            info!("Service {} warnings changed: {:?}", display_name, warnings);
+            service.warnings = warnings;
+            true
+        })
+        .await;
+    }
 
-                    let proxy_ports = { *self.proxy_ports.lock().await };
-
-                    let snapshot = match &service.runtime_state {
-                        crate::manager::ServiceRuntime::Controller(c) => {
-                            crate::manager::RuntimeSnapshot::Controller(c.clone())
-                        }
-                        crate::manager::ServiceRuntime::None => {
-                            crate::manager::RuntimeSnapshot::Static {
-                                is_running: false,
-                                pid: None,
-                                port: None,
-                            }
-                        }
-                    };
-
-                    (
-                        true,
-                        Some((
-                            projection_generation,
-                            self.domain_index
-                                .snapshot()
-                                .domain_for_service(service.instance_id, display_name)
-                                .map(ToString::to_string),
-                            Some(service.path.clone()),
-                            proxy_ports,
-                            snapshot,
-                            service.service_config.clone(),
-                            service.config.project.workspace.clone(),
-                            service.config.project.constellation.clone(),
-                            service.warnings.clone(),
-                            service.health_status,
-                            service.health_source,
-                        )),
-                    )
-                }
-            } else {
-                (false, None)
+    fn spawn_readiness_monitor(
+        &self,
+        key: ServiceKey,
+        display_name: String,
+        controller: ControllerIdentity,
+        requirement: ReadinessRequirement,
+        cwd: Option<std::path::PathBuf>,
+    ) {
+        let interval = match &requirement {
+            ReadinessRequirement::ExplicitHttp { interval, .. }
+            | ReadinessRequirement::ExplicitTcp { interval, .. }
+            | ReadinessRequirement::ExplicitCommand { interval, .. } => *interval,
+            ReadinessRequirement::AssignedPortTcp { .. }
+            | ReadinessRequirement::ControllerAndAssignedPortTcp { .. }
+            | ReadinessRequirement::ProcessRunning => {
+                Duration::from_secs(DEFAULT_HEALTH_CHECK_INTERVAL_SECS)
             }
         };
-
-        if changed {
-            if let Some((
-                projection_generation,
-                domain,
-                path,
-                proxy_ports,
-                snapshot,
-                service_config,
-                workspace,
-                constellation,
-                warnings,
-                health_status,
-                health_source,
-            )) = snapshot_info
-            {
-                let status = crate::manager::ProcessManager::build_service_status(
-                    key.instance(),
-                    key.name().as_str().to_owned(),
-                    display_name.to_string(),
-                    domain,
-                    path,
-                    proxy_ports,
-                    health_status,
-                    health_source,
-                    snapshot,
-                    Some(&service_config),
-                    workspace,
-                    constellation,
-                    warnings,
-                )
-                .await;
-
-                let services = self.services.lock().await;
-                if services.get(key).is_some_and(|service| {
-                    Self::matches_controller(service, controller)
-                        && service.projection_generation == projection_generation
-                }) {
-                    let _ = self
-                        .event_sender
-                        .send(locald_core::ipc::Event::ServiceUpdate(Box::new(status)));
-                }
+        let timeout = match &requirement {
+            ReadinessRequirement::ExplicitHttp { timeout, .. }
+            | ReadinessRequirement::ExplicitTcp { timeout, .. }
+            | ReadinessRequirement::ExplicitCommand { timeout, .. } => *timeout,
+            ReadinessRequirement::AssignedPortTcp { .. }
+            | ReadinessRequirement::ControllerAndAssignedPortTcp { .. }
+            | ReadinessRequirement::ProcessRunning => {
+                Duration::from_secs(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS)
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_http_monitor(
-        &self,
-        key: ServiceKey,
-        display_name: String,
-        controller: ControllerIdentity,
-        port: u16,
-        path: String,
-        interval: Duration,
-        timeout: Duration,
-    ) {
-        let monitor = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-            loop {
-                {
-                    let services = monitor.services.lock().await;
-                    if let Some(service) = services
-                        .get(&key)
-                        .filter(|service| Self::matches_controller(service, controller))
-                    {
-                        if service.health_status != HealthStatus::Starting {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if locald_utils::probe::check_loopback_http(port, &path, timeout).await {
-                    monitor
-                        .update_health(
-                            &key,
-                            &display_name,
-                            controller,
-                            HealthStatus::Healthy,
-                            HealthSource::Http,
-                        )
-                        .await;
-                    break;
-                }
-                tokio::time::sleep(interval).await;
-            }
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_command_monitor(
-        &self,
-        key: ServiceKey,
-        display_name: String,
-        controller: ControllerIdentity,
-        command: String,
-        cwd: Option<std::path::PathBuf>,
-        interval: Duration,
-        timeout: Duration,
-    ) {
-        let monitor = self.clone();
-
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-            loop {
-                let env = {
-                    let services = monitor.services.lock().await;
-                    if let Some(service) = services
-                        .get(&key)
-                        .filter(|service| Self::matches_controller(service, controller))
-                    {
-                        if service.health_status != HealthStatus::Starting {
-                            break;
-                        }
-                        service.resolved_env.clone()
-                    } else {
-                        break;
-                    }
-                };
-
-                let success = locald_utils::probe::check_command_with_env(
-                    &command,
-                    cwd.as_deref(),
-                    &env,
-                    timeout,
-                )
-                .await;
-
-                if success {
-                    monitor
-                        .update_health(
-                            &key,
-                            &display_name,
-                            controller,
-                            HealthStatus::Healthy,
-                            HealthSource::Command,
-                        )
-                        .await;
-                    break;
-                }
-
-                tokio::time::sleep(interval).await;
-            }
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_tcp_monitor(
-        &self,
-        key: ServiceKey,
-        display_name: String,
-        controller: ControllerIdentity,
-        assigned_port: u16,
-        interval: Duration,
-        timeout: Duration,
-        require_controller_health: bool,
-    ) {
-        info!(
-            "Starting TCP monitor for {} on port {}",
-            display_name, assigned_port
+        };
+        let source = requirement.health_source();
+        let require_controller_health = matches!(
+            requirement,
+            ReadinessRequirement::ControllerAndAssignedPortTcp { .. }
         );
         let monitor = self.clone();
+
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
 
             loop {
-                {
+                let (env, controller_handle) = {
                     let services = monitor.services.lock().await;
-                    if let Some(service) = services
+                    let Some(service) = services
                         .get(&key)
                         .filter(|service| Self::matches_controller(service, controller))
-                    {
-                        if service.health_status != HealthStatus::Starting {
-                            info!(
-                                "Service {} readiness is terminal, stopping monitor",
-                                display_name
-                            );
-                            break;
-                        }
-                    } else {
-                        info!(
-                            "Service {} not found in services map, stopping monitor",
-                            display_name
-                        );
+                    else {
+                        break;
+                    };
+                    if service.health_status != HealthStatus::Starting {
                         break;
                     }
-                }
-
-                info!("About to probe {} on {}", display_name, assigned_port);
-                let result =
-                    locald_utils::probe::check_tcp(&format!("localhost:{assigned_port}"), timeout)
-                        .await;
-                info!(
-                    "Probing {} on {}... Success: {}",
-                    display_name, assigned_port, result
-                );
-
-                let controller_ready = if result && require_controller_health {
-                    let runtime = {
-                        let services = monitor.services.lock().await;
-                        services
-                            .get(&key)
-                            .filter(|service| Self::matches_controller(service, controller))
-                            .and_then(|service| match &service.runtime_state {
-                                crate::manager::ServiceRuntime::Controller(controller) => {
-                                    Some(controller.clone())
-                                }
-                                crate::manager::ServiceRuntime::None => None,
-                            })
+                    let env = if matches!(requirement, ReadinessRequirement::ExplicitCommand { .. })
+                    {
+                        service.resolved_env.clone()
+                    } else {
+                        HashMap::new()
                     };
-                    if let Some(runtime) = runtime {
-                        runtime.lock().await.read_state().await.health_status
+                    let handle = if require_controller_health {
+                        match &service.runtime_state {
+                            crate::manager::ServiceRuntime::Controller(handle) => {
+                                Some(handle.clone())
+                            }
+                            crate::manager::ServiceRuntime::None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (env, handle)
+                };
+
+                let probe_ok = requirement.probe_once(cwd.as_deref(), &env, timeout).await;
+                let controller_ready = if probe_ok && require_controller_health {
+                    if let Some(handle) = controller_handle {
+                        handle.lock().await.read_state().await.health_status
                             == HealthStatus::Healthy
                     } else {
                         false
@@ -817,14 +543,14 @@ impl HealthMonitor {
                     true
                 };
 
-                if result && controller_ready {
+                if probe_ok && controller_ready {
                     monitor
                         .update_health(
                             &key,
                             &display_name,
                             controller,
                             HealthStatus::Healthy,
-                            HealthSource::Tcp,
+                            source,
                         )
                         .await;
                     break;
@@ -1196,7 +922,6 @@ mod tests {
                 Some(port),
                 None,
                 None,
-                None,
             );
             let observed = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
@@ -1290,7 +1015,6 @@ mod tests {
             Some(assigned_port),
             Some(std::process::id()),
             None,
-            None,
         );
 
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1354,7 +1078,6 @@ mod tests {
             Some(assigned_port),
             None,
             None,
-            None,
         );
 
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1411,7 +1134,6 @@ mod tests {
                 timeout: Duration::from_millis(10),
             },
             Some(port),
-            None,
             None,
             None,
         );
@@ -1497,7 +1219,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -1580,7 +1301,6 @@ mod tests {
                 timeout: Duration::from_secs(1),
             },
             Some(port),
-            None,
             None,
             None,
         );
