@@ -25,7 +25,7 @@ use super::auth::{
     is_supported_vscode_extension_host, validate_agent_adapter_with, validate_editor_process_chain,
     validate_editor_session_with, validate_generic_ensure_demand,
 };
-use super::dispatch::{RetiredRequest, publisher_protocol_info_response, retired_request_error};
+use super::dispatch::publisher_protocol_info_response;
 use super::stream::{
     matches_service_filter, project_logs_resolution_error, read_request, subscribe_to_logs,
     write_ndjson_line,
@@ -335,18 +335,6 @@ fn log_service_filter_matches_exact_service_and_build_suffix() {
     assert!(matches_service_filter(Some("app:web"), "app:web:build"));
     assert!(!matches_service_filter(Some("app:web"), "app:web:worker"));
     assert!(!matches_service_filter(Some("app:web"), "app:api"));
-}
-
-#[test]
-fn retired_requests_return_clear_deprecation_errors() {
-    let response = retired_request_error(RetiredRequest::Start);
-    match response {
-        IpcResponse::Error(message) => {
-            assert!(message.contains("retired"));
-            assert!(message.contains("EnsureProject"));
-        }
-        other => panic!("expected Error response, got {other:?}"),
-    }
 }
 
 #[tokio::test]

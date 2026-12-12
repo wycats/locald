@@ -46,44 +46,6 @@ pub(super) async fn ensure_project_response(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum RetiredRequest {
-    Start,
-    RegistryPin,
-    RegistryUnpin,
-    ProjectAttach,
-    ProjectDetach,
-    ProjectForceStart,
-    ProjectForceStop,
-}
-
-pub(super) fn retired_request_error(retired: RetiredRequest) -> IpcResponse {
-    let message = match retired {
-        RetiredRequest::Start => {
-            "`start` has been retired; use `locald up` (EnsureProject) instead"
-        }
-        RetiredRequest::RegistryPin => {
-            "`registry pin` has been retired; use `locald pin` (SetAlwaysOn) instead"
-        }
-        RetiredRequest::RegistryUnpin => {
-            "`registry unpin` has been retired; use `locald unpin` (SetAlwaysOn) instead"
-        }
-        RetiredRequest::ProjectAttach => {
-            "`project attach` has been retired; use `locald up` (EnsureProject) or `locald project editor ensure` instead"
-        }
-        RetiredRequest::ProjectDetach => {
-            "`project detach` has been retired; use `locald stop` (PauseProject) or `locald project editor release` instead"
-        }
-        RetiredRequest::ProjectForceStart => {
-            "`project start` has been retired; use `locald up` (EnsureProject) instead"
-        }
-        RetiredRequest::ProjectForceStop => {
-            "`project stop` has been retired; use `locald stop` (PauseProject) instead"
-        }
-    };
-    IpcResponse::Error(message.to_owned())
-}
-
 fn ok_or_error(result: Result<()>) -> IpcResponse {
     map_or_error(result, |()| IpcResponse::Ok)
 }
@@ -350,17 +312,6 @@ pub(super) async fn handle_connection(
             manager.get_service_env(&name).await,
             IpcResponse::ServiceEnv,
         ),
-        IpcRequest::Start { .. } => retired_request_error(RetiredRequest::Start),
-        IpcRequest::RegistryPin { .. } => retired_request_error(RetiredRequest::RegistryPin),
-        IpcRequest::RegistryUnpin { .. } => retired_request_error(RetiredRequest::RegistryUnpin),
-        IpcRequest::ProjectAttach { .. } => retired_request_error(RetiredRequest::ProjectAttach),
-        IpcRequest::ProjectDetach { .. } => retired_request_error(RetiredRequest::ProjectDetach),
-        IpcRequest::ProjectForceStart { .. } => {
-            retired_request_error(RetiredRequest::ProjectForceStart)
-        }
-        IpcRequest::ProjectForceStop { .. } => {
-            retired_request_error(RetiredRequest::ProjectForceStop)
-        }
     };
 
     stream::write_json(&mut stream, &response).await

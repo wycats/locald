@@ -1,4 +1,3 @@
-use crate::attachments::AttachmentSource;
 use crate::availability::{AvailabilityReason, DemandKey, ProjectLifecycleState};
 use crate::config::{ServiceConfig, TypedServiceConfig};
 use crate::identity::ProjectInstanceId;
@@ -405,24 +404,6 @@ pub enum IpcRequest {
     ///
     /// **Response:** `IpcResponse::DaemonIdentity(DaemonIdentity)`
     GetDaemonIdentity,
-    /// Retired: start a project or service at the given path.
-    ///
-    /// Retained only so pre-v0.1.2 clients deserialize cleanly and receive a
-    /// deprecation error pointing to `EnsureProject`.
-    Start {
-        /// The path to the project root or configuration file.
-        project_path: PathBuf,
-        /// Enable verbose output for build steps.
-        #[serde(default)]
-        verbose: bool,
-        /// The invoking CLI's trusted host-process search path.
-        ///
-        /// The daemon accepts this value only after authenticating the local
-        /// IPC peer. Older clients omit it and cannot establish launch
-        /// context for host-process services.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        launch_path: Option<String>,
-    },
     /// Stop a service by name.
     ///
     /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
@@ -481,50 +462,10 @@ pub enum IpcRequest {
     ///
     /// **Response:** `IpcResponse::RegistryList(Vec<ProjectEntry>)`
     RegistryList,
-    /// Pin a project in the registry.
-    ///
-    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    RegistryPin {
-        /// The path to the project to pin.
-        project_path: PathBuf,
-    },
-    /// Unpin a project from the registry.
-    ///
-    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    RegistryUnpin {
-        /// The path to the project to unpin.
-        project_path: PathBuf,
-    },
     /// Forget missing catalog records while preserving project data.
     ///
     /// **Response:** `IpcResponse::RegistryCleaned(usize)`
     RegistryClean,
-    /// Register a project attachment.
-    ///
-    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    ProjectAttach {
-        /// The path to the project to attach.
-        project_path: PathBuf,
-        /// The source of the attachment.
-        source: AttachmentSource,
-        /// Whether this is a standalone attach rather than the prelude to an
-        /// older client's streamed Start request.
-        ///
-        /// This affects only generic CLI compatibility owners. Editor owners
-        /// always converge immediately. Older clients omit the field.
-        #[serde(default)]
-        standalone: bool,
-    },
-    /// Remove a project attachment.
-    ///
-    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    ProjectDetach {
-        /// The path to the project to detach.
-        project_path: PathBuf,
-        /// Optional attachment source filter.
-        #[serde(default)]
-        source: Option<AttachmentSource>,
-    },
     /// Get the status of a project.
     ///
     /// **Response:** `IpcResponse::ProjectStatus(ProjectStatusInfo)`
@@ -661,20 +602,6 @@ pub enum IpcRequest {
         /// The path to the project root or configuration file.
         project_path: PathBuf,
         enabled: bool,
-    },
-    /// Force-start services for a project.
-    ///
-    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    ProjectForceStart {
-        /// The path to the project to start.
-        project_path: PathBuf,
-    },
-    /// Force-stop services for a project.
-    ///
-    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    ProjectForceStop {
-        /// The path to the project to stop.
-        project_path: PathBuf,
     },
     /// Get the resolved environment variables for a service.
     ///
@@ -854,38 +781,10 @@ mod tests {
         AGENT_ADAPTER_PROTOCOL_VERSION, AgentConversationKey, AgentProjectRegistration,
         AgentProjectStatus, AgentServiceStatus, AgentWorkspaceContext,
     };
-    use crate::attachments::AttachmentSource;
     use crate::availability::{AvailabilityReason, DemandKey, ProjectLifecycleState};
     use crate::project::EditorSession;
     use crate::state::{HealthStatus, ServiceState};
     use std::path::PathBuf;
-
-    #[test]
-    fn legacy_project_attach_defaults_to_a_start_prelude() {
-        let mut encoded = serde_json::to_value(IpcRequest::ProjectAttach {
-            project_path: PathBuf::from("/project"),
-            source: AttachmentSource::CLI { pid: 42 },
-            standalone: true,
-        })
-        .expect("serialize project attachment");
-        encoded
-            .get_mut("ProjectAttach")
-            .and_then(serde_json::Value::as_object_mut)
-            .expect("project attachment payload")
-            .remove("standalone");
-
-        let decoded: IpcRequest =
-            serde_json::from_value(encoded).expect("deserialize legacy project attachment");
-
-        assert!(matches!(
-            decoded,
-            IpcRequest::ProjectAttach {
-                source: AttachmentSource::CLI { pid: 42 },
-                standalone: false,
-                ..
-            }
-        ));
-    }
 
     #[test]
     fn ensure_project_round_trips_ownerless_demand_and_sanitized_result() {
@@ -1167,22 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_start_and_ensure_requests_default_to_no_launch_context() {
-        let start: IpcRequest = serde_json::from_value(serde_json::json!({
-            "Start": {
-                "project_path": "/project",
-                "verbose": false
-            }
-        }))
-        .expect("deserialize legacy Start request");
-        assert!(matches!(
-            start,
-            IpcRequest::Start {
-                launch_path: None,
-                ..
-            }
-        ));
-
+    fn ensure_requests_default_to_no_launch_context() {
         let mut encoded = serde_json::to_value(IpcRequest::EnsureProject {
             project_path: PathBuf::from("/project"),
             demand: DemandKey::manual_cli(),

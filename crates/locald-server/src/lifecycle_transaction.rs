@@ -748,13 +748,6 @@ impl LifecycleJournal {
                 reason,
             }
         })?;
-        validate_embedded_catalog_agent_bindings(&value).map_err(|reason| {
-            LifecycleJournalError::InvalidData {
-                entity: "lifecycle transaction",
-                path: self.journal_path.clone(),
-                reason,
-            }
-        })?;
         let mut transaction: LifecycleTransaction =
             serde_json::from_value(value).map_err(|source| LifecycleJournalError::InvalidData {
                 entity: "lifecycle transaction",
@@ -1288,57 +1281,6 @@ fn normalize_embedded_catalog_source_version(value: &mut serde_json::Value) -> R
     Ok(())
 }
 
-fn validate_embedded_catalog_agent_bindings(value: &serde_json::Value) -> Result<(), String> {
-    let Some(catalog) = value.get("catalog").filter(|catalog| !catalog.is_null()) else {
-        return Ok(());
-    };
-    for image_name in ["base", "target"] {
-        let Some(image) = catalog.get(image_name) else {
-            continue;
-        };
-        let Some(version) = image.get("version").and_then(serde_json::Value::as_u64) else {
-            continue;
-        };
-        if version != u64::from(CATALOG_VERSION) {
-            return Err(format!(
-                "embedded catalog {image_name} at schema version {version} does not match {CATALOG_VERSION}"
-            ));
-        }
-        if image.get("agent_bindings").is_none() {
-            return Err(format!(
-                "embedded catalog {image_name} at schema version {version} is missing `agent_bindings`"
-            ));
-        }
-        if image.get("published_services").is_none() {
-            return Err(format!(
-                "embedded catalog {image_name} at schema version {version} is missing `published_services`"
-            ));
-        }
-        if image.get("retired_configuration_revisions").is_none() {
-            return Err(format!(
-                "embedded catalog {image_name} at schema version {version} is missing `retired_configuration_revisions`"
-            ));
-        }
-        let instances = image
-            .get("instances")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| {
-                format!("embedded catalog {image_name} is missing object `instances`")
-            })?;
-        if let Some(instance_id) = instances.iter().find_map(|(instance_id, record)| {
-            record
-                .get("configuration_revision")
-                .is_none()
-                .then_some(instance_id)
-        }) {
-            return Err(format!(
-                "embedded catalog {image_name} instance `{instance_id}` is missing `configuration_revision`"
-            ));
-        }
-    }
-    Ok(())
-}
-
 async fn write_atomic_bytes(
     path: &Path,
     content: &[u8],
@@ -1808,10 +1750,7 @@ mod tests {
         assert_eq!(before, after);
         assert!(matches!(
             error,
-            LifecycleJournalError::InvalidData { reason, .. }
-                if reason.contains("catalog target")
-                    && reason.contains("agent_bindings")
-                    && reason.contains(&CATALOG_VERSION.to_string())
+            LifecycleJournalError::InvalidData { reason, .. } if reason.contains("agent_bindings")
         ));
     }
 
