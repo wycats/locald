@@ -48,9 +48,7 @@ pub use installation::{
 pub use supervisor::{LeaseSnapshot, LeaseState};
 #[cfg(target_os = "linux")]
 pub use wake::{ExplicitSandboxWakeMonitor, NoHostSuspendWakeMonitor};
-pub use wake::{
-    InactiveWakeMonitor, SystemWakeMonitor, WakeError, WakeMonitor, WakeRegistration, WakeSink,
-};
+pub use wake::{SystemWakeMonitor, WakeError, WakeMonitor, WakeRegistration, WakeSink};
 
 pub use locald_utils::process_spawn::{ProcessSpawnBarrier, ProcessSpawnPermit};
 
