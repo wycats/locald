@@ -603,70 +603,17 @@ impl PublisherRuntime {
         existing_instance != requested_instance
     }
 
-    pub(super) async fn acquire(
+    pub(super) async fn with_mutation_guard<T, F>(
         &self,
-        handle: &publisher_protocol::AcquisitionAttemptHandle,
-        principal: &PublisherPrincipal,
-        acknowledged_origin: &publisher_protocol::SemanticOrigin,
-        capability: RetainedListenerCapability,
         check_available: impl FnOnce() -> Result<(), publisher_protocol::ProtocolError>,
-    ) -> Result<publisher_protocol::AcquireResult, publisher_protocol::ProtocolError> {
+        operation: impl FnOnce(PublisherAuthority) -> F,
+    ) -> Result<T, publisher_protocol::ProtocolError>
+    where
+        F: Future<Output = Result<T, publisher_protocol::ProtocolError>>,
+    {
         let _publication_guard = self.transition_lock.lock().await;
         check_available()?;
-        self.authority
-            .acquire(handle, principal, acknowledged_origin, capability)
-            .await
-    }
-
-    pub(super) async fn renew(
-        &self,
-        handle: &publisher_protocol::LeaseHandle,
-        principal: &PublisherPrincipal,
-        check_available: impl FnOnce() -> Result<(), publisher_protocol::ProtocolError>,
-    ) -> Result<publisher_protocol::RenewResult, publisher_protocol::ProtocolError> {
-        let _publication_guard = self.transition_lock.lock().await;
-        check_available()?;
-        self.authority.renew(handle, principal).await
-    }
-
-    pub(super) async fn begin_rebind(
-        &self,
-        handle: &publisher_protocol::LeaseHandle,
-        principal: &PublisherPrincipal,
-        expected_binding_revision: publisher_protocol::BindingRevision,
-        replacement: Option<&publisher_protocol::RebindAttemptHandle>,
-        check_available: impl FnOnce() -> Result<(), publisher_protocol::ProtocolError>,
-    ) -> Result<publisher_protocol::BeginRebindResult, publisher_protocol::ProtocolError> {
-        let _publication_guard = self.transition_lock.lock().await;
-        check_available()?;
-        self.authority
-            .begin_rebind(handle, principal, expected_binding_revision, replacement)
-            .await
-    }
-
-    pub(super) async fn rebind(
-        &self,
-        handle: &publisher_protocol::RebindAttemptHandle,
-        principal: &PublisherPrincipal,
-        acknowledged_origin: &publisher_protocol::SemanticOrigin,
-        capability: RetainedListenerCapability,
-        check_available: impl FnOnce() -> Result<(), publisher_protocol::ProtocolError>,
-    ) -> Result<publisher_protocol::RebindResult, publisher_protocol::ProtocolError> {
-        check_available()?;
-        self.authority
-            .rebind(handle, principal, acknowledged_origin, capability)
-            .await
-    }
-
-    pub(super) async fn release(
-        &self,
-        handle: &publisher_protocol::LeaseHandle,
-        principal: &PublisherPrincipal,
-        check_available: impl FnOnce() -> Result<(), publisher_protocol::ProtocolError>,
-    ) -> Result<publisher_protocol::ReleaseResult, publisher_protocol::ProtocolError> {
-        let _publication_guard = self.transition_lock.lock().await;
-        check_available()?;
-        self.authority.release(handle, principal).await
+        operation(self.authority.clone()).await
     }
 
     pub(super) fn published_state_guidance(
@@ -683,7 +630,7 @@ impl PublisherRuntime {
             ),
             PublicationState::EndpointUnhealthy => (
                 "The owning workflow is publishing this service, but its exact endpoint is unhealthy.",
-                Some("Inspect the owning workflow and its `/api/health` endpoint."),
+                Some("Inspect the owning workflow and its configured health endpoint."),
             ),
             PublicationState::Ready => (
                 "The owning workflow is publishing a healthy endpoint through this stable origin.",
@@ -1092,7 +1039,7 @@ impl ProcessManager {
                 publisher_cold_admission,
             )
             .await
-            .map_err(|error| Self::publisher_config_admission_error(&error))?,
+            .map_err(|error| PublisherRuntime::config_admission_error(&error))?,
         );
 
         // An exact authority join observes the owner's already-running
@@ -1114,21 +1061,18 @@ impl ProcessManager {
         }
 
         let revalidated = match self
-            .await_publisher_candidate_convergence(
-                Some(publisher_cold_admission),
-                &mut preparation,
-                async {
-                    #[cfg(test)]
-                    {
-                        self.wait_at_hook(HookPoint::PublisherPostAdmissionRevalidation)
-                            .await;
-                        self.test_hooks
-                            .inc(TestCounter::PublisherPostAdmissionRevalidation);
-                    }
-                    self.resolve_published_endpoint_project_instance(&project_locator)
-                        .await
-                },
-            )
+            .publisher
+            .await_candidate_convergence(Some(publisher_cold_admission), &mut preparation, async {
+                #[cfg(test)]
+                {
+                    self.wait_at_hook(HookPoint::PublisherPostAdmissionRevalidation)
+                        .await;
+                    self.test_hooks
+                        .inc(TestCounter::PublisherPostAdmissionRevalidation);
+                }
+                self.resolve_published_endpoint_project_instance(&project_locator)
+                    .await
+            })
             .await
         {
             Ok(Ok(revalidated)) => revalidated,
@@ -1138,20 +1082,16 @@ impl ProcessManager {
                     error.to_string(),
                     Some("resolve the project through locald again before retrying".to_owned()),
                 );
-                self.fail_publisher_candidate_with_protocol_error(
-                    &mut preparation,
-                    protocol_error.clone(),
-                )
-                .await;
+                self.publisher
+                    .fail_candidate_with_protocol_error(&mut preparation, protocol_error.clone())
+                    .await;
                 return Err(protocol_error);
             }
             Err(error) => {
-                let protocol_error = Self::publisher_config_admission_error(&error);
-                self.fail_publisher_candidate_with_protocol_error(
-                    &mut preparation,
-                    protocol_error.clone(),
-                )
-                .await;
+                let protocol_error = PublisherRuntime::config_admission_error(&error);
+                self.publisher
+                    .fail_candidate_with_protocol_error(&mut preparation, protocol_error.clone())
+                    .await;
                 return Err(protocol_error);
             }
         };
@@ -1161,35 +1101,31 @@ impl ProcessManager {
                 "the project identity changed while its published declaration was being admitted",
                 Some("resolve the project through locald again before retrying".to_owned()),
             );
-            self.fail_publisher_candidate_with_protocol_error(&mut preparation, error.clone())
+            self.publisher
+                .fail_candidate_with_protocol_error(&mut preparation, error.clone())
                 .await;
             return Err(error);
         }
 
         let _transition = match self
-            .await_publisher_candidate_convergence(
-                Some(publisher_cold_admission),
-                &mut preparation,
-                async {
-                    #[cfg(test)]
-                    {
-                        self.wait_at_hook(HookPoint::PublisherFinalTransition).await;
-                        self.test_hooks
-                            .inc(TestCounter::PublisherFinalTransitionWait);
-                    }
-                    self.publisher.transition_lock().lock().await
-                },
-            )
+            .publisher
+            .await_candidate_convergence(Some(publisher_cold_admission), &mut preparation, async {
+                #[cfg(test)]
+                {
+                    self.wait_at_hook(HookPoint::PublisherFinalTransition).await;
+                    self.test_hooks
+                        .inc(TestCounter::PublisherFinalTransitionWait);
+                }
+                self.publisher.transition_lock().lock().await
+            })
             .await
         {
             Ok(transition) => transition,
             Err(error) => {
-                let protocol_error = Self::publisher_config_admission_error(&error);
-                self.fail_publisher_candidate_with_protocol_error(
-                    &mut preparation,
-                    protocol_error.clone(),
-                )
-                .await;
+                let protocol_error = PublisherRuntime::config_admission_error(&error);
+                self.publisher
+                    .fail_candidate_with_protocol_error(&mut preparation, protocol_error.clone())
+                    .await;
                 return Err(protocol_error);
             }
         };
@@ -1203,83 +1139,6 @@ impl ProcessManager {
             .await
     }
 
-    pub(super) fn monitor_publisher_candidate_preparation(
-        &self,
-        key: ServiceKey,
-        operation_id: u64,
-        waiter: PublisherPreparationWaiter,
-    ) {
-        self.publisher
-            .monitor_candidate_preparation(key, operation_id, waiter);
-    }
-
-    pub(super) fn ensure_publisher_cold_admission_current(
-        &self,
-        admission: Option<PublisherColdAdmission<'_>>,
-    ) -> Result<()> {
-        self.publisher.ensure_cold_admission_current(admission)
-    }
-
-    pub(super) fn ensure_publisher_candidate_convergence_current(
-        &self,
-        admission: Option<PublisherColdAdmission<'_>>,
-        preparation: Option<&PublisherCandidateAcquisitionPreparation>,
-    ) -> Result<()> {
-        self.publisher
-            .ensure_candidate_convergence_current(admission, preparation)
-    }
-
-    pub(super) async fn await_publisher_cold_admission<T, F>(
-        &self,
-        admission: Option<PublisherColdAdmission<'_>>,
-        future: F,
-    ) -> Result<T>
-    where
-        F: Future<Output = T>,
-    {
-        self.publisher.await_cold_admission(admission, future).await
-    }
-
-    pub(super) async fn await_publisher_candidate_convergence<T, F>(
-        &self,
-        admission: Option<PublisherColdAdmission<'_>>,
-        preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
-        future: F,
-    ) -> Result<T>
-    where
-        F: Future<Output = T>,
-    {
-        self.publisher
-            .await_candidate_convergence(admission, preparation, future)
-            .await
-    }
-
-    pub(super) async fn fail_publisher_candidate_after_config_error(
-        &self,
-        preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
-        error: &anyhow::Error,
-    ) {
-        self.publisher
-            .fail_candidate_after_config_error(preparation, error)
-            .await;
-    }
-
-    pub(super) async fn fail_publisher_candidate_with_protocol_error(
-        &self,
-        preparation: &mut Option<PublisherCandidateAcquisitionPreparation>,
-        protocol_error: publisher_protocol::ProtocolError,
-    ) {
-        self.publisher
-            .fail_candidate_with_protocol_error(preparation, protocol_error)
-            .await;
-    }
-
-    pub(super) fn publisher_config_admission_error(
-        error: &anyhow::Error,
-    ) -> publisher_protocol::ProtocolError {
-        PublisherRuntime::config_admission_error(error)
-    }
-
     pub(crate) async fn acquire_published_endpoint(
         &self,
         handle: &publisher_protocol::AcquisitionAttemptHandle,
@@ -1288,9 +1147,14 @@ impl ProcessManager {
         capability: RetainedListenerCapability,
     ) -> Result<publisher_protocol::AcquireResult, publisher_protocol::ProtocolError> {
         self.publisher
-            .acquire(handle, principal, acknowledged_origin, capability, || {
-                self.ensure_publisher_mutation_available()
-            })
+            .with_mutation_guard(
+                || self.ensure_publisher_mutation_available(),
+                |authority| async move {
+                    authority
+                        .acquire(handle, principal, acknowledged_origin, capability)
+                        .await
+                },
+            )
             .await
     }
 
@@ -1300,9 +1164,10 @@ impl ProcessManager {
         principal: &PublisherPrincipal,
     ) -> Result<publisher_protocol::RenewResult, publisher_protocol::ProtocolError> {
         self.publisher
-            .renew(handle, principal, || {
-                self.ensure_publisher_mutation_available()
-            })
+            .with_mutation_guard(
+                || self.ensure_publisher_mutation_available(),
+                |authority| async move { authority.renew(handle, principal).await },
+            )
             .await
     }
 
@@ -1314,12 +1179,13 @@ impl ProcessManager {
         replacement: Option<&publisher_protocol::RebindAttemptHandle>,
     ) -> Result<publisher_protocol::BeginRebindResult, publisher_protocol::ProtocolError> {
         self.publisher
-            .begin_rebind(
-                handle,
-                principal,
-                expected_binding_revision,
-                replacement,
+            .with_mutation_guard(
                 || self.ensure_publisher_mutation_available(),
+                |authority| async move {
+                    authority
+                        .begin_rebind(handle, principal, expected_binding_revision, replacement)
+                        .await
+                },
             )
             .await
     }
@@ -1331,10 +1197,10 @@ impl ProcessManager {
         acknowledged_origin: &publisher_protocol::SemanticOrigin,
         capability: RetainedListenerCapability,
     ) -> Result<publisher_protocol::RebindResult, publisher_protocol::ProtocolError> {
+        self.ensure_publisher_mutation_available()?;
         self.publisher
-            .rebind(handle, principal, acknowledged_origin, capability, || {
-                self.ensure_publisher_mutation_available()
-            })
+            .authority()
+            .rebind(handle, principal, acknowledged_origin, capability)
             .await
     }
 
@@ -1344,9 +1210,10 @@ impl ProcessManager {
         principal: &PublisherPrincipal,
     ) -> Result<publisher_protocol::ReleaseResult, publisher_protocol::ProtocolError> {
         self.publisher
-            .release(handle, principal, || {
-                self.ensure_publisher_mutation_available()
-            })
+            .with_mutation_guard(
+                || self.ensure_publisher_mutation_available(),
+                |authority| async move { authority.release(handle, principal).await },
+            )
             .await
     }
 
@@ -1375,23 +1242,27 @@ impl ProcessManager {
         publisher_admission: PublisherColdAdmission<'_>,
     ) -> Result<PublisherCandidateAcquisitionPreparation> {
         let (project_path, transition_lock) = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 Some(publisher_admission),
                 self.transition_lock_for_path(project_locator),
             )
             .await?;
         let _transition_guard = self
-            .await_publisher_cold_admission(Some(publisher_admission), transition_lock.lock())
+            .publisher
+            .await_cold_admission(Some(publisher_admission), transition_lock.lock())
             .await?;
         let _runtime_projection_guard = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 Some(publisher_admission),
                 self.runtime_projection_lock.read(),
             )
             .await?;
 
         let resolution = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 Some(publisher_admission),
                 self.resolve_lifecycle_target(&project_path),
             )
