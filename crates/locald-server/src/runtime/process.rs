@@ -120,10 +120,6 @@ impl ProcessRuntime {
         }
     }
 
-    pub fn kill_pid(&self, pid: i32, signal: Signal) -> Result<()> {
-        locald_utils::process::kill_pid(pid, signal)
-    }
-
     fn validated_stale_pid(pid: u32) -> Result<i32> {
         anyhow::ensure!(pid > 1, "refusing to operate on reserved process ID {pid}");
         anyhow::ensure!(
@@ -472,6 +468,16 @@ impl ProcessRuntime {
         }
     }
 
+    fn pid_or_group_alive(target: i32, context_label: &str) -> Result<bool> {
+        match kill(Pid::from_raw(target), None) {
+            Ok(()) | Err(Errno::EPERM) => Ok(true),
+            Err(Errno::ESRCH) => Ok(false),
+            Err(error) => Err(anyhow::anyhow!(
+                "failed to inspect {context_label}: {error}"
+            )),
+        }
+    }
+
     /// Return whether a previously verified process or its owned group remains
     /// live. If the PID is reused while cleanup is in flight, fail closed.
     pub fn verified_stale_process_exists(&self, process: &VerifiedStaleProcess) -> Result<bool> {
@@ -481,29 +487,20 @@ impl ProcessRuntime {
         }
 
         let group_exists = if Self::can_signal_verified_group(process) {
-            match kill(Pid::from_raw(-process.identity.process_group_id), None) {
-                Ok(()) | Err(Errno::EPERM) => true,
-                Err(Errno::ESRCH) => false,
-                Err(error) => {
-                    return Err(anyhow::anyhow!(
-                        "failed to inspect verified stale process group {}: {error}",
-                        process.identity.process_group_id
-                    ));
-                }
-            }
+            Self::pid_or_group_alive(
+                -process.identity.process_group_id,
+                &format!(
+                    "verified stale process group {}",
+                    process.identity.process_group_id
+                ),
+            )?
         } else {
             false
         };
-        let process_exists = match kill(Pid::from_raw(process.pid), None) {
-            Ok(()) | Err(Errno::EPERM) => true,
-            Err(Errno::ESRCH) => false,
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "failed to inspect verified stale process {}: {error}",
-                    process.pid
-                ));
-            }
-        };
+        let process_exists = Self::pid_or_group_alive(
+            process.pid,
+            &format!("verified stale process {}", process.pid),
+        )?;
 
         let exists = group_exists || process_exists;
         if exists {
@@ -520,24 +517,10 @@ impl ProcessRuntime {
     /// Check a legacy bare PID without treating it as authorization to signal.
     pub fn unverified_stale_process_exists(&self, pid: u32) -> Result<bool> {
         let pid = Self::validated_stale_pid(pid)?;
-        let process_exists = match kill(Pid::from_raw(pid), None) {
-            Ok(()) | Err(Errno::EPERM) => true,
-            Err(Errno::ESRCH) => false,
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "failed to inspect unverified stale process {pid}: {error}"
-                ));
-            }
-        };
-        let group_exists = match kill(Pid::from_raw(-pid), None) {
-            Ok(()) | Err(Errno::EPERM) => true,
-            Err(Errno::ESRCH) => false,
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "failed to inspect unverified stale process group {pid}: {error}"
-                ));
-            }
-        };
+        let process_exists =
+            Self::pid_or_group_alive(pid, &format!("unverified stale process {pid}"))?;
+        let group_exists =
+            Self::pid_or_group_alive(-pid, &format!("unverified stale process group {pid}"))?;
         Ok(process_exists || group_exists)
     }
 
@@ -648,22 +631,12 @@ impl ProcessRuntime {
         })
     }
 
-    fn spawn_bundle_process(name: String, bundle_dir: &Path) -> Result<ProcessHandle> {
-        let container_id = format!("locald-{}", uuid::Uuid::new_v4());
-        let shim_path = ShimRuntime::find_shim()?;
-
-        info!("Spawning shim for {} (container {})", name, container_id);
-
+    fn spawn_pty_command(
+        name: String,
+        cmd: CommandBuilder,
+        container_id: String,
+    ) -> Result<ProcessHandle> {
         let pair = Self::create_pty()?;
-
-        let mut cmd = CommandBuilder::new(shim_path);
-        cmd.arg("bundle");
-        cmd.arg("run");
-        cmd.arg("--bundle");
-        cmd.arg(bundle_dir);
-        cmd.arg("--id");
-        cmd.arg(&container_id);
-
         // Finish every fallible PTY setup step before spawning. Once the OS
         // child exists, the returned handle can move directly into controller
         // ownership without another error path that could strand it.
@@ -686,10 +659,24 @@ impl ProcessRuntime {
             .context("Failed to spawn process")?;
         drop(spawn_permit);
         let (rx, pty_tx) = log_streamer.activate(reader);
+        Ok((child, pair.master, writer, container_id, rx, pty_tx))
+    }
 
-        let master = pair.master;
+    fn spawn_bundle_process(name: String, bundle_dir: &Path) -> Result<ProcessHandle> {
+        let container_id = format!("locald-{}", uuid::Uuid::new_v4());
+        let shim_path = ShimRuntime::find_shim()?;
 
-        Ok((child, master, writer, container_id, rx, pty_tx))
+        info!("Spawning shim for {} (container {})", name, container_id);
+
+        let mut cmd = CommandBuilder::new(shim_path);
+        cmd.arg("bundle");
+        cmd.arg("run");
+        cmd.arg("--bundle");
+        cmd.arg(bundle_dir);
+        cmd.arg("--id");
+        cmd.arg(&container_id);
+
+        Self::spawn_pty_command(name, cmd, container_id)
     }
 
     pub fn start_host_process(
@@ -701,8 +688,6 @@ impl ProcessRuntime {
         port: Option<u16>,
     ) -> Result<ProcessHandle> {
         info!("Starting host process for service {}", name);
-
-        let pair = Self::create_pty()?;
 
         // Use sh -c to allow shell expansion and features
         let mut cmd = CommandBuilder::new("sh");
@@ -722,34 +707,8 @@ impl ProcessRuntime {
             self.notify_socket_path.display().to_string(),
         );
 
-        // Prepare all fallible PTY I/O before the process exists. The caller
-        // can therefore adopt every successfully spawned child atomically.
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .context("Failed to clone PTY reader")?;
-        let writer = pair
-            .master
-            .take_writer()
-            .context("Failed to take PTY writer")?;
-        // Prepare the thread before spawning, but transfer the blocking PTY
-        // reader only after the child exists. Dropping an unactivated guard
-        // cancels and joins the waiting thread.
-        let log_streamer = Self::prepare_log_streamer(name)?;
-        let spawn_permit = locald_utils::process_spawn::ProcessSpawnBarrier::global().enter_spawn();
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .context("Failed to spawn process")?;
-        drop(spawn_permit);
-        let (rx, pty_tx) = log_streamer.activate(reader);
-
-        let master = pair.master;
-
-        // Generate a pseudo-container ID for tracking
         let container_id = format!("host-{}", uuid::Uuid::new_v4());
-
-        Ok((child, master, writer, container_id, rx, pty_tx))
+        Self::spawn_pty_command(name, cmd, container_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -948,55 +907,6 @@ impl ProcessRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn start_cnb_container(
-        &self,
-        name: String,
-        path: &Path,
-        command: Option<&String>,
-        env: &HashMap<String, String>,
-        port: Option<u16>,
-        verbose: bool,
-        event_tx: Option<mpsc::Sender<locald_core::ipc::BootEvent>>,
-    ) -> Result<ProcessHandle> {
-        #[allow(clippy::option_if_let_else)]
-        let log_callback = if let Some(tx) = event_tx {
-            let name = name.clone();
-            Some(std::sync::Arc::new(move |line: String| {
-                let tx = tx.clone();
-                let name = name.clone();
-                tokio::spawn(async move {
-                    let _ = tx
-                        .send(locald_core::ipc::BootEvent::Log {
-                            id: name,
-                            line,
-                            stream: locald_core::ipc::LogStream::Stdout,
-                        })
-                        .await;
-                });
-            })
-                as std::sync::Arc<dyn Fn(String) + Send + Sync>)
-        } else {
-            None
-        };
-
-        let bundle_dir = self
-            .prepare_cnb_container(
-                name.clone(),
-                path,
-                command,
-                env,
-                port,
-                verbose,
-                log_callback,
-                None,
-            )
-            .await?;
-
-        // 5. Run via Shim
-        Self::spawn_bundle_process(name, &bundle_dir)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub async fn prepare_container(
         &self,
         name: String,
@@ -1071,26 +981,6 @@ impl ProcessRuntime {
         tokio::fs::write(&config_path, json_str).await?;
 
         Ok(bundle_dir)
-    }
-
-    pub async fn start_container(
-        &self,
-        name: String,
-        image: String,
-        command: Option<String>,
-        env: &HashMap<String, String>,
-        port: Option<u16>,
-        path: &Path,
-    ) -> Result<ProcessHandle> {
-        let bundle_dir = self
-            .prepare_container(name.clone(), image, command, env, port, path, None)
-            .await?;
-        // 4. Run via Shim
-        Self::spawn_bundle_process(name, &bundle_dir)
-    }
-
-    pub async fn terminate_process(child: &mut Box<dyn Child + Send>, name: &str, signal: Signal) {
-        locald_utils::process::terminate_gracefully(child, name, signal).await;
     }
 }
 

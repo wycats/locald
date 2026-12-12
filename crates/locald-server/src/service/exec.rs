@@ -573,7 +573,9 @@ impl ServiceController for ExecController {
 
     async fn write_stdin(&self, data: &[u8]) -> Result<()> {
         if let Some(writer) = &self.pty_writer {
-            let mut writer = writer.lock().unwrap();
+            let mut writer = writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             writer.write_all(data)?;
         }
         Ok(())
@@ -581,7 +583,9 @@ impl ServiceController for ExecController {
 
     async fn resize_pty(&self, rows: u16, cols: u16) -> Result<()> {
         if let Some(master) = &self.pty_master {
-            let master = master.lock().unwrap();
+            let master = master
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             master.resize(PtySize {
                 rows,
                 cols,
@@ -674,7 +678,9 @@ impl ServiceController for ExecController {
     async fn metrics(&self) -> Result<Option<ServiceMetrics>> {
         let pid = match self.child.as_ref() {
             Some(child_mutex) => {
-                let guard = child_mutex.lock().unwrap();
+                let guard = child_mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.process_id()
             }
             None => return Ok(None),
@@ -684,7 +690,10 @@ impl ServiceController for ExecController {
             return Ok(None);
         };
 
-        let mut sys = self.system.lock().unwrap();
+        let mut sys = self
+            .system
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pid = Pid::from_u32(pid);
 
         sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);

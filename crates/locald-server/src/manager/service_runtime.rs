@@ -945,7 +945,10 @@ impl ProcessManager {
                 .await
                 .1
                 .context("locald's HTTPS proxy listener stopped before origin resolution")?;
-            return Ok(Self::agent_https_url(&domain, advertised_https_port));
+            return Ok(super::service_projection::format_https_domain_url(
+                &domain,
+                advertised_https_port,
+            ));
         }
 
         // Re-acquire lock to get port, or just get it all at once?
