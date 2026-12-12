@@ -254,9 +254,11 @@ impl ProcessManager {
         publisher_cold_admission: Option<PublisherColdAdmission<'_>>,
     ) -> Result<LoadedConfigForApply> {
         self.ensure_accepting_lifecycle_requests()?;
-        self.ensure_publisher_cold_admission_current(publisher_cold_admission)?;
+        self.publisher
+            .ensure_cold_admission_current(publisher_cold_admission)?;
         let discovery_before_config = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 publisher_cold_admission,
                 self.discover_config_project(path.clone()),
             )
@@ -285,16 +287,15 @@ impl ProcessManager {
             self.test_hooks.inc(TestCounter::PublisherPrevalidationWork);
         }
         let (mut config, dot_env_vars) = self
-            .await_publisher_cold_admission(
-                publisher_cold_admission,
-                self.load_managed_config(&path),
-            )
+            .publisher
+            .await_cold_admission(publisher_cold_admission, self.load_managed_config(&path))
             .await??;
 
         // Apply plugins to configuration
         // Plugin discovery and application failures are logged but do not fail startup
         // The returned guards keep plugin-allocated ports reserved until services bind
-        self.ensure_publisher_cold_admission_current(publisher_cold_admission)?;
+        self.publisher
+            .ensure_cold_admission_current(publisher_cold_admission)?;
         let mut plugin_port_guards =
             match plugins::apply_plugins_to_config(&mut config, &path, &self.port_allocator) {
                 Ok(guards) => guards,
@@ -303,7 +304,8 @@ impl ProcessManager {
                     Vec::new()
                 }
             };
-        self.ensure_publisher_cold_admission_current(publisher_cold_admission)?;
+        self.publisher
+            .ensure_cold_admission_current(publisher_cold_admission)?;
 
         // Release plugin guard listeners so services can bind to their allocated ports.
         // Guards still track ports as pending until they drop at end of scope.
@@ -331,7 +333,8 @@ impl ProcessManager {
                 })?;
         }
         let service_stop_suppressions = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 publisher_cold_admission,
                 self.availability.service_stop_suppressions().lock(),
             )
@@ -339,23 +342,22 @@ impl ProcessManager {
             .clone();
         let advertised_https_port = if config.services.values().any(ServiceConfig::is_published) {
             Some(
-                self.await_publisher_cold_admission(
-                    publisher_cold_admission,
-                    self.proxy_ports.lock(),
-                )
-                .await?
-                .1
-                .context("published services require an advertised HTTPS proxy listener")?,
+                self.publisher
+                    .await_cold_admission(publisher_cold_admission, self.proxy_ports.lock())
+                    .await?
+                    .1
+                    .context("published services require an advertised HTTPS proxy listener")?,
             )
         } else {
             None
         };
         #[cfg(test)]
-        self.await_publisher_cold_admission(
-            publisher_cold_admission,
-            self.wait_at_hook(HookPoint::ConfigPublication),
-        )
-        .await?;
+        self.publisher
+            .await_cold_admission(
+                publisher_cold_admission,
+                self.wait_at_hook(HookPoint::ConfigPublication),
+            )
+            .await?;
 
         Ok(LoadedConfigForApply {
             path,
@@ -398,7 +400,8 @@ impl ProcessManager {
         // not own the shared publication boundary; another project can finish
         // its configuration while this one is still being inspected.
         let discovery = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 publisher_cold_admission,
                 self.discover_config_project(path.clone()),
             )
@@ -412,10 +415,8 @@ impl ProcessManager {
             expected_instance.is_some_and(ConfigIdentityExpectation::is_initial);
         let is_linked_worktree = discovery.is_linked_worktree();
         let catalog_base = self
-            .await_publisher_cold_admission(
-                publisher_cold_admission,
-                self.publication.registry().lock(),
-            )
+            .publisher
+            .await_cold_admission(publisher_cold_admission, self.publication.registry().lock())
             .await?
             .clone();
         // Registration also checks historical locator conflicts. Keep its
@@ -427,7 +428,8 @@ impl ProcessManager {
             .filter(|expectation| expectation.requires_existing_catalog())
             .and_then(ConfigIdentityExpectation::expected_instance_id);
         let permit = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 publisher_cold_admission,
                 self.acquire_config_discovery_slot(),
             )
@@ -446,7 +448,8 @@ impl ProcessManager {
             Ok::<_, anyhow::Error>((candidate, instance_id))
         });
         let (mut candidate, instance_id) = self
-            .await_publisher_cold_admission(publisher_cold_admission, registration)
+            .publisher
+            .await_cold_admission(publisher_cold_admission, registration)
             .await???;
         let previous_published_projection =
             Self::admitted_published_service_projection(&catalog_base, instance_id);
@@ -488,7 +491,8 @@ impl ProcessManager {
             .map(|(service_name, _)| Self::service_key(instance_id, service_name.clone()))
             .collect::<HashSet<_>>();
         let trusted_launch_path = self
-            .await_publisher_cold_admission(
+            .publisher
+            .await_cold_admission(
                 publisher_cold_admission,
                 self.trusted_launch_path_if_present(instance_id),
             )
@@ -645,7 +649,7 @@ impl ProcessManager {
                 }
                 PublisherCandidateAcquisitionPreparation::Joined(waiter) => waiter.clone(),
             };
-            self.monitor_publisher_candidate_preparation(
+            self.publisher.monitor_candidate_preparation(
                 admission.key.clone(),
                 admission.operation_id,
                 waiter,
@@ -705,16 +709,15 @@ impl ProcessManager {
         let mut committed = match post_result {
             Ok(committed) => committed,
             Err(error) => {
-                self.fail_publisher_candidate_after_config_error(
-                    &mut publisher_preparation,
-                    &error,
-                )
-                .await;
+                self.publisher
+                    .fail_candidate_after_config_error(&mut publisher_preparation, &error)
+                    .await;
                 return Err(error);
             }
         };
         if let Err(error) = committed.commit_result {
-            self.fail_publisher_candidate_after_config_error(&mut publisher_preparation, &error)
+            self.publisher
+                .fail_candidate_after_config_error(&mut publisher_preparation, &error)
                 .await;
             return Err(error);
         }
@@ -767,12 +770,13 @@ impl ProcessManager {
 
         #[cfg(test)]
         if publisher_preparation.is_some() {
-            self.await_publisher_candidate_convergence(
-                publisher_cold_admission,
-                publisher_preparation,
-                self.wait_at_hook(HookPoint::PublisherCandidateConvergence),
-            )
-            .await?;
+            self.publisher
+                .await_candidate_convergence(
+                    publisher_cold_admission,
+                    publisher_preparation,
+                    self.wait_at_hook(HookPoint::PublisherCandidateConvergence),
+                )
+                .await?;
         }
         let candidate_domain_index = Arc::new(candidate.domain_index().clone());
 
@@ -780,12 +784,13 @@ impl ProcessManager {
         // watcher before source preparation can reject this transition.
         // Correcting a malformed or newly created nested source must be
         // enough to retry convergence without another locald.toml edit.
-        self.await_publisher_candidate_convergence(
-            publisher_cold_admission,
-            publisher_preparation,
-            self.update_generated_source_watches(instance_id, path, config),
-        )
-        .await?;
+        self.publisher
+            .await_candidate_convergence(
+                publisher_cold_admission,
+                publisher_preparation,
+                self.update_generated_source_watches(instance_id, path, config),
+            )
+            .await?;
 
         if start_services {
             // Explicit start must recover restored retained projections before
@@ -794,7 +799,7 @@ impl ProcessManager {
             // are returned to the deferred queue before checking admission again.
             self.retry_deferred_generated_file_cleanups_for_instance(instance_id)
                 .await;
-            self.ensure_publisher_candidate_convergence_current(
+            self.publisher.ensure_candidate_convergence_current(
                 publisher_cold_admission,
                 publisher_preparation.as_ref(),
             )?;
@@ -813,7 +818,7 @@ impl ProcessManager {
                 .get(&key)
                 .and_then(|service| service.generated_files.clone());
             if let Some(prepared_files) = self
-                .await_publisher_candidate_convergence(
+                .publisher.await_candidate_convergence(
                     publisher_cold_admission,
                     publisher_preparation,
                     async {
@@ -847,7 +852,7 @@ impl ProcessManager {
             reusable_service_envs,
             stopped_service_projections,
             prepared_generated_files: planned_generated_files,
-        } = Box::pin(self.await_publisher_candidate_convergence(
+        } = Box::pin(self.publisher.await_candidate_convergence(
             publisher_cold_admission,
             publisher_preparation,
             self.prepublication_stop_plan(
@@ -873,15 +878,16 @@ impl ProcessManager {
         if start_services
             && expected_instance.is_some_and(ConfigIdentityExpectation::requires_existing_catalog)
         {
-            self.await_publisher_candidate_convergence(
-                publisher_cold_admission,
-                publisher_preparation,
-                self.availability_authorizes_start(instance_id),
-            )
-            .await??;
+            self.publisher
+                .await_candidate_convergence(
+                    publisher_cold_admission,
+                    publisher_preparation,
+                    self.availability_authorizes_start(instance_id),
+                )
+                .await??;
         }
         for key in &removed_service_names {
-            self.ensure_publisher_candidate_convergence_current(
+            self.publisher.ensure_candidate_convergence_current(
                 publisher_cold_admission,
                 publisher_preparation.as_ref(),
             )?;
@@ -890,13 +896,13 @@ impl ProcessManager {
                 key.display_name(&config.project.name)
             );
             self.stop_service_instance_locked(key).await?;
-            self.ensure_publisher_candidate_convergence_current(
+            self.publisher.ensure_candidate_convergence_current(
                 publisher_cold_admission,
                 publisher_preparation.as_ref(),
             )?;
         }
         for key in &restart_service_names {
-            self.ensure_publisher_candidate_convergence_current(
+            self.publisher.ensure_candidate_convergence_current(
                 publisher_cold_admission,
                 publisher_preparation.as_ref(),
             )?;
@@ -905,7 +911,7 @@ impl ProcessManager {
                 key.display_name(&config.project.name)
             );
             self.stop_service_instance_locked(key).await?;
-            self.ensure_publisher_candidate_convergence_current(
+            self.publisher.ensure_candidate_convergence_current(
                 publisher_cold_admission,
                 publisher_preparation.as_ref(),
             )?;
@@ -915,7 +921,8 @@ impl ProcessManager {
         // the checkout before entering the global transaction, then apply
         // this project's prepared change to the current complete catalog.
         let final_discovery = self
-            .await_publisher_candidate_convergence(
+            .publisher
+            .await_candidate_convergence(
                 publisher_cold_admission,
                 publisher_preparation,
                 self.discover_config_project(path.clone()),
@@ -938,7 +945,8 @@ impl ProcessManager {
             let advertised_https_port = *advertised_https_port;
             let preserve_configuration_projection = *preserve_configuration_projection;
             let permit = self
-                .await_publisher_candidate_convergence(
+                .publisher
+                .await_candidate_convergence(
                     publisher_cold_admission,
                     publisher_preparation,
                     self.acquire_config_discovery_slot(),
@@ -960,14 +968,16 @@ impl ProcessManager {
                 )
             });
             let rebased = self
-                .await_publisher_candidate_convergence(
+                .publisher
+                .await_candidate_convergence(
                     publisher_cold_admission,
                     publisher_preparation,
                     rebase,
                 )
                 .await???;
             let guard = self
-                .await_publisher_candidate_convergence(
+                .publisher
+                .await_candidate_convergence(
                     publisher_cold_admission,
                     publisher_preparation,
                     self.publication.lock(),
@@ -1066,7 +1076,8 @@ impl ProcessManager {
                 catalog_target: candidate,
             };
             let transaction = self
-                .await_publisher_candidate_convergence(
+                .publisher
+                .await_candidate_convergence(
                     publisher_cold_admission,
                     publisher_preparation,
                     self.prepare_project_lifecycle_transaction(
@@ -1075,7 +1086,7 @@ impl ProcessManager {
                     ),
                 )
                 .await??;
-            self.ensure_publisher_candidate_convergence_current(
+            self.publisher.ensure_candidate_convergence_current(
                 publisher_cold_admission,
                 publisher_preparation.as_ref(),
             )?;
@@ -1091,7 +1102,7 @@ impl ProcessManager {
                 .await
                 .into_parts())
         } else {
-            self.ensure_publisher_candidate_convergence_current(
+            self.publisher.ensure_candidate_convergence_current(
                 publisher_cold_admission,
                 publisher_preparation.as_ref(),
             )?;

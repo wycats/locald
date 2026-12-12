@@ -193,7 +193,7 @@ fn publisher_config_admission_maps_only_cross_instance_domain_conflicts() {
     };
     let error = anyhow::Error::new(conflict.clone())
         .context("failed to build the candidate domain projection");
-    let mapped = ProcessManager::publisher_config_admission_error(&error);
+    let mapped = PublisherRuntime::config_admission_error(&error);
     assert_eq!(
         mapped.code(),
         publisher_protocol::StableErrorCode::DomainConflict
@@ -225,11 +225,11 @@ fn publisher_config_admission_maps_only_cross_instance_domain_conflicts() {
         requested,
     });
     assert_eq!(
-        ProcessManager::publisher_config_admission_error(&same_instance).code(),
+        PublisherRuntime::config_admission_error(&same_instance).code(),
         publisher_protocol::StableErrorCode::Internal
     );
     assert_eq!(
-        ProcessManager::publisher_config_admission_error(&same_instance).retry(),
+        PublisherRuntime::config_admission_error(&same_instance).retry(),
         publisher_protocol::RetryClass::AfterExternalChange
     );
 }
@@ -238,7 +238,7 @@ fn publisher_config_admission_maps_only_cross_instance_domain_conflicts() {
 fn publisher_config_admission_untyped_fallback_is_retryable_internal() {
     let error = anyhow::anyhow!("unexpected cold-admission invariant")
         .context("publisher config application failed");
-    let mapped = ProcessManager::publisher_config_admission_error(&error);
+    let mapped = PublisherRuntime::config_admission_error(&error);
     assert_eq!(mapped.code(), publisher_protocol::StableErrorCode::Internal);
     assert_eq!(
         mapped.retry(),
@@ -253,7 +253,7 @@ fn publisher_config_admission_preserves_hosts_sync_failure_through_rollback_cont
         .context(CompleteHostSetSyncFailure)
         .context("failed to apply the candidate complete hosts projection")
         .context("rollback also required recovery");
-    let mapped = ProcessManager::publisher_config_admission_error(&error);
+    let mapped = PublisherRuntime::config_admission_error(&error);
     assert_eq!(
         mapped.code(),
         publisher_protocol::StableErrorCode::HostsSyncFailed
