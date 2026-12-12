@@ -874,24 +874,13 @@ impl Control {
     pub fn handle(&self) -> Handle {
         self.handle.clone()
     }
-    /// Preserve the launch lease across daemon exec; endpoint itself closes.
-    ///
-    /// Nothing answers for the daemon from the exec until the new image binds
-    /// control, and a supervised launch parts from its supervisor. Prefer
-    /// [`Self::exec_environment`], which leaves no such gap.
-    ///
-    /// # Errors
-    /// Returns ownership, transport, or operating-system errors; never assumes absence on failure.
-    pub fn prepare_exec(&self) -> Result<RawFd> {
-        self.lease.prepare_exec()
-    }
     /// Preserve the launch across daemon exec, giving it back to its
     /// supervisor until the new image takes control.
     ///
     /// Returns the private environment markers the new image must be given.
     /// Call only after this daemon's services have stopped: from here until the
     /// new image binds control, the supervisor answers for the launch and a
-    /// Stop terminates this process outright. Unlike [`Self::prepare_exec`],
+    /// Stop terminates this process outright. Unlike raw lease inheritance,
     /// this leaves no part of the restart without an owner that can stop it.
     ///
     /// # Errors
