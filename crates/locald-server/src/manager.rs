@@ -9,6 +9,7 @@ mod drafts;
 mod lifecycle_transactions;
 mod log_hub;
 mod project_commands;
+mod project_projection;
 mod project_verification;
 mod publisher_runtime;
 mod runtime_recovery;

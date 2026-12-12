@@ -18,6 +18,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use tracing::warn;
 
+pub(super) fn format_https_domain_url(domain: &str, advertised_https_port: u16) -> String {
+    format_routed_domain_url(domain, (None, Some(advertised_https_port)))
+}
+
 pub(super) fn format_routed_domain_url(
     domain: &str,
     proxy_ports: (Option<u16>, Option<u16>),

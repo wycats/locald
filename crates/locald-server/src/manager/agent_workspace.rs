@@ -1,6 +1,6 @@
 use super::ProcessManager;
 use super::availability_runtime::AvailabilityRuntimeIdentity;
-use super::service_projection::format_routed_domain_url;
+use super::service_projection::format_https_domain_url;
 use crate::agent_context::resolve_agent_workspace;
 use anyhow::{Context, Result};
 use locald_core::registry::Registry;
@@ -476,7 +476,7 @@ impl ProcessManager {
                             })
                             .and_then(|domain| {
                                 advertised_https_port
-                                    .map(|port| Self::agent_https_url(&domain, port))
+                                    .map(|port| format_https_domain_url(&domain, port))
                             })
                     };
                     if let Some(url) = &url {
@@ -519,10 +519,6 @@ impl ProcessManager {
         }
         availability
     }
-
-    pub(super) fn agent_https_url(domain: &str, advertised_https_port: u16) -> String {
-        format_routed_domain_url(domain, (None, Some(advertised_https_port)))
-    }
 }
 
 #[cfg(test)]
@@ -539,7 +535,7 @@ mod tests {
             port in 1u16..=65535,
         ) {
             let domain = format!("{label}.localhost");
-            let url = ProcessManager::agent_https_url(&domain, port);
+            let url = format_https_domain_url(&domain, port);
             if port == 443 {
                 prop_assert_eq!(url, format!("https://{domain}"));
             } else {
