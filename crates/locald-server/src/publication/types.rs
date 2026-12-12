@@ -3,8 +3,6 @@ use locald_core::{
     PublishedHttpHealthPolicy, PublishedServiceDeclaration, SemanticOrigin, ServiceKey,
 };
 use locald_publisher_client::{SuspendAwareClock, SystemSuspendAwareClock};
-#[cfg(target_os = "linux")]
-use locald_publisher_client::{WakeError, WakeMonitor, WakeRegistration, WakeSink};
 use locald_publisher_protocol as protocol;
 use rand::{RngCore as _, rngs::OsRng};
 use std::collections::{BTreeMap, BTreeSet};

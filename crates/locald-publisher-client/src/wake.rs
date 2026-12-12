@@ -97,10 +97,13 @@ pub struct ExplicitSandboxWakeMonitor {
 
 #[cfg(target_os = "linux")]
 impl ExplicitSandboxWakeMonitor {
+    /// Construct a sandbox wake monitor backed by [`NoHostSuspendWakeMonitor`]
+    /// when `primary` reports that host wake observation is unavailable.
     pub fn new(primary: Arc<dyn WakeMonitor>) -> Self {
         Self::with_fallback(primary, Arc::new(NoHostSuspendWakeMonitor))
     }
 
+    /// Construct a sandbox wake monitor with a custom fallback observer.
     pub fn with_fallback(primary: Arc<dyn WakeMonitor>, fallback: Arc<dyn WakeMonitor>) -> Self {
         Self { primary, fallback }
     }
