@@ -7,6 +7,14 @@ use axum::{
 use locald_core::ipc::{PublicationState, PublicationStatus};
 use locald_core::{ProjectAvailabilityStatus, ProjectLifecycleState};
 
+pub(super) const INTERSTITIAL_HEADER: &str = "x-locald-interstitial";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LoadingPhase {
+    Building,
+    Starting,
+}
+
 pub(super) fn error_response(status: StatusCode, message: impl std::fmt::Display) -> Response {
     let escaped_message = escape_html(&message.to_string());
     let html = format!(
@@ -86,7 +94,11 @@ pub(super) fn error_response(status: StatusCode, message: impl std::fmt::Display
 
     (
         status,
-        [(hyper::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            ("content-type", "text/html; charset=utf-8"),
+            ("cache-control", "no-store"),
+            (INTERSTITIAL_HEADER, "error"),
+        ],
         html,
     )
         .into_response()
@@ -431,7 +443,11 @@ pub(super) fn unavailable_project_response(
 
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        [("content-type", "text/html; charset=utf-8")],
+        [
+            ("content-type", "text/html; charset=utf-8"),
+            ("cache-control", "no-store"),
+            (INTERSTITIAL_HEADER, "unavailable"),
+        ],
         html,
     )
         .into_response()
@@ -464,8 +480,8 @@ fn inline_script_json_string(value: &str) -> String {
 #[cfg(test)]
 mod inline_script_tests {
     use super::{
-        StatusCode, error_response, inline_script_json_string, loading_response,
-        render_template_once,
+        INTERSTITIAL_HEADER, LoadingPhase, StatusCode, error_response, inline_script_json_string,
+        loading_response, render_template_once,
     };
 
     #[test]
@@ -494,6 +510,12 @@ mod inline_script_tests {
     #[tokio::test]
     async fn error_response_escapes_html_message() {
         let resp = error_response(StatusCode::BAD_GATEWAY, "<script>alert(1)</script>");
+        assert_eq!(
+            resp.headers()
+                .get(INTERSTITIAL_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("error")
+        );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("read body");
@@ -503,16 +525,44 @@ mod inline_script_tests {
     }
 
     #[tokio::test]
-    async fn loading_response_escapes_service_name_in_html_and_script() {
+    async fn loading_response_is_offline_safe_escaped_and_503() {
         let evil = "app</script><img src=x onerror=alert(1)>";
-        let resp = loading_response(evil);
+        let resp = loading_response("evil.localhost", evil, LoadingPhase::Starting);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(INTERSTITIAL_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("loading")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("read body");
         let html = String::from_utf8(body.to_vec()).expect("utf8");
         assert!(!html.contains(evil));
+        assert!(!html.contains("cdn.jsdelivr.net"));
+        assert!(!html.contains("/api/logs"));
         assert!(html.contains("Starting app&lt;/script&gt;&lt;img"));
-        assert!(html.contains(r#"const serviceName = "app<\/script><img"#));
+        assert!(html.contains("Waiting for first response"));
+        assert!(html.contains("https://locald.localhost"));
+    }
+
+    #[tokio::test]
+    async fn loading_response_distinguishes_building_phase() {
+        let resp = loading_response("app.localhost", "app:web", LoadingPhase::Building);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let html = String::from_utf8(body.to_vec()).expect("utf8");
+        assert!(html.contains("Building app:web..."));
+        assert!(html.contains("Open the locald dashboard to follow live build logs."));
     }
 }
 
@@ -531,159 +581,163 @@ fn escape_html(input: &str) -> String {
     escaped
 }
 
-pub(super) fn loading_response(service_name: &str) -> Response {
+pub(super) fn loading_response(host: &str, service_name: &str, phase: LoadingPhase) -> Response {
+    let escaped_host = escape_html(host);
     let escaped_service_name = escape_html(service_name);
-    let script_service_name = inline_script_json_string(service_name);
+    let (title, heading, message, log_hint) = match phase {
+        LoadingPhase::Building => (
+            format!("Building {escaped_service_name}..."),
+            format!("Building {escaped_service_name}..."),
+            "locald is building this service before routing traffic to it.",
+            "Open the locald dashboard to follow live build logs.",
+        ),
+        LoadingPhase::Starting => (
+            format!("Starting {escaped_service_name}..."),
+            format!("Starting {escaped_service_name}..."),
+            "Waiting for first response from the upstream service.",
+            "Open the locald dashboard to inspect service status and logs.",
+        ),
+    };
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Building {escaped_service_name}...</title>
-    <script src="https://cdn.jsdelivr.net/npm/ansi_up@5.0.1/ansi_up.min.js"></script>
+    <title>{title}</title>
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background-color: #09090b; /* Zinc 950 */
-            color: #e4e4e7; /* Zinc 200 */
+            background-color: #0b0b0f;
+            color: #e4e4e7;
             display: flex;
-            flex-direction: column;
             justify-content: center;
             align-items: center;
             height: 100vh;
             margin: 0;
-            overflow: hidden;
         }}
         .container {{
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            width: 100%;
-            max-width: 800px;
+            background: #111827;
             padding: 2rem;
+            border-radius: 12px;
+            border: 1px solid #1f2937;
+            max-width: 560px;
+            width: 90%;
+        }}
+        .header {{
+            display: flex;
+            align-items: center;
+            gap: 0.875rem;
+            margin-bottom: 0.75rem;
         }}
         .spinner {{
-            border: 3px solid #27272a; /* Zinc 800 */
-            border-top: 3px solid #3b82f6; /* Blue 500 */
+            border: 3px solid #27272a;
+            border-top: 3px solid #3b82f6;
             border-radius: 50%;
-            width: 32px;
-            height: 32px;
+            width: 22px;
+            height: 22px;
+            flex-shrink: 0;
             animation: spin 1s linear infinite;
-            margin-bottom: 1.5rem;
         }}
         @keyframes spin {{
             0% {{ transform: rotate(0deg); }}
             100% {{ transform: rotate(360deg); }}
         }}
         h1 {{
-            font-size: 1.25rem;
-            font-weight: 600;
-            margin: 0 0 0.5rem 0;
-            color: #f4f4f5; /* Zinc 100 */
+            margin: 0;
+            font-size: 1.35rem;
+            color: #f4f4f5;
         }}
         p {{
-            color: #a1a1aa; /* Zinc 400 */
-            font-size: 0.875rem;
-            margin: 0 0 2rem 0;
+            margin: 0 0 0.85rem;
+            line-height: 1.5;
+            color: #d4d4d8;
         }}
-        .terminal {{
-            background-color: #18181b; /* Zinc 900 */
-            border: 1px solid #27272a; /* Zinc 800 */
+        .hint {{
+            font-size: 0.9rem;
+            color: #a1a1aa;
+        }}
+        .actions {{
+            display: flex;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            margin-top: 1.25rem;
+        }}
+        .btn {{
+            display: inline-block;
+            background-color: #2563eb;
+            color: white;
+            padding: 0.6rem 1.1rem;
             border-radius: 8px;
-            width: 100%;
-            height: 400px;
-            padding: 1rem;
-            font-family: "Menlo", "Monaco", "Courier New", monospace;
-            font-size: 0.8rem;
-            line-height: 1.4;
-            overflow-y: auto;
-            white-space: pre-wrap;
-            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+            text-decoration: none;
+            font-weight: 600;
+            border: none;
+            cursor: pointer;
         }}
-        .terminal::-webkit-scrollbar {{
-            width: 8px;
+        .btn.secondary {{
+            background-color: #1f2937;
+            color: #e4e4e7;
         }}
-        .terminal::-webkit-scrollbar-track {{
-            background: #18181b;
-        }}
-        .terminal::-webkit-scrollbar-thumb {{
-            background: #3f3f46;
-            border-radius: 4px;
-        }}
-        .terminal::-webkit-scrollbar-thumb:hover {{
-            background: #52525b;
+        code {{
+            background: #0f172a;
+            padding: 0.15rem 0.35rem;
+            border-radius: 6px;
+            color: #93c5fd;
         }}
     </style>
 </head>
 <body>
     <div class="container">
-        <div class="spinner"></div>
-        <h1>Starting {escaped_service_name}...</h1>
-        <p>Waiting for first response</p>
-        <div id="terminal" class="terminal"></div>
+        <div class="header">
+            <div class="spinner" aria-hidden="true"></div>
+            <h1>{heading}</h1>
+        </div>
+        <p>{message}</p>
+        <p class="hint">Domain: <code>{escaped_host}</code> &middot; <span id="elapsed">Waiting 0s</span></p>
+        <p class="hint">{log_hint}</p>
+        <div class="actions">
+            <a class="btn" href="https://locald.localhost" target="_blank" rel="noopener">Open Dashboard</a>
+            <button class="btn secondary" type="button" onclick="window.location.reload()">Retry Now</button>
+        </div>
     </div>
     <script>
-        const serviceName = {script_service_name};
-        const terminal = document.getElementById('terminal');
-        const ansi_up = new AnsiUp();
+        const startedAt = Date.now();
+        const elapsedEl = document.getElementById('elapsed');
+        const elapsedTimer = setInterval(() => {{
+            const seconds = Math.floor((Date.now() - startedAt) / 1000);
+            if (elapsedEl) {{
+                elapsedEl.textContent = `Waiting ${{seconds}}s`;
+            }}
+        }}, 1000);
 
-        // 1. Poll for readiness
         function poll() {{
             fetch(window.location.href, {{
                 headers: {{ 'X-Locald-Passthrough': 'true' }},
                 redirect: 'manual'
-            }}).then(() => {{
-                window.location.reload();
+            }}).then((res) => {{
+                if (res.type === 'opaqueredirect' || !res.headers.has('{INTERSTITIAL_HEADER}')) {{
+                    clearInterval(elapsedTimer);
+                    window.location.reload();
+                    return;
+                }}
+                setTimeout(poll, 1000);
             }}).catch(() => {{
                 setTimeout(poll, 1000);
             }});
         }}
         poll();
-
-        // 2. Stream logs
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        // We assume the API is available on the same host/port as the proxy for now,
-        // or we need to know where locald is listening.
-        // Since this page is served BY locald proxy, window.location.host points to the proxy.
-        // The proxy forwards /api requests to the API router.
-        // So wss://<host>/api/logs should work.
-        const wsUrl = `${{protocol}}//${{window.location.host}}/api/logs`;
-        
-        const ws = new WebSocket(wsUrl);
-        
-        ws.onmessage = (event) => {{
-            try {{
-                const entry = JSON.parse(event.data);
-                if (entry.service === serviceName) {{
-                    const html = ansi_up.ansi_to_html(entry.message);
-                    const line = document.createElement('div');
-                    line.innerHTML = html;
-                    terminal.appendChild(line);
-                    terminal.scrollTop = terminal.scrollHeight;
-                }}
-            }} catch (e) {{
-                console.error('Failed to parse log entry', e);
-            }}
-        }};
-
-        ws.onopen = () => {{
-            console.log('Connected to log stream');
-        }};
-        
-        ws.onerror = (e) => {{
-            console.error('WebSocket error', e);
-        }};
     </script>
 </body>
 </html>"#
     );
 
     (
-        StatusCode::OK,
+        StatusCode::SERVICE_UNAVAILABLE,
         [
-            (hyper::header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (hyper::header::CACHE_CONTROL, "no-store"),
+            ("content-type", "text/html; charset=utf-8"),
+            ("cache-control", "no-store"),
+            ("retry-after", "1"),
+            (INTERSTITIAL_HEADER, "loading"),
         ],
         html,
     )
