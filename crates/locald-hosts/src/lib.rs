@@ -1282,7 +1282,6 @@ fn normalized_file_flags(flags: Option<u32>) -> Result<Option<u32>, ReplaceHosts
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn copy_platform_metadata(
-    _source: &std::fs::File,
     destination: &std::fs::File,
     file_flags: Option<u32>,
     access_control_list: Option<&[u8]>,
@@ -1302,7 +1301,6 @@ fn copy_platform_metadata(
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn copy_platform_metadata(
-    _source: &std::fs::File,
     destination: &std::fs::File,
     file_flags: Option<u32>,
     _access_control_list: Option<&[u8]>,
@@ -1319,7 +1317,6 @@ fn copy_platform_metadata(
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn copy_platform_metadata(
-    _source: &std::fs::File,
     _destination: &std::fs::File,
     _file_flags: Option<u32>,
     _access_control_list: Option<&[u8]>,
@@ -1334,7 +1331,6 @@ fn copy_preserved_metadata(
 ) -> std::io::Result<()> {
     replace_extended_attributes(destination, &source.extended_attributes)?;
     copy_platform_metadata(
-        &source.file,
         destination,
         source.file_flags,
         source.access_control_list.as_deref(),

@@ -257,7 +257,7 @@ fn probe_with(
         })?;
         let system_member = system_contains(&certificates, pem.contents())?;
         let export = crate::startup::measure("trust.admin_policy_input", || {
-            crate::cert::TemporarySecurityFile::new("trust-settings", b"")
+            TemporarySecurityFile::new("trust-settings", b"")
         })?;
         let mut command = security();
         command
@@ -303,12 +303,8 @@ fn verify_https_pems(
     runner: &impl SecurityRunner,
 ) -> Result<()> {
     let (leaf, ca) = crate::startup::measure("trust.temporary_inputs", || {
-        let leaf = crate::cert::TemporarySecurityFile::new_for_owner(
-            "ssl-trust-leaf",
-            leaf.as_bytes(),
-            owner,
-        )?;
-        let ca = crate::cert::TemporarySecurityFile::new_for_owner("ssl-trust-root", ca, owner)?;
+        let leaf = TemporarySecurityFile::new_for_owner("ssl-trust-leaf", leaf.as_bytes(), owner)?;
+        let ca = TemporarySecurityFile::new_for_owner("ssl-trust-root", ca, owner)?;
         Ok::<_, anyhow::Error>((leaf, ca))
     })?;
     let mut command = security();
@@ -472,6 +468,55 @@ fn install(certificate: &Path) -> Result<()> {
         "trust authorization",
     )?;
     Ok(())
+}
+
+struct TemporarySecurityFile {
+    path: std::path::PathBuf,
+}
+
+impl TemporarySecurityFile {
+    #[allow(clippy::disallowed_methods)]
+    fn new(label: &str, bytes: &[u8]) -> anyhow::Result<Self> {
+        Self::new_for_owner(label, bytes, None)
+    }
+
+    fn new_for_owner(label: &str, bytes: &[u8], owner: Option<(u32, u32)>) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let temporary = Self {
+            path: std::path::Path::new("/private/tmp").join(format!(
+                "locald-{label}-{}.pem",
+                uuid::Uuid::new_v4().simple()
+            )),
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary.path)
+            .with_context(|| format!("Failed to create {}", temporary.path.display()))?;
+        file.write_all(bytes)?;
+        if let Some((uid, gid)) = owner {
+            nix::unistd::fchown(
+                &file,
+                Some(nix::unistd::Uid::from_raw(uid)),
+                Some(nix::unistd::Gid::from_raw(gid)),
+            )?;
+        }
+        Ok(temporary)
+    }
+}
+
+impl Drop for TemporarySecurityFile {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%error, path = %self.path.display(), "failed to remove Security.framework input");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1059,5 +1104,14 @@ mod tests {
         .unwrap();
         assert_eq!(repairs.get(), 1);
         assert_eq!(fixture.calls.get(), 2);
+    }
+
+    #[test]
+    fn temporary_security_file_creates_private_file_and_cleans_up_on_drop() {
+        let temp = TemporarySecurityFile::new("unit-test", b"pem-bytes").unwrap();
+        let path = temp.path.clone();
+        assert_eq!(std::fs::read(&path).unwrap(), b"pem-bytes");
+        drop(temp);
+        assert!(!path.exists());
     }
 }

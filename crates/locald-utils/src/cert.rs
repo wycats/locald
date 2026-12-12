@@ -904,58 +904,6 @@ fn open_regular_file_no_follow(path: &Path, maximum_bytes: u64) -> Result<File> 
     Ok(file)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) struct TemporarySecurityFile {
-    pub(crate) path: PathBuf,
-}
-
-#[cfg(target_os = "macos")]
-impl TemporarySecurityFile {
-    #[allow(clippy::disallowed_methods)]
-    pub(crate) fn new(label: &str, bytes: &[u8]) -> Result<Self> {
-        Self::new_for_owner(label, bytes, None)
-    }
-
-    pub(crate) fn new_for_owner(
-        label: &str,
-        bytes: &[u8],
-        owner: Option<(u32, u32)>,
-    ) -> Result<Self> {
-        let temporary = Self {
-            path: Path::new("/private/tmp").join(format!(
-                "locald-{label}-{}.pem",
-                uuid::Uuid::new_v4().simple()
-            )),
-        };
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary.path)
-            .with_context(|| format!("Failed to create {}", temporary.path.display()))?;
-        file.write_all(bytes)?;
-        if let Some((uid, gid)) = owner {
-            nix::unistd::fchown(
-                &file,
-                Some(nix::unistd::Uid::from_raw(uid)),
-                Some(nix::unistd::Gid::from_raw(gid)),
-            )?;
-        }
-        Ok(temporary)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for TemporarySecurityFile {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            debug!(%error, path = %self.path.display(), "failed to remove Security.framework input");
-        }
-    }
-}
-
 /// Returns the platform-appropriate data directory for locald.
 ///
 /// On macOS: `~/Library/Application Support/locald/`

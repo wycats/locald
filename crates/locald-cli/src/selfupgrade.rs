@@ -107,8 +107,6 @@ struct UpgradePreflight {
     was_running: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     had_setup: bool,
-    #[allow(dead_code)]
-    rollback_controller: Option<PathBuf>,
 }
 
 trait UpgradePlatform {
@@ -248,26 +246,12 @@ impl UpgradePlatform for MacosUpgradePlatform {
         Ok(())
     }
 
-    fn preflight(&self, current_exe: &Path, work_dir: &Path) -> Result<UpgradePreflight> {
+    fn preflight(&self, _current_exe: &Path, _work_dir: &Path) -> Result<UpgradePreflight> {
         let uid = nix::unistd::geteuid().as_raw();
         let home = home::home_dir().context("Failed to determine user home directory")?;
         let was_running = is_daemon_running()?;
         let had_setup = crate::macos::paths::launch_agent_plist_path(&home).exists()
             || Path::new(locald_helper_protocol::HELPER_PATH).exists();
-
-        let rollback_controller = if current_exe.is_file() {
-            let controller = work_dir.join("rollback-controller");
-            std::fs::copy(current_exe, &controller).with_context(|| {
-                format!(
-                    "Failed to copy rollback controller from {}",
-                    current_exe.display()
-                )
-            })?;
-            set_executable_mode(&controller)?;
-            Some(controller)
-        } else {
-            None
-        };
 
         println!("Checking administrator credentials before stopping running services...");
         let status = Command::new("/usr/bin/sudo")
@@ -284,7 +268,6 @@ impl UpgradePlatform for MacosUpgradePlatform {
             home,
             was_running,
             had_setup,
-            rollback_controller,
         })
     }
 
@@ -1140,7 +1123,6 @@ mod tests {
                 home: work_dir.to_path_buf(),
                 was_running: true,
                 had_setup: true,
-                rollback_controller: Some(work_dir.join("rollback-controller")),
             })
         }
 

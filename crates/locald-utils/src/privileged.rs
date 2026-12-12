@@ -161,16 +161,6 @@ impl AcquireConfig<'_> {
             expected_shim_bytes: None,
         }
     }
-
-    /// Create a config that only uses the setuid shim.
-    #[must_use]
-    pub const fn setuid_only() -> Self {
-        Self {
-            verbose: false,
-            expected_shim_version: None,
-            expected_shim_bytes: None,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -179,16 +169,9 @@ pub struct NotReady {
     pub report: DoctorReport,
 }
 
-/// The mode by which privileged operations are performed.
-#[derive(Debug)]
-pub enum PrivilegeMode {
-    /// Use the setuid shim binary directly (host environment).
-    Setuid(PathBuf),
-}
-
 #[derive(Debug)]
 pub struct Privileged {
-    mode: PrivilegeMode,
+    shim_path: PathBuf,
     report: DoctorReport,
 }
 
@@ -247,10 +230,7 @@ impl Privileged {
             .or_else(|| shim::find().ok().flatten())
             .unwrap_or_else(|| PathBuf::from("locald-shim"));
 
-        Ok(Self {
-            mode: PrivilegeMode::Setuid(shim_path),
-            report,
-        })
+        Ok(Self { shim_path, report })
     }
 
     /// Acquire a capability for privileged effects (non-Linux fallback).
@@ -288,10 +268,7 @@ impl Privileged {
             .flatten()
             .unwrap_or_else(|| PathBuf::from("locald-shim"));
 
-        Ok(Self {
-            mode: PrivilegeMode::Setuid(shim_path),
-            report,
-        })
+        Ok(Self { shim_path, report })
     }
 
     #[must_use]
@@ -299,23 +276,15 @@ impl Privileged {
         &self.report
     }
 
-    /// Get the privilege mode being used.
-    #[must_use]
-    pub const fn mode(&self) -> &PrivilegeMode {
-        &self.mode
-    }
-
     /// Create a tokio Command for the shim.
     pub fn tokio_command(&self) -> tokio::process::Command {
-        let PrivilegeMode::Setuid(path) = &self.mode;
-        shim::tokio_command(path)
+        shim::tokio_command(&self.shim_path)
     }
 
     /// Create a std Command for the shim.
     pub fn command(&self) -> std::process::Command {
-        let PrivilegeMode::Setuid(path) = &self.mode;
         #[allow(clippy::disallowed_methods)]
-        let mut cmd = std::process::Command::new(path);
+        let mut cmd = std::process::Command::new(&self.shim_path);
         cmd.env_remove("LD_LIBRARY_PATH");
         cmd
     }
