@@ -182,8 +182,6 @@ pub(super) fn authenticate_peer_uid(_stream: &UnixStream) -> Result<u32, Backend
     ))
 }
 
-/// Result of exactly one publisher-socket request/response connection.
-#[derive(Clone, PartialEq, Eq)]
 #[cfg(target_os = "linux")]
 pub(super) fn create_nonblocking_unix_socket_before(
     _deadline: Instant,
