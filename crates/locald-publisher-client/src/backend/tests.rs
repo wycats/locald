@@ -6,7 +6,9 @@
     reason = "backend unit tests assert OS socket behavior directly"
 )]
 
-use super::transport::{publisher_receive_failure, receive_publisher_chunk_with_barrier};
+use super::transport::publisher_receive_failure;
+#[cfg(target_os = "macos")]
+use super::transport::receive_publisher_chunk_with_barrier;
 use super::unix_io::create_nonblocking_unix_socket_before;
 #[cfg(target_os = "macos")]
 use super::unix_io::{

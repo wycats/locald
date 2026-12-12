@@ -24,6 +24,8 @@ use crate::backend::{
     AuthenticatedValue, BackendError, BackendErrorKind, TransportFailure, TransportReply,
 };
 use crate::installation::SandboxPublisherContext;
+#[cfg(target_os = "linux")]
+use crate::wake::InactiveWakeMonitor;
 use crate::wake::{WakeError, WakeRegistration, WakeSink};
 use std::net::TcpListener;
 
