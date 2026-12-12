@@ -5,12 +5,10 @@
 
 #![allow(clippy::redundant_pub_crate)] // Explicitly mark the crate-internal journal surface.
 
-use anyhow::{Context, Result};
-use locald_core::attachments::{AttachmentStore, AttachmentStoreSnapshot};
 use locald_core::catalog::CATALOG_VERSION;
 use locald_core::storage::atomic::{self, AtomicWriteError};
 use locald_core::{PreparedAvailabilityBatch, ProjectCatalog};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,16 +18,12 @@ use tokio::fs;
 use uuid::Uuid;
 
 pub(crate) const LIFECYCLE_TRANSACTION_VERSION: u32 = 1;
-pub(crate) const V1_MIGRATION_MARKER_VERSION: u32 = 1;
 
 const JOURNAL_FILE: &str = "lifecycle-transaction.json";
-const MIGRATION_MARKER_FILE: &str = "v1-migration-complete.json";
-const V1_BACKUP_DIRECTORY: &str = "v1-backups";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LifecycleTransactionKind {
-    LegacyV1Migration,
     LifecycleMutation,
 }
 
@@ -39,7 +33,6 @@ pub(crate) enum LifecycleTransactionPhase {
     Prepared,
     CatalogPublished,
     AvailabilityPublished,
-    CompatibilityPublished,
     Complete,
 }
 
@@ -49,8 +42,7 @@ impl LifecycleTransactionPhase {
         match self {
             Self::Prepared => Some(Self::CatalogPublished),
             Self::CatalogPublished => Some(Self::AvailabilityPublished),
-            Self::AvailabilityPublished => Some(Self::CompatibilityPublished),
-            Self::CompatibilityPublished => Some(Self::Complete),
+            Self::AvailabilityPublished => Some(Self::Complete),
             Self::Complete => None,
         }
     }
@@ -62,15 +54,7 @@ impl LifecycleTransactionPhase {
 
     #[must_use]
     pub(crate) const fn requires_availability_targets(self) -> bool {
-        matches!(
-            self,
-            Self::AvailabilityPublished | Self::CompatibilityPublished | Self::Complete
-        )
-    }
-
-    #[must_use]
-    pub(crate) const fn requires_compatibility_target(self) -> bool {
-        matches!(self, Self::CompatibilityPublished | Self::Complete)
+        matches!(self, Self::AvailabilityPublished | Self::Complete)
     }
 }
 
@@ -131,33 +115,6 @@ impl CatalogTransactionImages {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct AttachmentTransactionImages {
-    base: AttachmentStoreSnapshot,
-    target: AttachmentStoreSnapshot,
-}
-
-impl AttachmentTransactionImages {
-    #[must_use]
-    pub(crate) const fn new(
-        base: AttachmentStoreSnapshot,
-        target: AttachmentStoreSnapshot,
-    ) -> Self {
-        Self { base, target }
-    }
-
-    #[must_use]
-    pub(crate) const fn base(&self) -> &AttachmentStoreSnapshot {
-        &self.base
-    }
-
-    #[must_use]
-    pub(crate) const fn target(&self) -> &AttachmentStoreSnapshot {
-        &self.target
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct LifecycleTransaction {
     version: u32,
     id: Uuid,
@@ -166,8 +123,6 @@ pub(crate) struct LifecycleTransaction {
     phase: LifecycleTransactionPhase,
     catalog: Option<CatalogTransactionImages>,
     availability: Vec<PreparedAvailabilityBatch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    attachments: Option<AttachmentTransactionImages>,
 }
 
 impl LifecycleTransaction {
@@ -176,7 +131,6 @@ impl LifecycleTransaction {
         effective_at: SystemTime,
         catalog: Option<CatalogTransactionImages>,
         availability: Vec<PreparedAvailabilityBatch>,
-        attachments: Option<AttachmentTransactionImages>,
     ) -> Result<Self, LifecycleJournalError> {
         let transaction = Self {
             version: LIFECYCLE_TRANSACTION_VERSION,
@@ -186,7 +140,6 @@ impl LifecycleTransaction {
             phase: LifecycleTransactionPhase::Prepared,
             catalog,
             availability,
-            attachments,
         };
         transaction.validate()?;
         Ok(transaction)
@@ -203,11 +156,6 @@ impl LifecycleTransaction {
     }
 
     #[must_use]
-    pub(crate) const fn kind(&self) -> LifecycleTransactionKind {
-        self.kind
-    }
-
-    #[must_use]
     pub(crate) const fn phase(&self) -> LifecycleTransactionPhase {
         self.phase
     }
@@ -220,11 +168,6 @@ impl LifecycleTransaction {
     #[must_use]
     pub(crate) fn availability(&self) -> &[PreparedAvailabilityBatch] {
         &self.availability
-    }
-
-    #[must_use]
-    pub(crate) const fn attachments(&self) -> Option<&AttachmentTransactionImages> {
-        self.attachments.as_ref()
     }
 
     pub(crate) fn normalize_catalog_storage_path(&mut self, storage_path: &Path) {
@@ -308,114 +251,7 @@ impl LifecycleTransaction {
                 });
             }
         }
-        if self.kind == LifecycleTransactionKind::LegacyV1Migration {
-            let catalog =
-                self.catalog
-                    .as_ref()
-                    .ok_or_else(|| LifecycleJournalError::InvalidPlan {
-                        reason: "legacy v1 migration requires exact catalog images".to_owned(),
-                    })?;
-            if self.attachments.is_none() {
-                return Err(LifecycleJournalError::InvalidPlan {
-                    reason: "legacy v1 migration requires exact attachment images".to_owned(),
-                });
-            }
-            let catalog_instances = catalog
-                .target
-                .instances
-                .keys()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            if availability_instances != catalog_instances {
-                return Err(LifecycleJournalError::InvalidPlan {
-                    reason: format!(
-                        "legacy v1 migration availability owners do not exactly match its {} catalog instances",
-                        catalog_instances.len()
-                    ),
-                });
-            }
-        }
-        // The base is exact legacy evidence. Older files can contain an
-        // embedded attachment path that differs from its map key; migration
-        // must be able to journal that state before normalizing the target.
-        if let Some(attachments) = &self.attachments {
-            validate_attachment_snapshot(attachments.target(), "target")?;
-            if let Some(catalog) = &self.catalog {
-                validate_attachment_authority(attachments.target(), &catalog.target, "target")?;
-            }
-        }
         Ok(())
-    }
-}
-
-pub(crate) fn validate_attachment_authority(
-    snapshot: &AttachmentStoreSnapshot,
-    catalog: &ProjectCatalog,
-    image: &'static str,
-) -> Result<(), LifecycleJournalError> {
-    validate_attachment_snapshot(snapshot, image)?;
-    for (project_path, instance_id) in &snapshot.instance_owners {
-        if !catalog.instances.contains_key(instance_id) {
-            return Err(LifecycleJournalError::InvalidPlan {
-                reason: format!(
-                    "attachment {image} path `{}` is owned by uncatalogued project instance {instance_id}",
-                    project_path.display()
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_attachment_snapshot(
-    snapshot: &AttachmentStoreSnapshot,
-    image: &'static str,
-) -> Result<(), LifecycleJournalError> {
-    snapshot
-        .validate_exact()
-        .map_err(|error| LifecycleJournalError::InvalidPlan {
-            reason: format!("attachment {image} image is invalid: {error}"),
-        })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum LegacyV1File {
-    Catalog,
-    Registry,
-    Attachments,
-    RuntimeState,
-}
-
-impl LegacyV1File {
-    const fn file_name(self) -> &'static str {
-        match self {
-            Self::Catalog => "catalog.json",
-            Self::Registry => "registry.json",
-            Self::Attachments => "attachments.json",
-            Self::RuntimeState => "state.json",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct V1MigrationMarker {
-    version: u32,
-    transaction_id: Uuid,
-    completed_at: SystemTime,
-}
-
-impl V1MigrationMarker {
-    #[must_use]
-    pub(crate) const fn transaction_id(&self) -> Uuid {
-        self.transaction_id
-    }
-
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn completed_at(&self) -> SystemTime {
-        self.completed_at
     }
 }
 
@@ -435,19 +271,6 @@ pub(crate) enum JournalAdvanceDisposition {
 pub(crate) enum JournalClearDisposition {
     Cleared,
     AlreadyClear,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MigrationMarkerDisposition {
-    Created,
-    AlreadyCreated,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum V1BackupDisposition {
-    Created,
-    AlreadyCreated,
-    SourceMissing,
 }
 
 #[derive(Debug, Error)]
@@ -474,8 +297,6 @@ pub(crate) enum LifecycleJournalError {
     },
     #[error("invalid lifecycle transaction plan: {reason}")]
     InvalidPlan { reason: String },
-    #[error("invalid lifecycle recovery state: {reason}")]
-    InvalidRecoveryState { reason: String },
     #[error("lifecycle journal `{path}` already contains transaction {existing}")]
     ActiveTransaction { path: PathBuf, existing: Uuid },
     #[error("lifecycle journal `{path}` does not exist")]
@@ -498,17 +319,6 @@ pub(crate) enum LifecycleJournalError {
         transaction_id: Uuid,
         phase: LifecycleTransactionPhase,
     },
-    #[error("v1 backup `{path}` already exists with different raw content")]
-    BackupConflict { path: PathBuf },
-    #[error(
-        "legacy v1 source `{source_path}` is missing while its exact backup `{backup_path}` already exists"
-    )]
-    BackupSourceMissing {
-        source_path: PathBuf,
-        backup_path: PathBuf,
-    },
-    #[error("v1 migration marker already belongs to transaction {existing}")]
-    MigrationMarkerConflict { existing: Uuid },
     #[error("{operation} published `{path}`, but its parent-directory sync failed: {reason}")]
     PublishedNotDurable {
         operation: &'static str,
@@ -520,14 +330,11 @@ pub(crate) enum LifecycleJournalError {
 #[derive(Debug, Clone)]
 pub(crate) struct LifecycleJournal {
     journal_path: PathBuf,
-    migration_marker_path: PathBuf,
-    backup_directory: PathBuf,
 }
 
 #[derive(Debug)]
 pub(crate) struct LifecycleRecoveryPreflight {
     transaction: Option<LifecycleTransaction>,
-    marker: Option<V1MigrationMarker>,
 }
 
 impl LifecycleRecoveryPreflight {
@@ -536,182 +343,16 @@ impl LifecycleRecoveryPreflight {
         self.transaction.as_ref()
     }
 
-    /// Return the exact catalog base recorded by a cold v1 migration that has
-    /// not published its catalog yet.
-    ///
-    /// Startup uses this image when no catalog file exists so journal replay
-    /// compares against the same generated identities that were prepared,
-    /// rather than rediscovering legacy paths into a different catalog image.
-    #[must_use]
-    pub(crate) fn prepared_legacy_catalog_base(
-        &self,
-        storage_path: &Path,
-    ) -> Option<ProjectCatalog> {
-        if self.marker.is_some() {
-            return None;
-        }
-        let mut catalog = self
-            .transaction
-            .as_ref()
-            .filter(|transaction| {
-                transaction.kind() == LifecycleTransactionKind::LegacyV1Migration
-                    && transaction.phase() == LifecycleTransactionPhase::Prepared
-            })
-            .and_then(LifecycleTransaction::catalog)
-            .map(CatalogTransactionImages::base)
-            .cloned()?;
-        catalog.set_storage_path(storage_path.to_path_buf());
-        Some(catalog)
-    }
-
     #[must_use]
     pub(crate) const fn has_v2_authority(&self) -> bool {
-        self.marker.is_some()
-            || match &self.transaction {
-                Some(transaction) => transaction.phase().requires_catalog_target(),
-                None => false,
-            }
-    }
-
-    #[must_use]
-    pub(crate) fn needs_legacy_attachments(&self) -> bool {
-        self.marker.is_none()
-            || self
-                .transaction
-                .as_ref()
-                .is_some_and(|transaction| transaction.attachments().is_some())
-    }
-
-    #[must_use]
-    pub(crate) fn requires_exact_attachment_authority(&self) -> bool {
-        self.marker.is_some()
-            || self.transaction.as_ref().is_some_and(|transaction| {
-                transaction.kind() == LifecycleTransactionKind::LifecycleMutation
-                    || transaction.phase().requires_compatibility_target()
-            })
-    }
-
-    /// Return the exact compatibility images that bound permissive v1 loading
-    /// before a legacy migration publishes its compatibility target.
-    #[must_use]
-    pub(crate) fn pending_legacy_attachment_images(&self) -> Option<&AttachmentTransactionImages> {
-        if self.marker.is_some() {
-            return None;
+        match &self.transaction {
+            Some(transaction) => transaction.phase().requires_catalog_target(),
+            None => false,
         }
+    }
+
+    pub(crate) fn into_transaction(self) -> Option<LifecycleTransaction> {
         self.transaction
-            .as_ref()
-            .filter(|transaction| {
-                transaction.kind() == LifecycleTransactionKind::LegacyV1Migration
-                    && !transaction.phase().requires_compatibility_target()
-            })
-            .and_then(LifecycleTransaction::attachments)
-    }
-
-    pub(crate) fn into_parts(self) -> (Option<LifecycleTransaction>, Option<V1MigrationMarker>) {
-        (self.transaction, self.marker)
-    }
-}
-
-/// Load the legacy `attachments.json` compatibility store for one-time `v0.1.0`
-/// migration or in-flight `v0.1.1` journal replay. Steady-state boots where
-/// `preflight.needs_legacy_attachments()` is `false` never call this.
-pub(crate) async fn load_attachment_store_for_lifecycle_recovery(
-    store: &mut AttachmentStore,
-    preflight: &LifecycleRecoveryPreflight,
-) -> Result<()> {
-    if let Some(images) = preflight.pending_legacy_attachment_images() {
-        let exact_error = match store
-            .load_exact_transaction_image(images.base(), images.target())
-            .await
-        {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
-        };
-
-        let compatibility_path = store.storage_path();
-        let legacy_input = if crate::path_entry_exists(compatibility_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to inspect lifecycle compatibility state `{}` after exact v2 parsing failed",
-                    compatibility_path.display()
-                )
-            })?
-        {
-            Some(tokio::fs::read(compatibility_path).await.with_context(|| {
-                format!(
-                    "Failed to read existing lifecycle compatibility state `{}` after exact v2 parsing failed: {exact_error:#}",
-                    compatibility_path.display()
-                )
-            })?)
-        } else {
-            None
-        };
-        let declares_exact_v2 = legacy_input.as_ref().is_some_and(|content| {
-            serde_json::from_slice::<serde_json::Value>(content).is_ok_and(|value| {
-                value
-                    .as_object()
-                    .is_some_and(|object| object.contains_key("instance_owners"))
-            })
-        });
-        if declares_exact_v2 {
-            return Err(exact_error).with_context(|| {
-                format!(
-                    "Lifecycle compatibility state `{}` declares exact v2 shape and cannot fall back to legacy parsing",
-                    compatibility_path.display()
-                )
-            });
-        }
-
-        let mut legacy = AttachmentStore::new(store.storage_path().to_path_buf());
-        legacy.load().await.with_context(|| {
-            format!(
-                "Failed to parse legacy lifecycle compatibility state `{}` after exact v2 parsing failed: {exact_error:#}",
-                store.storage_path().display()
-            )
-        })?;
-        match legacy_input {
-            Some(expected) => {
-                let current = tokio::fs::read(store.storage_path()).await.with_context(|| {
-                    format!(
-                        "Failed to re-read lifecycle compatibility state `{}` after legacy parsing",
-                        store.storage_path().display()
-                    )
-                })?;
-                anyhow::ensure!(
-                    current == expected,
-                    "lifecycle compatibility state `{}` changed while legacy recovery was loading it",
-                    store.storage_path().display()
-                );
-            }
-            None => {
-                anyhow::ensure!(
-                    !crate::path_entry_exists(store.storage_path())
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed to re-inspect absent lifecycle compatibility state `{}` after legacy parsing",
-                                store.storage_path().display()
-                            )
-                        })?,
-                    "lifecycle compatibility state `{}` appeared while legacy recovery was loading it",
-                    store.storage_path().display()
-                );
-            }
-        }
-        anyhow::ensure!(
-            legacy.snapshot() == *images.base(),
-            "compatibility state `{}` is not exact v2 and its permissive legacy projection does not match the journal base; exact v2 parsing failed: {exact_error:#}",
-            store.storage_path().display()
-        );
-        *store = legacy;
-        return Ok(());
-    }
-
-    if preflight.requires_exact_attachment_authority() {
-        store.load_exact().await
-    } else {
-        store.load().await
     }
 }
 
@@ -720,8 +361,6 @@ impl LifecycleJournal {
     pub(crate) fn at(data_dir: &Path) -> Self {
         Self {
             journal_path: data_dir.join(JOURNAL_FILE),
-            migration_marker_path: data_dir.join(MIGRATION_MARKER_FILE),
-            backup_directory: data_dir.join(V1_BACKUP_DIRECTORY),
         }
     }
 
@@ -768,65 +407,8 @@ impl LifecycleJournal {
     pub(crate) async fn preflight(
         &self,
     ) -> Result<LifecycleRecoveryPreflight, LifecycleJournalError> {
-        // Parse both durable authorities before publishing either transaction
-        // image. A malformed marker must not be discovered only after replay
-        // has advanced or cleared the exact journal.
-        let marker = self.migration_marker().await?;
         let transaction = self.load().await?;
-        match (&transaction, &marker) {
-            (Some(transaction), None)
-                if transaction.kind() == LifecycleTransactionKind::LegacyV1Migration
-                    && transaction.phase() == LifecycleTransactionPhase::Complete =>
-            {
-                return Err(LifecycleJournalError::InvalidRecoveryState {
-                    reason: format!(
-                        "completed v1 migration transaction {} is missing its completion marker",
-                        transaction.id()
-                    ),
-                });
-            }
-            (Some(transaction), None)
-                if transaction.kind() == LifecycleTransactionKind::LifecycleMutation =>
-            {
-                return Err(LifecycleJournalError::InvalidRecoveryState {
-                    reason: format!(
-                        "lifecycle mutation {} exists without the completed v1 migration marker",
-                        transaction.id()
-                    ),
-                });
-            }
-            (Some(transaction), Some(marker))
-                if transaction.kind() == LifecycleTransactionKind::LegacyV1Migration =>
-            {
-                if marker.transaction_id() != transaction.id() {
-                    return Err(LifecycleJournalError::InvalidRecoveryState {
-                        reason: format!(
-                            "v1 migration marker belongs to {}, but active migration is {}",
-                            marker.transaction_id(),
-                            transaction.id()
-                        ),
-                    });
-                }
-                if !matches!(
-                    transaction.phase(),
-                    LifecycleTransactionPhase::CompatibilityPublished
-                        | LifecycleTransactionPhase::Complete
-                ) {
-                    return Err(LifecycleJournalError::InvalidRecoveryState {
-                        reason: format!(
-                            "v1 migration marker exists while transaction {} is only at phase {:?}",
-                            transaction.id(),
-                            transaction.phase()
-                        ),
-                    });
-                }
-            }
-            _ => {}
-        }
-        Ok(LifecycleRecoveryPreflight {
-            transaction,
-            marker,
-        })
+        Ok(LifecycleRecoveryPreflight { transaction })
     }
 
     pub(crate) async fn create(
@@ -933,85 +515,6 @@ impl LifecycleJournal {
         Ok(JournalClearDisposition::Cleared)
     }
 
-    pub(crate) async fn migration_marker(
-        &self,
-    ) -> Result<Option<V1MigrationMarker>, LifecycleJournalError> {
-        read_versioned(
-            &self.migration_marker_path,
-            V1_MIGRATION_MARKER_VERSION,
-            "v1 migration marker",
-        )
-        .await
-    }
-
-    pub(crate) async fn mark_migration_complete(
-        &self,
-        transaction_id: Uuid,
-        completed_at: SystemTime,
-    ) -> Result<MigrationMarkerDisposition, LifecycleJournalError> {
-        let marker = V1MigrationMarker {
-            version: V1_MIGRATION_MARKER_VERSION,
-            transaction_id,
-            completed_at,
-        };
-        if let Some(existing) = self.migration_marker().await? {
-            if existing != marker {
-                return Err(LifecycleJournalError::MigrationMarkerConflict {
-                    existing: existing.transaction_id,
-                });
-            }
-            self.write_value(
-                &self.migration_marker_path,
-                &existing,
-                "repair v1 migration marker durability",
-            )
-            .await?;
-            return Ok(MigrationMarkerDisposition::AlreadyCreated);
-        }
-        self.write_value(
-            &self.migration_marker_path,
-            &marker,
-            "publish v1 migration marker",
-        )
-        .await?;
-        Ok(MigrationMarkerDisposition::Created)
-    }
-
-    pub(crate) async fn backup_v1_file(
-        &self,
-        kind: LegacyV1File,
-        source_path: &Path,
-    ) -> Result<V1BackupDisposition, LifecycleJournalError> {
-        let backup_path = self.backup_directory.join(kind.file_name());
-        let source =
-            match read_optional_bytes(source_path, "read legacy v1 state for backup").await? {
-                Some(source) => source,
-                None => {
-                    return match read_optional_bytes(
-                        &backup_path,
-                        "inspect existing v1 backup for missing source",
-                    )
-                    .await?
-                    {
-                        Some(_) => Err(LifecycleJournalError::BackupSourceMissing {
-                            source_path: source_path.to_path_buf(),
-                            backup_path,
-                        }),
-                        None => Ok(V1BackupDisposition::SourceMissing),
-                    };
-                }
-            };
-        match read_optional_bytes(&backup_path, "read existing v1 backup").await? {
-            Some(existing) if existing == source => {
-                sync_parent(&backup_path, "confirm v1 backup durability").await?;
-                return Ok(V1BackupDisposition::AlreadyCreated);
-            }
-            Some(_) => return Err(LifecycleJournalError::BackupConflict { path: backup_path }),
-            None => {}
-        }
-        persist_bytes_create_once(&backup_path, &source).await
-    }
-
     async fn write_transaction(
         &self,
         transaction: &LifecycleTransaction,
@@ -1091,89 +594,6 @@ fn map_atomic_error(
     }
 }
 
-async fn persist_bytes_create_once(
-    path: &Path,
-    content: &[u8],
-) -> Result<V1BackupDisposition, LifecycleJournalError> {
-    atomic::ensure_parent_durably(path)
-        .await
-        .map_err(|error| map_atomic_error(error, "v1 backup path", "create v1 backup"))?;
-    match read_optional_bytes(path, "read existing v1 backup").await? {
-        Some(existing) if existing == content => {
-            sync_parent(path, "confirm v1 backup durability").await?;
-            return Ok(V1BackupDisposition::AlreadyCreated);
-        }
-        Some(_) => {
-            return Err(LifecycleJournalError::BackupConflict {
-                path: path.to_path_buf(),
-            });
-        }
-        None => {}
-    }
-
-    let temporary = atomic::write_temporary_file(path, "v1-backup", content)
-        .await
-        .map_err(|error| map_atomic_error(error, "v1 backup path", "create v1 backup"))?;
-
-    let link_result = fs::hard_link(&temporary, path).await;
-    finish_create_once_publication(path, content, &temporary, link_result).await
-}
-
-async fn finish_create_once_publication(
-    path: &Path,
-    content: &[u8],
-    temporary: &Path,
-    link_result: io::Result<()>,
-) -> Result<V1BackupDisposition, LifecycleJournalError> {
-    let cleanup_result = fs::remove_file(temporary).await;
-    match link_result {
-        Ok(()) => {
-            // The create-once path is authoritative once the link succeeds.
-            // A leftover private temporary file is recoverable debris rather
-            // than a failed backup publication.
-            let _ = cleanup_result;
-            sync_parent(path, "create v1 backup").await?;
-            Ok(V1BackupDisposition::Created)
-        }
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-            // A matching existing path already satisfies idempotent replay.
-            // Temporary cleanup remains best effort after publication wins.
-            let _ = cleanup_result;
-            let existing = fs::read(path)
-                .await
-                .map_err(|source| LifecycleJournalError::Io {
-                    operation: "read concurrently created v1 backup",
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            if existing != content {
-                return Err(LifecycleJournalError::BackupConflict {
-                    path: path.to_path_buf(),
-                });
-            }
-            sync_parent(path, "confirm v1 backup durability").await?;
-            Ok(V1BackupDisposition::AlreadyCreated)
-        }
-        Err(source) => {
-            if let Err(cleanup_source) = cleanup_result {
-                return Err(LifecycleJournalError::Io {
-                    operation: "create v1 backup and clean temporary file",
-                    path: path.to_path_buf(),
-                    source: io::Error::new(
-                        source.kind(),
-                        format!("{source}; temporary cleanup also failed: {cleanup_source}"),
-                    ),
-                });
-            }
-            Err(LifecycleJournalError::Io {
-                operation: "atomically create v1 backup",
-                path: path.to_path_buf(),
-                source,
-            })
-        }
-    }
-}
-
 async fn read_optional_bytes(
     path: &Path,
     operation: &'static str,
@@ -1181,23 +601,6 @@ async fn read_optional_bytes(
     atomic::read_optional_bytes(path, operation)
         .await
         .map_err(|error| map_atomic_error(error, "lifecycle journal path", operation))
-}
-
-async fn read_versioned<T: DeserializeOwned>(
-    path: &Path,
-    expected: u32,
-    entity: &'static str,
-) -> Result<Option<T>, LifecycleJournalError> {
-    let Some(value) = read_versioned_value(path, expected, entity).await? else {
-        return Ok(None);
-    };
-    serde_json::from_value(value)
-        .map(Some)
-        .map_err(|source| LifecycleJournalError::InvalidData {
-            entity,
-            path: path.to_path_buf(),
-            reason: source.to_string(),
-        })
 }
 
 async fn read_versioned_value(
@@ -1318,13 +721,10 @@ async fn sync_parent(path: &Path, operation: &'static str) -> Result<(), Lifecyc
 #[cfg(test)]
 mod tests {
     use super::{
-        AttachmentTransactionImages, CatalogTransactionImages, JournalAdvanceDisposition,
-        JournalClearDisposition, JournalCreateDisposition, LegacyV1File, LifecycleJournal,
-        LifecycleJournalError, LifecycleRecoveryPreflight, LifecycleTransaction,
-        LifecycleTransactionKind, LifecycleTransactionPhase, MigrationMarkerDisposition,
-        V1BackupDisposition, finish_create_once_publication,
+        CatalogTransactionImages, JournalAdvanceDisposition, JournalClearDisposition,
+        JournalCreateDisposition, LifecycleJournal, LifecycleJournalError, LifecycleTransaction,
+        LifecycleTransactionKind, LifecycleTransactionPhase,
     };
-    use locald_core::attachments::{Attachment, AttachmentSource, AttachmentStoreSnapshot};
     use locald_core::catalog::CATALOG_VERSION;
     use locald_core::{
         AvailabilityBatch, AvailabilityBatchOperation, AvailabilityStore,
@@ -1333,7 +733,6 @@ mod tests {
     use std::str::FromStr;
     use std::time::{Duration, UNIX_EPOCH};
     use tempfile::TempDir;
-    use uuid::Uuid;
 
     struct Fixture {
         directory: TempDir,
@@ -1357,7 +756,6 @@ mod tests {
                 UNIX_EPOCH + Duration::from_secs(42),
                 Some(catalog),
                 Vec::new(),
-                None,
             )
             .expect("prepare lifecycle transaction")
         }
@@ -1384,32 +782,15 @@ mod tests {
     #[test]
     fn lifecycle_phase_target_requirements_match_completed_publications() {
         let cases = [
-            (LifecycleTransactionPhase::Prepared, false, false, false),
-            (
-                LifecycleTransactionPhase::CatalogPublished,
-                true,
-                false,
-                false,
-            ),
-            (
-                LifecycleTransactionPhase::AvailabilityPublished,
-                true,
-                true,
-                false,
-            ),
-            (
-                LifecycleTransactionPhase::CompatibilityPublished,
-                true,
-                true,
-                true,
-            ),
-            (LifecycleTransactionPhase::Complete, true, true, true),
+            (LifecycleTransactionPhase::Prepared, false, false),
+            (LifecycleTransactionPhase::CatalogPublished, true, false),
+            (LifecycleTransactionPhase::AvailabilityPublished, true, true),
+            (LifecycleTransactionPhase::Complete, true, true),
         ];
 
-        for (phase, catalog, availability, compatibility) in cases {
+        for (phase, catalog, availability) in cases {
             assert_eq!(phase.requires_catalog_target(), catalog);
             assert_eq!(phase.requires_availability_targets(), availability);
-            assert_eq!(phase.requires_compatibility_target(), compatibility);
         }
     }
 
@@ -1443,17 +824,6 @@ mod tests {
             .expect("transaction exists");
         assert_eq!(loaded.id(), transaction.id());
         assert_eq!(loaded.phase(), LifecycleTransactionPhase::Prepared);
-        assert!(loaded.attachments().is_none());
-        let raw_journal: serde_json::Value = serde_json::from_slice(
-            &tokio::fs::read(fixture.journal.journal_path())
-                .await
-                .expect("read serialized journal"),
-        )
-        .expect("parse serialized journal");
-        assert!(
-            raw_journal.get("attachments").is_none(),
-            "semantic transaction without compatibility changes omits attachments field"
-        );
         assert_eq!(
             loaded.catalog().expect("catalog images").storage_path(),
             fixture.directory.path().join("catalog.json")
@@ -1518,7 +888,6 @@ mod tests {
             effective_at,
             None,
             vec![prepared.clone(), prepared],
-            None,
         )
         .expect_err("one transaction cannot publish one availability owner twice");
         assert!(matches!(error, LifecycleJournalError::InvalidPlan { .. }));
@@ -1534,7 +903,6 @@ mod tests {
             effective_at,
             None,
             vec![prepared],
-            None,
         )
         .expect("prepare valid transaction");
         let mut value = serde_json::to_value(transaction).expect("serialize transaction");
@@ -1551,100 +919,6 @@ mod tests {
             malformed
                 .validate()
                 .expect_err("inconsistent prepared target must be rejected"),
-            LifecycleJournalError::InvalidPlan { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn legacy_migration_requires_exact_catalog_availability_owners() {
-        let fixture = Fixture::new();
-        let effective_at = UNIX_EPOCH + Duration::from_secs(42);
-        let empty_attachments = || {
-            AttachmentTransactionImages::new(
-                AttachmentStoreSnapshot::default(),
-                AttachmentStoreSnapshot::default(),
-            )
-        };
-        assert!(matches!(
-            LifecycleTransaction::new(
-                LifecycleTransactionKind::LegacyV1Migration,
-                effective_at,
-                None,
-                Vec::new(),
-                Some(empty_attachments()),
-            )
-            .expect_err("migration must retain exact catalog images"),
-            LifecycleJournalError::InvalidPlan { .. }
-        ));
-
-        let catalog_path = fixture.directory.path().join("catalog.json");
-        let catalog = ProjectCatalog::with_path(catalog_path);
-        let catalog = CatalogTransactionImages::new(catalog.clone(), catalog)
-            .expect("prepare empty catalog images");
-        let unexpected = fixture.prepared_availability(effective_at).await;
-        assert!(matches!(
-            LifecycleTransaction::new(
-                LifecycleTransactionKind::LegacyV1Migration,
-                effective_at,
-                Some(catalog),
-                vec![unexpected],
-                Some(empty_attachments()),
-            )
-            .expect_err("migration cannot contain an availability owner outside the catalog"),
-            LifecycleJournalError::InvalidPlan { .. }
-        ));
-    }
-
-    #[test]
-    fn exact_legacy_attachment_base_can_be_normalized_in_the_target() {
-        let fixture = Fixture::new();
-        let key = fixture.directory.path().join("canonical-project");
-        let catalog = ProjectCatalog::with_path(fixture.directory.path().join("catalog.json"));
-        let catalog = CatalogTransactionImages::new(catalog.clone(), catalog)
-            .expect("prepare empty catalog images");
-        let mut legacy_base = AttachmentStoreSnapshot::default();
-        legacy_base.attachments.insert(
-            key,
-            vec![Attachment {
-                project_path: fixture.directory.path().join("embedded-legacy-project"),
-                source: AttachmentSource::Runtime,
-                created_at: UNIX_EPOCH,
-            }],
-        );
-
-        LifecycleTransaction::new(
-            LifecycleTransactionKind::LegacyV1Migration,
-            UNIX_EPOCH,
-            Some(catalog),
-            Vec::new(),
-            Some(AttachmentTransactionImages::new(
-                legacy_base,
-                AttachmentStoreSnapshot::default(),
-            )),
-        )
-        .expect("exact legacy base must remain journalable");
-    }
-
-    #[test]
-    fn empty_attachment_target_is_rejected_before_journaling() {
-        let fixture = Fixture::new();
-        let mut target = AttachmentStoreSnapshot::default();
-        target
-            .attachments
-            .insert(fixture.directory.path().join("empty-project"), Vec::new());
-
-        assert!(matches!(
-            LifecycleTransaction::new(
-                LifecycleTransactionKind::LifecycleMutation,
-                UNIX_EPOCH,
-                None,
-                Vec::new(),
-                Some(AttachmentTransactionImages::new(
-                    AttachmentStoreSnapshot::default(),
-                    target,
-                )),
-            )
-            .expect_err("empty exact attachment target must fail closed"),
             LifecycleJournalError::InvalidPlan { .. }
         ));
     }
@@ -1778,388 +1052,6 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-
-        let marker_fixture = Fixture::new();
-        std::os::unix::fs::symlink(
-            marker_fixture.directory.path().join("missing-marker"),
-            &marker_fixture.journal.migration_marker_path,
-        )
-        .expect("create dangling migration marker");
-        assert!(matches!(
-            marker_fixture
-                .journal
-                .preflight()
-                .await
-                .expect_err("dangling migration marker must block preflight"),
-            LifecycleJournalError::Io { .. }
-        ));
-        assert!(
-            tokio::fs::symlink_metadata(&marker_fixture.journal.migration_marker_path)
-                .await
-                .expect("inspect preserved migration marker")
-                .file_type()
-                .is_symlink()
-        );
-    }
-
-    #[tokio::test]
-    async fn recovery_preflight_validates_marker_before_advancing_an_active_journal() {
-        let fixture = Fixture::new();
-        let transaction = fixture.transaction();
-        fixture
-            .journal
-            .create(&transaction)
-            .await
-            .expect("create active transaction");
-        let journal_before = tokio::fs::read(fixture.journal.journal_path())
-            .await
-            .expect("read active journal");
-        tokio::fs::write(&fixture.journal.migration_marker_path, b"{")
-            .await
-            .expect("write malformed marker");
-
-        assert!(matches!(
-            fixture
-                .journal
-                .preflight()
-                .await
-                .expect_err("malformed marker must block preflight"),
-            LifecycleJournalError::InvalidData { .. }
-        ));
-        assert_eq!(
-            tokio::fs::read(fixture.journal.journal_path())
-                .await
-                .expect("reread preserved journal"),
-            journal_before
-        );
-    }
-
-    #[test]
-    fn recovery_preflight_selects_strict_attachment_authority_at_the_commit_boundary() {
-        let fixture = Fixture::new();
-        let mut legacy = fixture.transaction();
-        legacy.kind = LifecycleTransactionKind::LegacyV1Migration;
-        let prepublication = LifecycleRecoveryPreflight {
-            transaction: Some(legacy.clone()),
-            marker: None,
-        };
-        assert!(!prepublication.has_v2_authority());
-        assert!(!prepublication.requires_exact_attachment_authority());
-
-        legacy.phase = LifecycleTransactionPhase::CatalogPublished;
-        let catalog_published = LifecycleRecoveryPreflight {
-            transaction: Some(legacy.clone()),
-            marker: None,
-        };
-        assert!(catalog_published.has_v2_authority());
-
-        legacy.phase = LifecycleTransactionPhase::CompatibilityPublished;
-        let published = LifecycleRecoveryPreflight {
-            transaction: Some(legacy),
-            marker: None,
-        };
-        assert!(published.requires_exact_attachment_authority());
-
-        let mutation = LifecycleRecoveryPreflight {
-            transaction: Some(fixture.transaction()),
-            marker: None,
-        };
-        assert!(mutation.requires_exact_attachment_authority());
-    }
-
-    #[tokio::test]
-    async fn lifecycle_mutation_requires_the_completed_migration_marker() {
-        let fixture = Fixture::new();
-        let transaction = fixture.transaction();
-        fixture
-            .journal
-            .create(&transaction)
-            .await
-            .expect("create active lifecycle mutation");
-
-        assert!(matches!(
-            fixture
-                .journal
-                .preflight()
-                .await
-                .expect_err("mutation without migration marker must fail closed"),
-            LifecycleJournalError::InvalidRecoveryState { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn migration_completion_marker_is_durable_and_create_once() {
-        let fixture = Fixture::new();
-        let transaction_id = Uuid::new_v4();
-        let completed_at = UNIX_EPOCH + Duration::from_secs(99);
-
-        assert_eq!(
-            fixture
-                .journal
-                .mark_migration_complete(transaction_id, completed_at)
-                .await
-                .expect("publish marker"),
-            MigrationMarkerDisposition::Created
-        );
-        assert_eq!(
-            fixture
-                .journal
-                .mark_migration_complete(transaction_id, completed_at)
-                .await
-                .expect("replay marker publication"),
-            MigrationMarkerDisposition::AlreadyCreated
-        );
-        let marker = fixture
-            .journal
-            .migration_marker()
-            .await
-            .expect("load marker")
-            .expect("marker exists");
-        assert_eq!(marker.transaction_id(), transaction_id);
-        assert_eq!(marker.completed_at(), completed_at);
-
-        assert!(matches!(
-            fixture
-                .journal
-                .mark_migration_complete(Uuid::new_v4(), completed_at)
-                .await
-                .expect_err("another migration cannot replace the marker"),
-            LifecycleJournalError::MigrationMarkerConflict { existing }
-                if existing == transaction_id
-        ));
-    }
-
-    #[tokio::test]
-    async fn raw_v1_backups_are_atomic_and_create_once() {
-        let fixture = Fixture::new();
-        let source = fixture.directory.path().join("registry.json");
-        let original = b"{\"projects\":[\"first\"]}";
-        tokio::fs::write(&source, original)
-            .await
-            .expect("write legacy state");
-
-        assert_eq!(
-            fixture
-                .journal
-                .backup_v1_file(LegacyV1File::Registry, &source)
-                .await
-                .expect("create raw backup"),
-            V1BackupDisposition::Created
-        );
-        assert_eq!(
-            fixture
-                .journal
-                .backup_v1_file(LegacyV1File::Registry, &source)
-                .await
-                .expect("replay raw backup"),
-            V1BackupDisposition::AlreadyCreated
-        );
-
-        tokio::fs::write(&source, b"changed")
-            .await
-            .expect("change legacy source");
-        assert!(matches!(
-            fixture
-                .journal
-                .backup_v1_file(LegacyV1File::Registry, &source)
-                .await
-                .expect_err("changed source cannot replace backup"),
-            LifecycleJournalError::BackupConflict { .. }
-        ));
-        assert_eq!(
-            tokio::fs::read(fixture.journal.backup_directory.join("registry.json"))
-                .await
-                .expect("read preserved backup"),
-            original
-        );
-    }
-
-    #[tokio::test]
-    async fn successful_backup_publication_ignores_temporary_cleanup_failure() {
-        let fixture = Fixture::new();
-        let backup = fixture.directory.path().join("backup.json");
-        let temporary = fixture.directory.path().join("temporary-directory");
-        let content = b"published";
-        tokio::fs::write(&backup, content)
-            .await
-            .expect("represent the successful hard-link publication");
-        tokio::fs::create_dir(&temporary)
-            .await
-            .expect("make remove_file fail for the temporary path");
-
-        assert_eq!(
-            finish_create_once_publication(&backup, content, &temporary, Ok(()))
-                .await
-                .expect("published backup remains successful"),
-            V1BackupDisposition::Created
-        );
-        assert_eq!(
-            tokio::fs::read(&backup)
-                .await
-                .expect("read published backup"),
-            content
-        );
-        assert!(temporary.is_dir());
-    }
-
-    #[tokio::test]
-    async fn matching_concurrent_backup_ignores_temporary_cleanup_failure() {
-        let fixture = Fixture::new();
-        let backup = fixture.directory.path().join("backup.json");
-        let temporary = fixture.directory.path().join("temporary-directory");
-        let content = b"published";
-        tokio::fs::write(&backup, content)
-            .await
-            .expect("represent the concurrent create-once winner");
-        tokio::fs::create_dir(&temporary)
-            .await
-            .expect("make remove_file fail for the temporary path");
-
-        assert_eq!(
-            finish_create_once_publication(
-                &backup,
-                content,
-                &temporary,
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "simulated concurrent publication",
-                )),
-            )
-            .await
-            .expect("matching concurrent backup remains idempotent"),
-            V1BackupDisposition::AlreadyCreated
-        );
-        assert_eq!(
-            tokio::fs::read(&backup)
-                .await
-                .expect("read existing backup"),
-            content
-        );
-        assert!(temporary.is_dir());
-    }
-
-    #[tokio::test]
-    async fn conflicting_concurrent_backup_still_fails_when_temporary_cleanup_fails() {
-        let fixture = Fixture::new();
-        let backup = fixture.directory.path().join("backup.json");
-        let temporary = fixture.directory.path().join("temporary-directory");
-        tokio::fs::write(&backup, b"other")
-            .await
-            .expect("represent a conflicting create-once winner");
-        tokio::fs::create_dir(&temporary)
-            .await
-            .expect("make remove_file fail for the temporary path");
-
-        assert!(matches!(
-            finish_create_once_publication(
-                &backup,
-                b"expected",
-                &temporary,
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "simulated concurrent publication",
-                )),
-            )
-            .await
-            .expect_err("conflicting backup must remain fatal"),
-            LifecycleJournalError::BackupConflict { path } if path == backup
-        ));
-        assert!(temporary.is_dir());
-    }
-
-    #[tokio::test]
-    async fn existing_v1_backup_requires_its_source_on_replay() {
-        let fixture = Fixture::new();
-        let source = fixture.directory.path().join("registry.json");
-        let original = b"{\"projects\":[\"first\"]}";
-        tokio::fs::write(&source, original)
-            .await
-            .expect("write legacy state");
-        fixture
-            .journal
-            .backup_v1_file(LegacyV1File::Registry, &source)
-            .await
-            .expect("create raw backup");
-        tokio::fs::remove_file(&source)
-            .await
-            .expect("remove legacy source after backup");
-
-        let error = fixture
-            .journal
-            .backup_v1_file(LegacyV1File::Registry, &source)
-            .await
-            .expect_err("missing source cannot bypass its exact backup");
-        assert!(matches!(
-            error,
-            LifecycleJournalError::BackupSourceMissing {
-                source_path,
-                backup_path,
-            } if source_path == source
-                && backup_path == fixture.journal.backup_directory.join("registry.json")
-        ));
-        assert_eq!(
-            tokio::fs::read(fixture.journal.backup_directory.join("registry.json"))
-                .await
-                .expect("read preserved backup"),
-            original
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn dangling_v1_backup_entries_block_without_replacement() {
-        let source_fixture = Fixture::new();
-        let source = source_fixture.directory.path().join("registry.json");
-        std::os::unix::fs::symlink(
-            source_fixture.directory.path().join("missing-registry"),
-            &source,
-        )
-        .expect("create dangling legacy source");
-        assert!(matches!(
-            source_fixture
-                .journal
-                .backup_v1_file(LegacyV1File::Registry, &source)
-                .await
-                .expect_err("dangling legacy source must block backup"),
-            LifecycleJournalError::Io { .. }
-        ));
-        assert!(
-            tokio::fs::symlink_metadata(&source)
-                .await
-                .expect("inspect preserved legacy source")
-                .file_type()
-                .is_symlink()
-        );
-
-        let backup_fixture = Fixture::new();
-        tokio::fs::create_dir_all(&backup_fixture.journal.backup_directory)
-            .await
-            .expect("create backup directory");
-        let backup = backup_fixture
-            .journal
-            .backup_directory
-            .join("registry.json");
-        std::os::unix::fs::symlink(
-            backup_fixture.directory.path().join("missing-backup"),
-            &backup,
-        )
-        .expect("create dangling legacy backup");
-        let missing_source = backup_fixture.directory.path().join("absent-registry.json");
-        assert!(matches!(
-            backup_fixture
-                .journal
-                .backup_v1_file(LegacyV1File::Registry, &missing_source)
-                .await
-                .expect_err("dangling existing backup must block missing-source replay"),
-            LifecycleJournalError::Io { .. }
-        ));
-        assert!(
-            tokio::fs::symlink_metadata(&backup)
-                .await
-                .expect("inspect preserved legacy backup")
-                .file_type()
-                .is_symlink()
-        );
     }
 
     #[tokio::test]
@@ -2191,10 +1083,6 @@ mod tests {
             ),
             (
                 LifecycleTransactionPhase::AvailabilityPublished,
-                LifecycleTransactionPhase::CompatibilityPublished,
-            ),
-            (
-                LifecycleTransactionPhase::CompatibilityPublished,
                 LifecycleTransactionPhase::Complete,
             ),
         ];

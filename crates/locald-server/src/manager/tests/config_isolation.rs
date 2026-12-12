@@ -462,12 +462,6 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         active_paused.push((instance_id, path));
     }
 
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), clock.time())
-        .await
-        .unwrap();
     manager.shutdown().await.unwrap();
     // Mock controllers persist synthetic PIDs (70..) without spawning real OS
     // processes; clear state.json to represent a clean shutdown so Linux

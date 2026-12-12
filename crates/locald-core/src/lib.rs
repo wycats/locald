@@ -114,7 +114,6 @@ pub use locator::normalize_project_locator;
 pub mod registry;
 #[doc(inline)]
 pub use registry::Registry;
-pub mod attachments;
 pub mod identity;
 pub mod project;
 #[doc(inline)]

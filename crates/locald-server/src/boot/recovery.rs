@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::catalog_publication;
-use crate::lifecycle_transaction::{
-    self, LifecycleRecoveryPreflight, load_attachment_store_for_lifecycle_recovery,
-};
+use crate::lifecycle_transaction::{self, LifecycleRecoveryPreflight};
 use crate::manager::{ProcessManager, RuntimeRestorePlan};
 
 #[derive(Debug)]
@@ -56,7 +54,7 @@ pub(super) fn select_startup_catalog_authority(
                 .context("Failed to recover the missing catalog from publication authority")?,
         )
     } else {
-        lifecycle.prepared_legacy_catalog_base(catalog_path)
+        None
     };
 
     Ok(StartupCatalogAuthority {
@@ -136,26 +134,6 @@ pub(super) async fn recover_catalog_and_manager(
             })
             .await?;
 
-            let legacy_attachments = if lifecycle_preflight.needs_legacy_attachments() {
-                progress.stage("loading legacy lifecycle state");
-                let store = locald_utils::startup::measure_async("catalog.attachments", async {
-                    let mut attachment_store = locald_core::attachments::AttachmentStore::new(
-                        locald_core::attachments::AttachmentStore::path(),
-                    );
-                    load_attachment_store_for_lifecycle_recovery(
-                        &mut attachment_store,
-                        &lifecycle_preflight,
-                    )
-                    .await
-                    .context("Failed to initialize lifecycle compatibility state")?;
-                    Ok::<_, anyhow::Error>(attachment_store)
-                })
-                .await?;
-                Some(store)
-            } else {
-                None
-            };
-
             progress.stage("constructing service manager");
             let mut manager = locald_utils::startup::measure("catalog.manager", || {
                 ProcessManager::new(notify_path.clone(), state_manager, registry, Some(log_tx))
@@ -175,13 +153,9 @@ pub(super) async fn recover_catalog_and_manager(
             Box::pin(locald_utils::startup::measure_async(
                 "catalog.lifecycle_migration",
                 async {
-                    Box::pin(
-                        manager.recover_and_migrate_lifecycle_state_with_legacy_attachments(
-                            legacy_attachments,
-                        ),
-                    )
-                    .await
-                    .context("Failed to recover or migrate lifecycle authority")
+                    Box::pin(manager.recover_and_migrate_lifecycle_state())
+                        .await
+                        .context("Failed to recover lifecycle authority")
                 },
             ))
             .await?;

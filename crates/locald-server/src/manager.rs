@@ -70,13 +70,9 @@ use crate::health::HealthMonitor;
 #[cfg(test)]
 use crate::health::ReadinessRequirement;
 #[cfg(test)]
-use crate::lifecycle_migration::{
-    availability_demand_for_attachment_source, plan_project_lifecycle_migration,
-};
-#[cfg(test)]
 use crate::lifecycle_transaction::{
-    AttachmentTransactionImages, CatalogTransactionImages, LegacyV1File, LifecycleTransaction,
-    LifecycleTransactionKind, LifecycleTransactionPhase,
+    CatalogTransactionImages, LifecycleTransaction, LifecycleTransactionKind,
+    LifecycleTransactionPhase,
 };
 use crate::port_allocator::PortAllocator;
 #[cfg(test)]
@@ -88,10 +84,6 @@ use anyhow::{Context, Result};
 use locald_core::Clock;
 #[cfg(test)]
 use locald_core::DomainName;
-#[cfg(test)]
-use locald_core::attachments::{
-    Attachment, AttachmentSource, AttachmentStore, AttachmentStoreSnapshot,
-};
 use locald_core::config::{LocaldConfig, ServiceConfig, TypedServiceConfig};
 use locald_core::ipc::{BootEvent, Event, LogEntry};
 #[cfg(test)]

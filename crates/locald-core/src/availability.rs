@@ -671,37 +671,6 @@ impl ProjectAvailability {
         Ok(RenewDemandResult::Renewed(self.demands[index].clone()))
     }
 
-    fn import_demand(
-        &mut self,
-        key: DemandKey,
-        acquired_at: SystemTime,
-        effective_at: SystemTime,
-    ) -> Result<bool, AvailabilityError> {
-        if self.demands.iter().any(|demand| demand.key == key) {
-            return Ok(false);
-        }
-
-        let acquired_at = acquired_at.min(effective_at);
-        let expires_at = deadline(acquired_at, key.kind().lease_duration())
-            .map_err(|reason| AvailabilityError::Invariant { reason })?;
-        if expires_at <= effective_at {
-            return Ok(false);
-        }
-
-        let generation = self.activity_generation.checked_add(1).ok_or(
-            AvailabilityError::GenerationExhausted {
-                current: self.activity_generation,
-            },
-        )?;
-        self.activity_generation = generation;
-        let lease = DemandLease::new(key, generation, acquired_at)
-            .map_err(|reason| AvailabilityError::Invariant { reason })?;
-        self.demands.push(lease);
-        self.demands.sort_by(|left, right| left.key.cmp(&right.key));
-        self.shutdown_cooldown_until = None;
-        Ok(true)
-    }
-
     fn release_demand(
         &mut self,
         key: &DemandKey,
@@ -909,12 +878,6 @@ pub enum AvailabilityBatchOperation {
     EnsureDemand(DemandKey),
     /// Passively renew a live demand without crossing a pause barrier.
     RenewDemand(DemandKey),
-    /// Import one legacy hold with its original acquisition time. An already
-    /// expired hold is ignored instead of receiving a fresh lease window.
-    ImportDemand {
-        key: DemandKey,
-        acquired_at: SystemTime,
-    },
     /// Release one demand owner.
     ReleaseDemand(DemandKey),
     /// Enable or disable durable Always On policy.
@@ -1136,8 +1099,7 @@ fn validate_batch_operation(
     let demand = match operation {
         AvailabilityBatchOperation::EnsureDemand(key)
         | AvailabilityBatchOperation::RenewDemand(key)
-        | AvailabilityBatchOperation::ReleaseDemand(key)
-        | AvailabilityBatchOperation::ImportDemand { key, .. } => Some(key),
+        | AvailabilityBatchOperation::ReleaseDemand(key) => Some(key),
         AvailabilityBatchOperation::Initialize
         | AvailabilityBatchOperation::SetAlwaysOn(_)
         | AvailabilityBatchOperation::PauseProject
@@ -1189,10 +1151,6 @@ fn apply_batch_operation(
             if let AvailabilityStateImage::Present(availability) = image {
                 let _result = availability.renew_demand(key, effective_at)?;
             }
-        }
-        AvailabilityBatchOperation::ImportDemand { key, acquired_at } => {
-            let availability = materialize_availability(image);
-            let _imported = availability.import_demand(key.clone(), *acquired_at, effective_at)?;
         }
         AvailabilityBatchOperation::ReleaseDemand(key) => {
             if let AvailabilityStateImage::Present(availability) = image {
@@ -2169,11 +2127,7 @@ mod tests {
         let key = DemandKey::vs_code_window("window-42").expect("construct window demand");
         let operations = [
             AvailabilityBatchOperation::RenewDemand(key.clone()),
-            AvailabilityBatchOperation::ReleaseDemand(key.clone()),
-            AvailabilityBatchOperation::ImportDemand {
-                key,
-                acquired_at: effective_at - VSCODE_DEMAND_TTL,
-            },
+            AvailabilityBatchOperation::ReleaseDemand(key),
         ];
 
         for operation in operations {
@@ -2277,42 +2231,6 @@ mod tests {
         assert_eq!(resumed.activity_generation(), 2);
         assert!(!resumed.is_paused());
         assert!(resumed.desired_up_at(clock.time()));
-    }
-
-    #[tokio::test]
-    async fn imported_hold_keeps_its_original_deadline_and_expired_holds_stay_absent() {
-        let fixture = Fixture::new();
-        let clock = FakeClock::new(START_SECONDS);
-        let acquired_at = clock.time() - Duration::from_hours(3);
-        let mut live = fake_store(&fixture, instance_id(37), clock.clone()).await;
-        live.apply_batch(&AvailabilityBatch::new(clock.time()).with_operation(
-            AvailabilityBatchOperation::ImportDemand {
-                key: DemandKey::manual_cli(),
-                acquired_at,
-            },
-        ))
-        .await
-        .expect("import live hold");
-        let snapshot = live.snapshot().await.expect("load imported hold");
-        assert_eq!(snapshot.activity_generation(), 1);
-        assert_eq!(
-            snapshot.demands()[0].expires_at(),
-            Some(acquired_at + MANUAL_DEMAND_TTL)
-        );
-
-        let mut expired = fake_store(&fixture, instance_id(38), clock.clone()).await;
-        expired
-            .apply_batch(&AvailabilityBatch::new(clock.time()).with_operation(
-                AvailabilityBatchOperation::ImportDemand {
-                    key: DemandKey::manual_cli(),
-                    acquired_at: clock.time() - MANUAL_DEMAND_TTL,
-                },
-            ))
-            .await
-            .expect("ignore expired hold");
-        let snapshot = expired.snapshot().await.expect("load expired import");
-        assert_eq!(snapshot.activity_generation(), 0);
-        assert!(snapshot.demands().is_empty());
     }
 
     #[tokio::test]

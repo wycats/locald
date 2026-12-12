@@ -306,14 +306,11 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     let manager = &fixture.manager;
     let canonical = std::fs::canonicalize(&fixture.worktree).expect("canonical replacement path");
     let catalog_path = dir.path().join("catalog.json");
-    let attachments_path = dir.path().join("attachments.json");
     let state_path = dir.path().join("state.json");
     let historical_availability_path =
         availability_path(&fixture.availability_data_dir, fixture.historical_instance);
     let catalog_before = manager.publication.registry().lock().await.clone();
     let catalog_bytes_before = std::fs::read(&catalog_path).expect("read catalog baseline");
-    let attachment_bytes_before =
-        std::fs::read(&attachments_path).expect("read attachment baseline");
     let mut historical_availability =
         AvailabilityStore::load(&fixture.availability_data_dir, fixture.historical_instance)
             .await
@@ -438,10 +435,6 @@ async fn unregistered_replacement_cannot_observe_or_mutate_historical_instance()
     assert_eq!(
         std::fs::read(&catalog_path).expect("read preserved catalog"),
         catalog_bytes_before
-    );
-    assert_eq!(
-        std::fs::read(&attachments_path).expect("read preserved attachments"),
-        attachment_bytes_before
     );
     let mut historical_availability =
         AvailabilityStore::load(&fixture.availability_data_dir, fixture.historical_instance)

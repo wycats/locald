@@ -75,12 +75,6 @@ async fn completed_lifecycle_migration_defers_presence_verification() {
         )
         .await
         .expect("initialize presence reconciliation availability");
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-        .await
-        .expect("publish completed lifecycle marker");
     std::fs::remove_dir(&project_path).expect("remove publication fixture project");
     manager.set_host_syncer(MockHostSetWriter::noop());
 
@@ -880,12 +874,6 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
             .expect("initialize paired recovery availability");
         let calls = Arc::new(StdMutex::new(Vec::new()));
         manager.set_host_syncer(MockHostSetWriter::recording(calls.clone()));
-        manager
-            .publication
-            .lifecycle_journal()
-            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-            .await
-            .expect("establish completed migration marker");
 
         let lifecycle = LifecycleTransaction::new(
             LifecycleTransactionKind::LifecycleMutation,
@@ -895,7 +883,6 @@ async fn paired_lifecycle_and_catalog_journals_recover_inner_then_outer_across_c
                     .expect("build paired lifecycle catalog images"),
             ),
             Vec::new(),
-            None,
         )
         .expect("build paired outer lifecycle transaction");
         manager
@@ -1102,292 +1089,11 @@ async fn legacy_start_journals_manual_demand_and_clears_stop_mirror() {
 }
 
 #[tokio::test]
-async fn prepared_cold_v1_journal_uses_exact_catalog_base_and_replays() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("prepared-cold-v1-project");
-    std::fs::create_dir_all(&project_path).expect("create prepared cold v1 project");
-    let paths = locald_core::CatalogPaths::for_data_dir(dir.path());
-    let registry = serde_json::json!({
-        "projects": {
-            project_path.to_string_lossy().as_ref(): {
-                "path": project_path,
-                "name": "prepared-cold-v1",
-                "pinned": false,
-                "last_seen": SystemTime::now()
-            }
-        }
-    });
-    tokio::fs::write(
-        &paths.legacy_registry,
-        serde_json::to_vec_pretty(&registry).expect("serialize prepared cold v1 registry"),
-    )
-    .await
-    .expect("write prepared cold v1 registry");
-    let legacy_attachments = AttachmentStore::new(paths.legacy_attachments.clone());
-    legacy_attachments
-        .save()
-        .await
-        .expect("persist prepared cold v1 attachments");
-    let catalog = Registry::load_from_paths_for_lifecycle_recovery(paths.clone(), true)
-        .await
-        .expect("build prepared cold v1 candidate");
-    let instance_id = *catalog
-        .instances
-        .keys()
-        .next()
-        .expect("prepared cold v1 candidate has one instance");
-    let prepared_catalog = catalog.clone();
-    let availability_data_dir = dir.path().join("availability-data");
-    let manager = ProcessManager::new_with_availability_data_dir(
-        dir.path().join("notify.sock"),
-        Arc::new(StateManager::with_path(paths.legacy_runtime_state.clone())),
-        Arc::new(Mutex::new(catalog.clone())),
-        None,
-        availability_data_dir.clone(),
-    )
-    .expect("create prepared cold v1 manager");
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load prepared cold v1 availability");
-    let effective_at = SystemTime::now();
-    let prepared = availability
-        .prepare_batch(
-            &AvailabilityBatch::new(effective_at)
-                .with_operation(AvailabilityBatchOperation::Initialize),
-        )
-        .await
-        .expect("prepare cold v1 availability target");
-    let attachments = legacy_attachments.snapshot();
-    let transaction = LifecycleTransaction::new(
-        LifecycleTransactionKind::LegacyV1Migration,
-        effective_at,
-        Some(
-            CatalogTransactionImages::new(catalog.clone(), catalog)
-                .expect("prepare cold v1 catalog images"),
-        ),
-        vec![prepared],
-        Some(AttachmentTransactionImages::new(
-            attachments.clone(),
-            attachments,
-        )),
-    )
-    .expect("prepare cold v1 replay transaction");
-    manager
-        .publication
-        .lifecycle_journal()
-        .backup_v1_file(LegacyV1File::Registry, &paths.legacy_registry)
-        .await
-        .expect("backup prepared cold v1 registry");
-    manager
-        .publication
-        .lifecycle_journal()
-        .backup_v1_file(LegacyV1File::Attachments, &paths.legacy_attachments)
-        .await
-        .expect("backup prepared cold v1 attachments");
-    manager
-        .publication
-        .lifecycle_journal()
-        .create(&transaction)
-        .await
-        .expect("persist Prepared cold v1 journal");
-    assert!(!paths.catalog.exists());
-
-    let preflight = manager
-        .publication
-        .lifecycle_journal()
-        .preflight()
-        .await
-        .expect("preflight Prepared cold v1 journal");
-    assert!(!preflight.has_v2_authority());
-    let rebound_catalog_path = dir.path().join("rebound/catalog.json");
-    let exact_catalog_base = preflight
-        .prepared_legacy_catalog_base(&rebound_catalog_path)
-        .expect("Prepared cold v1 journal exposes its exact catalog base");
-    let mut rebound_prepared_catalog = prepared_catalog.clone();
-    rebound_prepared_catalog.set_storage_path(rebound_catalog_path.clone());
-    assert_eq!(exact_catalog_base, rebound_prepared_catalog);
-    assert_eq!(exact_catalog_base.storage_path(), rebound_catalog_path);
-    assert!(exact_catalog_base.instances.contains_key(&instance_id));
-
-    // Re-running legacy discovery would generate new non-Git identities.
-    // The startup preflight must instead seed replay from the exact base
-    // already recorded in the Prepared journal.
-    let rediscovered = Registry::load_from_paths_for_lifecycle_recovery(paths.clone(), true)
-        .await
-        .expect("rebuild a distinct cold v1 candidate for comparison");
-    let rediscovered_instance = *rediscovered
-        .instances
-        .keys()
-        .next()
-        .expect("rediscovered cold v1 candidate has one instance");
-    assert_ne!(rediscovered_instance, instance_id);
-    assert!(!paths.catalog.exists());
-    let mut attachments = AttachmentStore::new(paths.legacy_attachments.clone());
-    attachments
-        .load()
-        .await
-        .expect("reload legacy compatibility state before replay");
-    let mut fresh = ProcessManager::new_with_availability_data_dir(
-        dir.path().join("fresh-notify.sock"),
-        Arc::new(StateManager::with_path(paths.legacy_runtime_state.clone())),
-        Arc::new(Mutex::new(exact_catalog_base)),
-        None,
-        availability_data_dir.clone(),
-    )
-    .expect("create fresh prepared cold v1 manager");
-    fresh.set_host_syncer(MockHostSetWriter::noop());
-    fresh
-        .recover_and_migrate_lifecycle_state_with_legacy_attachments(Some(attachments))
-        .await
-        .expect("replay Prepared cold v1 transaction");
-
-    assert!(rebound_catalog_path.exists());
-    assert!(!paths.catalog.exists());
-    assert!(availability_path(&availability_data_dir, instance_id).exists());
-    assert!(!availability_path(&availability_data_dir, rediscovered_instance).exists());
-    assert_eq!(
-        *fresh.publication.registry().lock().await,
-        rebound_prepared_catalog
-    );
-    assert!(
-        fresh
-            .publication
-            .lifecycle_journal()
-            .migration_marker()
-            .await
-            .expect("load replayed cold v1 marker")
-            .is_some()
-    );
-    assert!(
-        fresh
-            .publication
-            .lifecycle_journal()
-            .load()
-            .await
-            .expect("inspect cleared cold v1 journal")
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn migration_preserves_existing_availability_as_lifecycle_authority() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("existing-availability-project");
-    let (manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "existing-availability").await;
-
-    let mut availability = AvailabilityStore::load(&availability_data_dir, instance_id)
-        .await
-        .expect("load existing availability");
-    availability
-        .apply_batch(
-            &AvailabilityBatch::new(SystemTime::now())
-                .with_operation(AvailabilityBatchOperation::EnsureDemand(
-                    DemandKey::manual_cli(),
-                ))
-                .with_operation(AvailabilityBatchOperation::SetTrustedLaunchPath(Some(
-                    "/trusted/bin".to_owned(),
-                )))
-                .with_operation(AvailabilityBatchOperation::PauseProject),
-        )
-        .await
-        .expect("seed authoritative availability");
-    let authoritative = availability
-        .snapshot()
-        .await
-        .expect("read authoritative availability");
-
-    {
-        let mut registry = manager.publication.registry().lock().await;
-        registry
-            .instances
-            .get_mut(&instance_id)
-            .expect("catalogued instance")
-            .pinned = true;
-        registry
-            .save()
-            .await
-            .expect("persist conflicting catalog pin");
-    }
-    {
-        let mut attachments = AttachmentStore::new(dir.path().join("attachments.json"));
-        attachments.replace_project(
-            &project_path,
-            vec![
-                Attachment {
-                    project_path: project_path.clone(),
-                    source: AttachmentSource::Runtime,
-                    created_at: SystemTime::UNIX_EPOCH,
-                },
-                Attachment {
-                    project_path: project_path.clone(),
-                    source: AttachmentSource::Pin,
-                    created_at: SystemTime::now(),
-                },
-                Attachment {
-                    project_path: project_path.clone(),
-                    source: AttachmentSource::CLI {
-                        pid: std::process::id(),
-                    },
-                    created_at: SystemTime::now(),
-                },
-            ],
-            true,
-        );
-        attachments
-            .save()
-            .await
-            .expect("persist conflicting legacy attachments");
-    }
-
-    manager
-        .recover_and_migrate_lifecycle_state()
-        .await
-        .expect("migrate around existing authority");
-
-    assert_eq!(
-        availability
-            .snapshot()
-            .await
-            .expect("reload preserved availability"),
-        authoritative
-    );
-    assert!(
-        !manager
-            .publication
-            .registry()
-            .lock()
-            .await
-            .instances
-            .get(&instance_id)
-            .expect("catalogued instance after migration")
-            .pinned
-    );
-    let mut attachments = AttachmentStore::new(dir.path().join("attachments.json"));
-    attachments
-        .load_exact()
-        .await
-        .expect("reload migrated attachments");
-    assert!(attachments.attachments_for(&project_path).is_empty());
-    assert!(attachments.is_stopped(&project_path));
-    assert_eq!(
-        attachments.snapshot().instance_owner(&project_path),
-        Some(instance_id)
-    );
-}
-
-#[tokio::test]
 async fn completed_migration_isolates_malformed_availability_to_its_project() {
     let dir = tempdir().expect("create temporary directory");
     let project_path = dir.path().join("malformed-availability-authority");
     let (manager, instance_id, availability_data_dir) =
         availability_manager(dir.path(), &project_path, "malformed-availability").await;
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-        .await
-        .expect("publish completed migration marker");
     let availability_file = availability_path(&availability_data_dir, instance_id);
     std::fs::create_dir_all(
         availability_file
@@ -1418,68 +1124,6 @@ async fn completed_migration_isolates_malformed_availability_to_its_project() {
     assert_eq!(
         std::fs::read(availability_file).expect("read preserved malformed availability"),
         malformed
-    );
-}
-
-#[tokio::test]
-async fn complete_replay_requires_the_compatibility_target_before_clear() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("compatibility-phase-replay");
-    let (manager, _instance_id, _availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "compatibility-phase").await;
-    let catalog = manager.publication.registry().lock().await.clone();
-    let mut legacy_attachments = AttachmentStore::new(dir.path().join("attachments.json"));
-    let attachment_base = legacy_attachments.snapshot();
-    let mut attachment_target = attachment_base.clone();
-    attachment_target.replace_project(
-        &project_path,
-        vec![Attachment {
-            project_path: project_path.clone(),
-            source: AttachmentSource::Pin,
-            created_at: SystemTime::now(),
-        }],
-        false,
-    );
-    let transaction = LifecycleTransaction::new(
-        LifecycleTransactionKind::LifecycleMutation,
-        SystemTime::now(),
-        Some(
-            CatalogTransactionImages::new(catalog.clone(), catalog)
-                .expect("prepare stable catalog images"),
-        ),
-        Vec::new(),
-        Some(AttachmentTransactionImages::new(
-            attachment_base.clone(),
-            attachment_target,
-        )),
-    )
-    .expect("prepare compatibility replay transaction");
-    let replay =
-        journal_transaction_at_phase(&manager, &transaction, LifecycleTransactionPhase::Complete)
-            .await;
-
-    let publication_guard = manager.publication.lock().await;
-    let error = manager
-        .apply_lifecycle_transaction_with_legacy_attachments_locked(
-            &publication_guard,
-            &replay,
-            Some(&mut legacy_attachments),
-        )
-        .await
-        .expect_err("rolled-back compatibility state must block journal clear");
-
-    assert!(format!("{error:#}").contains("compatibility target is not authoritative"));
-    assert_eq!(legacy_attachments.snapshot(), attachment_base);
-    assert_eq!(
-        manager
-            .publication
-            .lifecycle_journal()
-            .load()
-            .await
-            .expect("reload blocked complete journal")
-            .expect("blocked complete journal remains")
-            .phase(),
-        LifecycleTransactionPhase::Complete
     );
 }
 
@@ -1546,32 +1190,6 @@ PATH = "/usr/bin:/bin"
         .expect("register replacement worktree");
     assert_ne!(first_instance, replacement_instance);
     catalog.save().await.expect("save replacement catalog");
-
-    let mut attachment_store = AttachmentStore::new(dir.path().join("attachments.json"));
-    attachment_store.replace_project(
-        &canonical,
-        vec![
-            Attachment {
-                project_path: canonical.clone(),
-                source: AttachmentSource::Runtime,
-                created_at: SystemTime::now(),
-            },
-            Attachment {
-                project_path: canonical.clone(),
-                source: AttachmentSource::Pin,
-                created_at: SystemTime::now(),
-            },
-            Attachment {
-                project_path: canonical.clone(),
-                source: AttachmentSource::CLI {
-                    pid: std::process::id(),
-                },
-                created_at: SystemTime::now(),
-            },
-        ],
-        true,
-    );
-    attachment_store.set_instance_owner(&canonical, first_instance);
 
     let availability_data_dir = dir.path().join("availability-data");
     let mut manager = ProcessManager::new_with_availability_data_dir(
@@ -1751,12 +1369,6 @@ async fn initial_config_publication_journals_catalog_with_idle_availability() {
     )
     .expect("create initial registration manager");
     manager.set_host_syncer(MockHostSetWriter::noop());
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-        .await
-        .expect("seed completed migration authority");
 
     let (instance_id, pending) = manager
         .start_runtime(
@@ -1825,12 +1437,6 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
     let project_path = dir.path().join("missing-v2-availability-project");
     let (manager, instance_id, _availability_data_dir) =
         availability_manager(dir.path(), &project_path, "missing-v2-availability").await;
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-        .await
-        .expect("publish completed migration marker");
     let catalog_before = manager.publication.registry().lock().await.clone();
 
     manager
@@ -1851,41 +1457,6 @@ async fn completed_migration_keeps_project_closed_when_its_availability_is_missi
     assert!(format!("{recovery_error:#}").contains("availability policy is missing"));
     assert!(format!("{recovery_error:#}").contains(&instance_id.to_string()));
     assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert!(manager.services.lock().await.is_empty());
-}
-
-#[tokio::test]
-async fn compatibility_mutation_cannot_reconstruct_missing_post_migration_authority() {
-    let dir = tempdir().expect("create temporary directory");
-    let project_path = dir.path().join("missing-compatibility-authority-project");
-    let (manager, instance_id, availability_data_dir) =
-        availability_manager(dir.path(), &project_path, "missing-compatibility-authority").await;
-    manager
-        .publication
-        .lifecycle_journal()
-        .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-        .await
-        .expect("publish completed migration marker");
-    let catalog_before = manager.publication.registry().lock().await.clone();
-
-    let error = manager
-        .project_set_always_on(&project_path, true)
-        .await
-        .expect_err("lifecycle mutation cannot synthesize missing v2 authority");
-    let message = format!("{error:#}");
-    assert!(message.contains("missing availability state after lifecycle-v2 migration"));
-    assert!(message.contains(&instance_id.to_string()));
-    assert_eq!(*manager.publication.registry().lock().await, catalog_before);
-    assert!(!availability_path(&availability_data_dir, instance_id).exists());
-    assert!(
-        manager
-            .publication
-            .lifecycle_journal()
-            .load()
-            .await
-            .expect("inspect lifecycle journal after rejected mutation")
-            .is_none()
-    );
     assert!(manager.services.lock().await.is_empty());
 }
 
@@ -3994,70 +3565,6 @@ async fn removing_unresolved_legacy_project_retires_only_instances_without_survi
         })
         .collect::<Vec<_>>();
     assert_eq!(retired_events, vec![retired_instance]);
-}
-
-#[tokio::test]
-async fn test_catalog_persistence_failure_restores_attachments_on_remove() {
-    let dir = tempdir().unwrap();
-    let notify_path = dir.path().join("notify.sock");
-    let state_manager = Arc::new(StateManager::with_path(dir.path().join("state.json")));
-    let project_path = dir.path().join("project");
-    std::fs::create_dir(&project_path).expect("create project directory");
-
-    let catalog_path = dir.path().join("catalog.json");
-    std::fs::create_dir(&catalog_path).expect("create blocking catalog directory");
-    let mut catalog = Registry::with_path(catalog_path);
-    let discovery = Registry::discover(project_path.clone())
-        .await
-        .expect("discover project");
-    catalog
-        .register_project(discovery, Some("project".to_owned()))
-        .expect("register project");
-    let registry = Arc::new(Mutex::new(catalog));
-
-    let attachment_path = dir.path().join("attachments.json");
-    let mut attachment_store = AttachmentStore::new(attachment_path.clone());
-    attachment_store
-        .attach(Attachment {
-            project_path: project_path.clone(),
-            source: AttachmentSource::Pin,
-            created_at: SystemTime::now(),
-        })
-        .expect("attach pin");
-    attachment_store.mark_stopped(&project_path);
-    attachment_store
-        .save()
-        .await
-        .expect("persist original attachments");
-    let attachments = Arc::new(Mutex::new(attachment_store));
-
-    let mut manager = ProcessManager::new(notify_path, state_manager, registry.clone(), None)
-        .expect("create process manager");
-    manager.set_host_syncer(MockHostSetWriter::noop());
-
-    manager
-        .remove_project(&project_path)
-        .await
-        .expect_err("catalog persistence must restore attachment state");
-
-    assert!(registry.lock().await.get_project(&project_path).is_some());
-    let stored = attachments.lock().await;
-    assert_eq!(stored.attachments_for(&project_path).len(), 1);
-    assert!(matches!(
-        stored.attachments_for(&project_path)[0].source,
-        AttachmentSource::Pin
-    ));
-    assert!(stored.is_stopped(&project_path));
-    drop(stored);
-
-    let mut reloaded = AttachmentStore::new(attachment_path);
-    reloaded.load().await.expect("reload restored attachments");
-    assert_eq!(reloaded.attachments_for(&project_path).len(), 1);
-    assert!(matches!(
-        reloaded.attachments_for(&project_path)[0].source,
-        AttachmentSource::Pin
-    ));
-    assert!(reloaded.is_stopped(&project_path));
 }
 
 #[tokio::test]

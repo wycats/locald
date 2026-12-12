@@ -94,7 +94,6 @@ pub mod health;
 pub mod helper_client;
 #[doc(hidden)]
 pub mod ipc;
-pub(crate) mod lifecycle_migration;
 pub(crate) mod lifecycle_transaction;
 #[doc(hidden)]
 pub mod logging;
