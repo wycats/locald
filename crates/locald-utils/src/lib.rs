@@ -43,3 +43,6 @@ pub mod project;
 pub mod shim;
 /// Paired diagnostics for potentially blocking startup operations.
 pub mod startup;
+/// Shared Unix `SCM_RIGHTS` control-message receipt and macOS audit-token helpers.
+#[cfg(unix)]
+pub mod unix_cmsg;

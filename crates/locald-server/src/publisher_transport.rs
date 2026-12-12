@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read as _, Seek as _, Write as _};
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsFd as _;
@@ -50,8 +50,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
-const REQUEST_FIXED_BYTES: usize = 5;
-const RESPONSE_FIXED_BYTES: usize = 4;
+const REQUEST_FIXED_BYTES: usize = locald_publisher_protocol::REQUEST_HEADER_BYTES;
+const RESPONSE_FIXED_BYTES: usize = locald_publisher_protocol::RESPONSE_HEADER_BYTES;
 const RUN_DIRECTORY_MODE: u32 = 0o700;
 const PUBLISHER_SOCKET_MODE: u32 = 0o600;
 const PEER_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -1184,126 +1184,22 @@ struct OwnedReceive {
     unexpected_control: bool,
 }
 
-#[allow(
-    unsafe_code,
-    reason = "recvmsg control records must be walked directly so SCM_RIGHTS descriptors are owned and closed even when MSG_CTRUNC is set"
-)]
 fn receive_owned_chunk(
     stream: &UnixStream,
     buffer: &mut [u8],
     flags: MsgFlags,
 ) -> Result<OwnedReceive, nix::errno::Errno> {
-    let mut control = [0_usize; RECEIVE_CONTROL_WORDS];
-    let mut iov = libc::iovec {
-        iov_base: buffer.as_mut_ptr().cast(),
-        iov_len: buffer.len(),
-    };
-    // SAFETY: all pointers installed below reference live, correctly aligned
-    // stack allocations for the duration of recvmsg.
-    let mut message = unsafe { zeroed::<libc::msghdr>() };
-    message.msg_iov = &raw mut iov;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    #[cfg_attr(
-        target_os = "linux",
-        allow(
-            clippy::useless_conversion,
-            reason = "libc::msghdr::msg_controllen uses target-specific integer types"
-        )
-    )]
-    let control_length = size_of::<[usize; RECEIVE_CONTROL_WORDS]>()
-        .try_into()
-        .map_err(|_| nix::errno::Errno::EINVAL)?;
-    message.msg_controllen = control_length;
-
-    // SAFETY: `message` describes initialized writable storage and `stream`
-    // remains borrowed for the complete syscall.
-    let received = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut message, flags.bits()) };
-    if received < 0 {
-        return Err(nix::errno::Errno::last());
-    }
-    let (descriptors, unexpected_control) = own_received_control_messages(&message);
+    let received = locald_utils::unix_cmsg::receive_owned_chunk::<RECEIVE_CONTROL_WORDS>(
+        stream.as_raw_fd(),
+        buffer,
+        flags,
+    )?;
     Ok(OwnedReceive {
-        bytes: received as usize,
-        flags: MsgFlags::from_bits_truncate(message.msg_flags),
-        descriptors,
-        unexpected_control,
+        bytes: received.bytes,
+        flags: received.flags,
+        descriptors: received.descriptors,
+        unexpected_control: received.unexpected_control,
     })
-}
-
-#[allow(
-    unsafe_code,
-    reason = "kernel-produced cmsghdr records must be bounds-walked to own every installed SCM_RIGHTS descriptor before rejecting malformed or truncated ancillary data"
-)]
-fn own_received_control_messages(message: &libc::msghdr) -> (Vec<OwnedFd>, bool) {
-    let control_start = message.msg_control as usize;
-    #[cfg_attr(
-        target_os = "linux",
-        allow(
-            clippy::unnecessary_cast,
-            reason = "libc::msghdr::msg_controllen uses target-specific integer types"
-        )
-    )]
-    let control_end = control_start.saturating_add(message.msg_controllen as usize);
-    let mut descriptors = Vec::new();
-    let mut unexpected_control = false;
-    // SAFETY: recvmsg initialized the control storage described by `message`.
-    let mut header = unsafe { libc::CMSG_FIRSTHDR(message) };
-    while !header.is_null() {
-        let header_address = header as usize;
-        if header_address < control_start
-            || header_address.saturating_add(size_of::<libc::cmsghdr>()) > control_end
-        {
-            unexpected_control = true;
-            break;
-        }
-        // SAFETY: the complete fixed header was bounds-checked above.
-        let header_value = unsafe { &*header };
-        let header_length = header_value.cmsg_len as usize;
-        // SAFETY: CMSG_LEN computes only the platform's aligned fixed-header
-        // size for an empty payload.
-        let data_offset = unsafe { libc::CMSG_LEN(0) as usize };
-        // SAFETY: CMSG_DATA performs pointer arithmetic from the checked header.
-        let data_address = unsafe { libc::CMSG_DATA(header) as usize };
-        let declared_end = header_address.saturating_add(header_length);
-        let payload_end = declared_end.min(control_end);
-        let header_is_complete = header_length >= data_offset && declared_end <= control_end;
-        if header_length < data_offset || data_address > payload_end {
-            unexpected_control = true;
-            break;
-        }
-        if header_value.cmsg_level == libc::SOL_SOCKET && header_value.cmsg_type == libc::SCM_RIGHTS
-        {
-            let descriptor_bytes = payload_end - data_address;
-            if !descriptor_bytes.is_multiple_of(size_of::<RawFd>()) {
-                unexpected_control = true;
-            }
-            for offset in (0..descriptor_bytes).step_by(size_of::<RawFd>()) {
-                if offset + size_of::<RawFd>() > descriptor_bytes {
-                    break;
-                }
-                // SAFETY: this whole RawFd lies inside the bounds-checked
-                // SCM_RIGHTS payload. recvmsg transferred its ownership.
-                let raw = unsafe {
-                    (data_address as *const RawFd)
-                        .add(offset / size_of::<RawFd>())
-                        .read_unaligned()
-                };
-                // SAFETY: every SCM_RIGHTS value installed by recvmsg is now
-                // uniquely owned by this process.
-                descriptors.push(unsafe { OwnedFd::from_raw_fd(raw) });
-            }
-        } else {
-            unexpected_control = true;
-        }
-        if !header_is_complete {
-            unexpected_control = true;
-            break;
-        }
-        // SAFETY: the current header is complete and lies within `message`.
-        header = unsafe { libc::CMSG_NXTHDR(message, header) };
-    }
-    (descriptors, unexpected_control)
 }
 
 fn make_close_on_exec(descriptor: &OwnedFd) -> Result<(), PublisherSocketError> {
@@ -1346,17 +1242,13 @@ fn write_response(mut stream: UnixStream, response: &[u8]) -> Result<(), Publish
 }
 
 fn validate_response_frame(response: &[u8]) -> Result<(), PublisherSocketError> {
-    let header = response
+    let header: [u8; RESPONSE_FIXED_BYTES] = response
         .get(..RESPONSE_FIXED_BYTES)
+        .and_then(|slice| slice.try_into().ok())
         .ok_or(PublisherSocketError::InvalidResponseFrame)?;
-    let body_length = u32::from_be_bytes(
-        header
-            .try_into()
-            .map_err(|_| PublisherSocketError::InvalidResponseFrame)?,
-    ) as usize;
-    if body_length > MAX_FRAME_JSON_BYTES
-        || response.len() != RESPONSE_FIXED_BYTES.saturating_add(body_length)
-    {
+    let body_length = locald_publisher_protocol::parse_frame_body_length(header)
+        .map_err(|_| PublisherSocketError::InvalidResponseFrame)?;
+    if response.len() != RESPONSE_FIXED_BYTES.saturating_add(body_length) {
         return Err(PublisherSocketError::InvalidResponseFrame);
     }
     Ok(())
@@ -2377,41 +2269,10 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn current_macos_audit_proof() -> MacOsAuditToken {
-        const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
-        const TASK_AUDIT_TOKEN_WORDS: usize =
-            MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES / size_of::<u32>();
-
-        let mut words = [0_u32; TASK_AUDIT_TOKEN_WORDS];
-        let mut word_count = libc::mach_msg_type_number_t::try_from(words.len())
-            .expect("audit-token word count fits the Mach ABI");
-        // SAFETY: `words` is writable storage for exactly `word_count` Mach
-        // natural words, and the current task port remains valid for the call.
-        #[allow(unsafe_code, deprecated)]
-        let result = unsafe {
-            libc::task_info(
-                libc::mach_task_self(),
-                TASK_AUDIT_TOKEN,
-                words.as_mut_ptr().cast(),
-                &raw mut word_count,
-            )
-        };
-        assert_eq!(result, libc::KERN_SUCCESS, "obtain current audit token");
-        assert_eq!(
-            usize::try_from(word_count).ok(),
-            Some(words.len()),
-            "current audit token has the expected length"
-        );
-
-        let mut bytes = [0_u8; MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES];
-        for (bytes, word) in bytes
-            .as_chunks_mut::<{ size_of::<u32>() }>()
-            .0
-            .iter_mut()
-            .zip(words)
-        {
-            bytes.copy_from_slice(&word.to_ne_bytes());
-        }
-        MacOsAuditToken(bytes)
+        MacOsAuditToken(
+            locald_utils::unix_cmsg::current_macos_audit_token()
+                .expect("obtain current audit token"),
+        )
     }
 
     fn write_frame(stream: &mut UnixStream, request: &RequestEnvelope, descriptor: Option<RawFd>) {

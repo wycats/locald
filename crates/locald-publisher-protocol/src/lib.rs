@@ -11,8 +11,9 @@ mod wire;
 
 pub use error::{ProtocolError, ProtocolErrorValidation, RetryClass, StableErrorCode};
 pub use frame::{
-    DescriptorPrelude, EncodedRequestFrame, FrameError, decode_request_frame,
-    decode_response_frame, encode_request_frame, encode_response_frame,
+    DescriptorPrelude, EncodedRequestFrame, FrameError, REQUEST_HEADER_BYTES,
+    RESPONSE_HEADER_BYTES, decode_request_frame, decode_response_frame, encode_request_frame,
+    encode_response_frame, parse_frame_body_length,
 };
 pub use scalar::{
     AbsolutePath, AcquisitionAttemptHandle, BindingRevision, DaemonEpoch, LeaseHandle,

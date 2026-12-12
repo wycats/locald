@@ -1,5 +1,4 @@
 use std::io::{IoSlice, Read as _, Write as _};
-use std::mem::{size_of, zeroed};
 use std::net::Shutdown;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -10,7 +9,8 @@ use locald_core::{IpcRequest, IpcResponse};
 use locald_publisher_protocol::MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES;
 use locald_publisher_protocol::{
     AbsolutePath, DescriptorPrelude, EncodedRequestFrame, FRAME_TIMEOUT_MS, MAX_FRAME_JSON_BYTES,
-    ProjectInstanceId, PublishedEndpointProtocolInfo,
+    ProjectInstanceId, PublishedEndpointProtocolInfo, RESPONSE_HEADER_BYTES,
+    parse_frame_body_length,
 };
 use nix::errno::Errno;
 #[cfg(target_os = "macos")]
@@ -26,7 +26,7 @@ use thiserror::Error;
 const COMMAND_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const PUBLISHER_REQUEST_TIMEOUT: Duration = Duration::from_millis(FRAME_TIMEOUT_MS);
 const MAX_COMMAND_RESPONSE_BYTES: usize = locald_core::ipc::MAX_IPC_REQUEST_BYTES;
-const MAX_PUBLISHER_RESPONSE_BYTES: usize = 4 + MAX_FRAME_JSON_BYTES;
+const MAX_PUBLISHER_RESPONSE_BYTES: usize = RESPONSE_HEADER_BYTES + MAX_FRAME_JSON_BYTES;
 const RESPONSE_CONTROL_WORDS: usize = 512;
 
 /// Coarse backend failure class retained across discovery implementations.
@@ -841,51 +841,8 @@ const MACOS_REQUEST_PROOF_BYTES: usize = 0;
 #[cfg(target_os = "macos")]
 fn current_macos_audit_token() -> Result<[u8; MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES], BackendError>
 {
-    const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
-    const TASK_AUDIT_TOKEN_WORDS: usize =
-        MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES / size_of::<u32>();
-
-    let mut words = [0_u32; TASK_AUDIT_TOKEN_WORDS];
-    let mut word_count = libc::mach_msg_type_number_t::try_from(words.len()).map_err(|error| {
-        BackendError::new(
-            BackendErrorKind::Authentication,
-            format!("publisher audit-token length is invalid: {error}"),
-        )
-    })?;
-    // SAFETY: `words` is writable storage for exactly `word_count` Mach
-    // natural words, and the current task port remains valid for this call.
-    #[allow(unsafe_code, deprecated)]
-    let result = unsafe {
-        libc::task_info(
-            libc::mach_task_self(),
-            TASK_AUDIT_TOKEN,
-            words.as_mut_ptr().cast(),
-            &raw mut word_count,
-        )
-    };
-    if result != libc::KERN_SUCCESS {
-        return Err(BackendError::new(
-            BackendErrorKind::Authentication,
-            format!("cannot obtain publisher audit token: Mach error {result}"),
-        ));
-    }
-    if usize::try_from(word_count).ok() != Some(words.len()) {
-        return Err(BackendError::new(
-            BackendErrorKind::Authentication,
-            "publisher audit token had an invalid length",
-        ));
-    }
-
-    let mut token = [0_u8; MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES];
-    for (bytes, word) in token
-        .as_chunks_mut::<{ size_of::<u32>() }>()
-        .0
-        .iter_mut()
-        .zip(words)
-    {
-        bytes.copy_from_slice(&word.to_ne_bytes());
-    }
-    Ok(token)
+    locald_utils::unix_cmsg::current_macos_audit_token()
+        .map_err(|error| BackendError::new(BackendErrorKind::Authentication, error))
 }
 
 fn receive_response_before(
@@ -929,22 +886,23 @@ fn receive_response_before(
                 "locald publisher response exceeds the protocol frame bound",
             ));
         }
-        if expected.is_none() && response.len() >= 4 {
-            let body_length = u32::from_be_bytes(response[..4].try_into().map_err(|_| {
+        if expected.is_none() && response.len() >= RESPONSE_HEADER_BYTES {
+            let header: [u8; RESPONSE_HEADER_BYTES] =
+                response[..RESPONSE_HEADER_BYTES].try_into().map_err(|_| {
+                    publisher_failure(
+                        DeliveryCertainty::OutcomeUnknown,
+                        BackendErrorKind::Protocol,
+                        "locald publisher response has an invalid length prefix",
+                    )
+                })?;
+            let body_length = parse_frame_body_length(header).map_err(|_| {
                 publisher_failure(
                     DeliveryCertainty::OutcomeUnknown,
                     BackendErrorKind::Protocol,
-                    "locald publisher response has an invalid length prefix",
-                )
-            })?) as usize;
-            if body_length > MAX_FRAME_JSON_BYTES {
-                return Err(publisher_failure(
-                    DeliveryCertainty::OutcomeUnknown,
-                    BackendErrorKind::Protocol,
                     "locald publisher response exceeds the protocol JSON bound",
-                ));
-            }
-            expected = Some(4 + body_length);
+                )
+            })?;
+            expected = Some(RESPONSE_HEADER_BYTES + body_length);
         }
         if expected.is_some_and(|expected| response.len() > expected) {
             return Err(publisher_failure(
@@ -1011,116 +969,32 @@ fn receive_publisher_chunk_with_barrier(
     )
 }
 
-#[allow(
-    unsafe_code,
-    reason = "recvmsg response control data must be inspected so every unexpected SCM_RIGHTS descriptor is closed even when ancillary data is truncated"
-)]
 fn receive_publisher_chunk_unlocked(
     descriptor: std::os::fd::RawFd,
     chunk: &mut [u8],
     after_receive: impl FnOnce(),
-    after_descriptor_closed: impl FnMut(std::os::fd::RawFd),
+    mut after_descriptor_closed: impl FnMut(std::os::fd::RawFd),
     after_control_cleanup: impl FnOnce(),
 ) -> Result<(usize, MsgFlags, bool), Errno> {
-    let mut control = [0_usize; RESPONSE_CONTROL_WORDS];
-    let mut iov = libc::iovec {
-        iov_base: chunk.as_mut_ptr().cast(),
-        iov_len: chunk.len(),
-    };
-    // SAFETY: Every pointer in the message references a live, correctly
-    // aligned stack allocation for the duration of recvmsg.
-    let mut message = unsafe { zeroed::<libc::msghdr>() };
-    message.msg_iov = &raw mut iov;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = size_of::<[usize; RESPONSE_CONTROL_WORDS]>() as _;
-
-    // SAFETY: `message` names initialized writable buffers and the borrowed
-    // socket remains live for this call.
-    let received =
-        unsafe { libc::recvmsg(descriptor, &raw mut message, publisher_recv_flags().bits()) };
-    if received < 0 {
-        return Err(Errno::last());
-    }
+    let received = locald_utils::unix_cmsg::receive_owned_chunk::<RESPONSE_CONTROL_WORDS>(
+        descriptor,
+        chunk,
+        publisher_recv_flags(),
+    )?;
     after_receive();
-    let had_control = close_response_control_messages(&message, after_descriptor_closed);
-    after_control_cleanup();
-    Ok((
-        received as usize,
-        MsgFlags::from_bits_truncate(message.msg_flags),
-        had_control,
-    ))
-}
-
-#[allow(
-    unsafe_code,
-    reason = "kernel-produced cmsghdr records must be walked to close all unexpected response descriptors before rejecting the response"
-)]
-fn close_response_control_messages(
-    message: &libc::msghdr,
-    mut after_descriptor_closed: impl FnMut(std::os::fd::RawFd),
-) -> bool {
-    let control_start = message.msg_control as usize;
-    #[allow(
-        clippy::unnecessary_cast,
-        reason = "libc::msghdr::msg_controllen uses target-specific integer types"
-    )]
-    let control_end = control_start.saturating_add(message.msg_controllen as usize);
-    let mut had_control = false;
-    // SAFETY: recvmsg initialized the control buffer described by `message`.
-    let mut header = unsafe { libc::CMSG_FIRSTHDR(message) };
-    while !header.is_null() {
-        had_control = true;
-        let header_address = header as usize;
-        if header_address < control_start
-            || header_address.saturating_add(size_of::<libc::cmsghdr>()) > control_end
-        {
-            break;
-        }
-        // SAFETY: The complete header was bounds-checked against the control
-        // buffer that recvmsg initialized.
-        let header_value = unsafe { &*header };
-        let header_length = header_value.cmsg_len as usize;
-        // SAFETY: CMSG_LEN only computes the platform-aligned fixed header
-        // size for an empty payload.
-        let data_offset = unsafe { libc::CMSG_LEN(0) as usize };
-        if header_length < data_offset || header_address.saturating_add(header_length) > control_end
-        {
-            break;
-        }
-        if header_value.cmsg_level == libc::SOL_SOCKET && header_value.cmsg_type == libc::SCM_RIGHTS
-        {
-            let descriptor_bytes = header_length - data_offset;
-            let descriptor_count = descriptor_bytes / size_of::<std::os::fd::RawFd>();
-            // SAFETY: CMSG_DATA points into the checked header payload. The
-            // kernel encodes SCM_RIGHTS as an array of RawFd values.
-            let descriptors = unsafe {
-                std::slice::from_raw_parts(
-                    libc::CMSG_DATA(header).cast::<std::os::fd::RawFd>(),
-                    descriptor_count,
-                )
-            };
-            for &descriptor in descriptors {
-                // Mark the descriptor close-on-exec before any further
-                // interpretation, then close it unconditionally. Failures do
-                // not change the protocol rejection disposition.
-                // SAFETY: Each value is an owned descriptor installed by
-                // recvmsg for this process.
-                unsafe {
-                    let flags = libc::fcntl(descriptor, libc::F_GETFD);
-                    if flags >= 0 {
-                        libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-                    }
-                    libc::close(descriptor);
-                }
-                after_descriptor_closed(descriptor);
-            }
-        }
-        // SAFETY: The current header is complete and lies inside the live
-        // control buffer, as established above.
-        header = unsafe { libc::CMSG_NXTHDR(message, header) };
+    for owned in received.descriptors {
+        let raw = owned.as_raw_fd();
+        // Mark close-on-exec before closing so no concurrent fork/exec can inherit it.
+        let _ = nix::fcntl::fcntl(
+            &owned,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        )
+        .ok();
+        drop(owned);
+        after_descriptor_closed(raw);
     }
-    had_control
+    after_control_cleanup();
+    Ok((received.bytes, received.flags, received.had_control))
 }
 
 fn finish_publisher_response(

@@ -92,19 +92,27 @@ impl WakeMonitor for NoHostSuspendWakeMonitor {
 #[derive(Debug, Clone)]
 pub struct ExplicitSandboxWakeMonitor {
     primary: Arc<dyn WakeMonitor>,
+    fallback: Arc<dyn WakeMonitor>,
 }
 
 #[cfg(target_os = "linux")]
 impl ExplicitSandboxWakeMonitor {
+    /// Construct a sandbox wake monitor backed by [`NoHostSuspendWakeMonitor`]
+    /// when `primary` reports that host wake observation is unavailable.
     pub fn new(primary: Arc<dyn WakeMonitor>) -> Self {
-        Self { primary }
+        Self::with_fallback(primary, Arc::new(NoHostSuspendWakeMonitor))
+    }
+
+    /// Construct a sandbox wake monitor with a custom fallback observer.
+    pub fn with_fallback(primary: Arc<dyn WakeMonitor>, fallback: Arc<dyn WakeMonitor>) -> Self {
+        Self { primary, fallback }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl WakeMonitor for ExplicitSandboxWakeMonitor {
     fn register(&self, sink: Arc<dyn WakeSink>) -> Result<Box<dyn WakeRegistration>, WakeError> {
-        register_with_no_suspend_fallback(self.primary.as_ref(), &NoHostSuspendWakeMonitor, sink)
+        register_with_no_suspend_fallback(self.primary.as_ref(), self.fallback.as_ref(), sink)
     }
 }
 

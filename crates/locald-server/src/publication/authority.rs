@@ -7,15 +7,13 @@ use super::types::{
     PublisherPrincipal, RetainedListenerCapability, RetainedRouteGuard, SystemPublicationClock,
     TerminalAttemptFailure,
 };
-#[cfg(target_os = "linux")]
-use super::types::{
-    LinuxSandboxExplicitNoHostSuspendWakeMonitor, LinuxSandboxNoHostSuspendWakeMonitor,
-};
 use locald_core::ipc::PublicationState;
 use locald_core::{
     CatalogPresence, ProjectInstanceId, PublishedHttpHealthPolicy, PublishedServiceDeclaration,
     Registry, SemanticOrigin, ServiceKey,
 };
+#[cfg(target_os = "linux")]
+use locald_publisher_client::ExplicitSandboxWakeMonitor;
 use locald_publisher_client::{
     SystemWakeMonitor, WakeError, WakeMonitor, WakeRegistration, WakeSink,
 };
@@ -327,10 +325,9 @@ impl PublisherAuthority {
     pub(crate) fn activate_linux_sandbox_explicit_no_suspend_wake_monitor(
         &self,
     ) -> Result<(), protocol::ProtocolError> {
-        self.activate_wake_monitor(&LinuxSandboxExplicitNoHostSuspendWakeMonitor {
-            system: SystemWakeMonitor,
-            fallback: LinuxSandboxNoHostSuspendWakeMonitor,
-        })
+        self.activate_wake_monitor(&ExplicitSandboxWakeMonitor::new(Arc::new(
+            SystemWakeMonitor,
+        )))
     }
 
     pub(super) fn activate_wake_monitor(
@@ -984,7 +981,7 @@ impl PublisherAuthority {
             Self::wire_origin(&grant.origin)?,
             Self::duration_ms(grant.schedule.renew_after)?,
             Self::duration_ms(grant.schedule.expires_in)?,
-            Self::wire_publication_state(state),
+            state,
         )
         .map_err(|error| Self::internal(error.to_string()))?;
         drop(registry);
@@ -1011,7 +1008,7 @@ impl PublisherAuthority {
                 .map_err(|error| Self::internal(error.to_string()))?,
             Self::duration_ms(grant.schedule.renew_after)?,
             Self::duration_ms(grant.schedule.expires_in)?,
-            Self::wire_publication_state(state),
+            state,
         )
         .map_err(|error| Self::internal(error.to_string()))?;
         drop(registry);
@@ -1066,7 +1063,7 @@ impl PublisherAuthority {
             handle.wire(),
             Self::wire_origin(&origin)?,
             Self::duration_ms(expires_in)?,
-            Self::wire_attempt_state(state),
+            state,
         )
         .map_err(|error| Self::internal(error.to_string()))?;
         drop(registry);
@@ -1189,7 +1186,7 @@ impl PublisherAuthority {
             Self::wire_origin(&grant.origin)?,
             Self::duration_ms(grant.schedule.renew_after)?,
             Self::duration_ms(grant.schedule.expires_in)?,
-            Self::wire_publication_state(state),
+            state,
         )
         .map_err(|error| Self::internal(error.to_string()))
     }
@@ -1713,7 +1710,7 @@ impl PublisherAuthority {
                 .map_err(|error| Self::internal(error.to_string()))?,
             Self::wire_origin(origin)?,
             Self::duration_ms(expires_in)?,
-            Self::wire_attempt_state(state),
+            state,
         )
         .map_err(|error| Self::internal(error.to_string()))
     }
@@ -1739,29 +1736,6 @@ impl PublisherAuthority {
     ) -> Result<protocol::SemanticOrigin, protocol::ProtocolError> {
         protocol::SemanticOrigin::parse(origin.as_str())
             .map_err(|error| Self::internal(error.to_string()))
-    }
-
-    pub(super) const fn wire_attempt_state(state: AttemptState) -> protocol::AttemptState {
-        match state {
-            AttemptState::Pending => protocol::AttemptState::Pending,
-            AttemptState::InFlight => protocol::AttemptState::InFlight,
-            AttemptState::Terminal => protocol::AttemptState::Terminal,
-        }
-    }
-
-    pub(super) const fn wire_publication_state(
-        state: PublicationState,
-    ) -> protocol::PublicationState {
-        match state {
-            PublicationState::WaitingForPublisher => {
-                protocol::PublicationState::WaitingForPublisher
-            }
-            PublicationState::CheckingEndpoint => protocol::PublicationState::CheckingEndpoint,
-            PublicationState::EndpointUnhealthy => protocol::PublicationState::EndpointUnhealthy,
-            PublicationState::Ready => protocol::PublicationState::Ready,
-            PublicationState::RoutePaused => protocol::PublicationState::RoutePaused,
-            PublicationState::InstanceMissing => protocol::PublicationState::InstanceMissing,
-        }
     }
 
     pub(super) fn outcome<T>(
