@@ -265,14 +265,10 @@ mod lifecycle_startup_tests {
     use super::super::recovery::select_startup_catalog_authority;
     use crate::catalog_publication::{CatalogPublicationTransaction, host_set_for_catalog};
     use crate::lifecycle_transaction::{
-        AttachmentTransactionImages, CatalogTransactionImages, LifecycleJournal,
-        LifecycleTransaction, LifecycleTransactionKind, LifecycleTransactionPhase,
-        load_attachment_store_for_lifecycle_recovery,
+        CatalogTransactionImages, LifecycleJournal, LifecycleTransaction, LifecycleTransactionKind,
+        LifecycleTransactionPhase,
     };
     use locald_core::ProjectCatalog;
-    use locald_core::attachments::{
-        Attachment, AttachmentSource, AttachmentStore, AttachmentStoreSnapshot,
-    };
     use std::time::SystemTime;
 
     async fn catalog_publication_images(
@@ -323,7 +319,6 @@ mod lifecycle_startup_tests {
                     .expect("prepare startup lifecycle catalog images"),
             ),
             Vec::new(),
-            None,
         )
         .expect("build startup lifecycle transaction")
     }
@@ -359,10 +354,6 @@ mod lifecycle_startup_tests {
             lifecycle_transaction_with_catalog(catalog_base.clone(), catalog_target);
         let lifecycle_journal = LifecycleJournal::at(directory.path());
         lifecycle_journal
-            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-            .await
-            .expect("establish completed migration authority");
-        lifecycle_journal
             .create(&lifecycle_transaction)
             .await
             .expect("persist paired lifecycle authority");
@@ -392,10 +383,6 @@ mod lifecycle_startup_tests {
             lifecycle_transaction_with_catalog(catalog_base.clone(), catalog_base.clone());
         let lifecycle_journal = LifecycleJournal::at(directory.path());
         lifecycle_journal
-            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-            .await
-            .expect("establish mismatched completed migration authority");
-        lifecycle_journal
             .create(&mismatched_lifecycle)
             .await
             .expect("persist mismatched lifecycle authority");
@@ -422,10 +409,6 @@ mod lifecycle_startup_tests {
             lifecycle_transaction_with_catalog(advanced_base.clone(), advanced_target);
         let advanced_lifecycle_journal = LifecycleJournal::at(advanced_directory.path());
         advanced_lifecycle_journal
-            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-            .await
-            .expect("establish advanced completed migration authority");
-        advanced_lifecycle_journal
             .create(&matching_lifecycle)
             .await
             .expect("persist matching lifecycle authority");
@@ -449,316 +432,6 @@ mod lifecycle_startup_tests {
         )
         .expect_err("advanced lifecycle authority must reject an inner publication journal");
         assert!(error.to_string().contains("after its prepared phase"));
-    }
-
-    #[tokio::test]
-    async fn availability_published_startup_accepts_only_an_exact_target() {
-        let directory = tempfile::tempdir().expect("create lifecycle startup fixture");
-        let attachment_path = directory.path().join("attachments.json");
-        let catalog = ProjectCatalog::with_path(directory.path().join("catalog.json"));
-        let attachment_base = AttachmentStoreSnapshot::default();
-        let mut attachment_target = attachment_base.clone();
-        let project_path = directory.path().join("project");
-        attachment_target.replace_project(
-            &project_path,
-            vec![Attachment {
-                project_path: project_path.clone(),
-                source: AttachmentSource::Pin,
-                created_at: SystemTime::now(),
-            }],
-            false,
-        );
-        let transaction = LifecycleTransaction::new(
-            LifecycleTransactionKind::LegacyV1Migration,
-            SystemTime::now(),
-            Some(
-                CatalogTransactionImages::new(catalog.clone(), catalog)
-                    .expect("prepare stable catalog images"),
-            ),
-            Vec::new(),
-            Some(AttachmentTransactionImages::new(
-                attachment_base.clone(),
-                attachment_target.clone(),
-            )),
-        )
-        .expect("prepare AvailabilityPublished migration fixture");
-        let journal = LifecycleJournal::at(directory.path());
-        journal
-            .create(&transaction)
-            .await
-            .expect("create migration journal");
-        journal
-            .advance(
-                transaction.id(),
-                LifecycleTransactionPhase::Prepared,
-                LifecycleTransactionPhase::CatalogPublished,
-            )
-            .await
-            .expect("advance migration through catalog publication");
-        journal
-            .advance(
-                transaction.id(),
-                LifecycleTransactionPhase::CatalogPublished,
-                LifecycleTransactionPhase::AvailabilityPublished,
-            )
-            .await
-            .expect("advance migration through availability publication");
-        let preflight = journal
-            .preflight()
-            .await
-            .expect("preflight AvailabilityPublished migration");
-        assert!(preflight.pending_legacy_attachment_images().is_some());
-
-        // A permissive v1 document is accepted only because its normalized
-        // projection is the journal's exact base image.
-        let legacy_base = serde_json::json!({
-            "attachments": {},
-            "manually_stopped": []
-        });
-        tokio::fs::write(
-            &attachment_path,
-            serde_json::to_vec_pretty(&legacy_base).expect("serialize legacy base"),
-        )
-        .await
-        .expect("write legacy base");
-        let mut store = AttachmentStore::new(attachment_path.clone());
-        load_attachment_store_for_lifecycle_recovery(&mut store, &preflight)
-            .await
-            .expect("accept normalized legacy base");
-        assert_eq!(store.snapshot(), attachment_base);
-
-        // Once the target has been published, only its complete exact-v2 shape
-        // is accepted.
-        tokio::fs::write(
-            &attachment_path,
-            serde_json::to_vec_pretty(&attachment_target).expect("serialize exact target"),
-        )
-        .await
-        .expect("write exact target");
-        let mut store = AttachmentStore::new(attachment_path.clone());
-        load_attachment_store_for_lifecycle_recovery(&mut store, &preflight)
-            .await
-            .expect("accept exact compatibility target");
-        assert_eq!(store.snapshot(), attachment_target);
-
-        let target_value =
-            serde_json::to_value(&attachment_target).expect("encode target corruption fixtures");
-        let mut target_with_unknown = target_value.clone();
-        target_with_unknown["unexpected"] = serde_json::json!(true);
-        let mut target_missing_field = target_value;
-        target_missing_field
-            .as_object_mut()
-            .expect("compatibility target is an object")
-            .remove("instance_owners");
-
-        for (label, malformed_target, expected_error) in [
-            (
-                "unknown field",
-                target_with_unknown,
-                "declares exact v2 shape",
-            ),
-            (
-                "missing field",
-                target_missing_field,
-                "does not match the journal base",
-            ),
-        ] {
-            let preserved =
-                serde_json::to_vec_pretty(&malformed_target).expect("serialize malformed target");
-            tokio::fs::write(&attachment_path, &preserved)
-                .await
-                .expect("write malformed target");
-            let mut store = AttachmentStore::new(attachment_path.clone());
-            let error = load_attachment_store_for_lifecycle_recovery(&mut store, &preflight)
-                .await
-                .expect_err("non-exact target must block startup");
-            assert!(
-                error.to_string().contains(expected_error),
-                "{label}: {error:#}"
-            );
-            assert_eq!(
-                tokio::fs::read(&attachment_path)
-                    .await
-                    .expect("reread preserved malformed target"),
-                preserved,
-                "{label} must remain byte-for-byte preserved"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn noop_availability_publication_preserves_strict_and_unreadable_state() {
-        let directory = tempfile::tempdir().expect("create no-op lifecycle startup fixture");
-        let attachment_path = directory.path().join("attachments.json");
-        let catalog = ProjectCatalog::with_path(directory.path().join("catalog.json"));
-        let attachments = AttachmentStoreSnapshot::default();
-        let transaction = LifecycleTransaction::new(
-            LifecycleTransactionKind::LegacyV1Migration,
-            SystemTime::now(),
-            Some(
-                CatalogTransactionImages::new(catalog.clone(), catalog)
-                    .expect("prepare stable catalog images"),
-            ),
-            Vec::new(),
-            Some(AttachmentTransactionImages::new(
-                attachments.clone(),
-                attachments.clone(),
-            )),
-        )
-        .expect("prepare no-op AvailabilityPublished migration fixture");
-        let journal = LifecycleJournal::at(directory.path());
-        journal
-            .create(&transaction)
-            .await
-            .expect("create no-op migration journal");
-        journal
-            .advance(
-                transaction.id(),
-                LifecycleTransactionPhase::Prepared,
-                LifecycleTransactionPhase::CatalogPublished,
-            )
-            .await
-            .expect("advance no-op migration through catalog publication");
-        journal
-            .advance(
-                transaction.id(),
-                LifecycleTransactionPhase::CatalogPublished,
-                LifecycleTransactionPhase::AvailabilityPublished,
-            )
-            .await
-            .expect("advance no-op migration through availability publication");
-        let preflight = journal
-            .preflight()
-            .await
-            .expect("preflight no-op AvailabilityPublished migration");
-
-        let mut malformed =
-            serde_json::to_value(&attachments).expect("encode no-op target corruption fixture");
-        malformed["unexpected"] = serde_json::json!(true);
-        let preserved = serde_json::to_vec_pretty(&malformed)
-            .expect("serialize malformed no-op compatibility target");
-        tokio::fs::write(&attachment_path, &preserved)
-            .await
-            .expect("write malformed no-op compatibility target");
-        let mut store = AttachmentStore::new(attachment_path.clone());
-        let error = load_attachment_store_for_lifecycle_recovery(&mut store, &preflight)
-            .await
-            .expect_err("strict-shaped no-op target must block legacy fallback");
-        assert!(
-            error.to_string().contains("declares exact v2 shape"),
-            "{error:#}"
-        );
-        assert_eq!(
-            tokio::fs::read(&attachment_path)
-                .await
-                .expect("reread preserved malformed no-op target"),
-            preserved
-        );
-
-        tokio::fs::remove_file(&attachment_path)
-            .await
-            .expect("remove malformed no-op target");
-        let missing_target = directory.path().join("missing-attachment-target");
-        std::os::unix::fs::symlink(&missing_target, &attachment_path)
-            .expect("create dangling compatibility-state symlink");
-        let mut store = AttachmentStore::new(attachment_path.clone());
-        let error = load_attachment_store_for_lifecycle_recovery(&mut store, &preflight)
-            .await
-            .expect_err("dangling compatibility-state entry must block legacy fallback");
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to read existing lifecycle compatibility state"),
-            "{error:#}"
-        );
-        assert!(
-            tokio::fs::symlink_metadata(&attachment_path)
-                .await
-                .expect("inspect preserved dangling compatibility-state entry")
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(
-            tokio::fs::read_link(&attachment_path)
-                .await
-                .expect("read preserved dangling compatibility-state link"),
-            missing_target
-        );
-    }
-
-    #[tokio::test]
-    async fn post_migration_preflight_skips_legacy_attachments_unless_journal_requires_them() {
-        let directory = tempfile::tempdir().expect("create preflight quarantine directory");
-        let journal = LifecycleJournal::at(directory.path());
-
-        let pre_migration = journal
-            .preflight()
-            .await
-            .expect("preflight before v1 migration");
-        assert!(pre_migration.needs_legacy_attachments());
-
-        journal
-            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-            .await
-            .expect("write v1 migration marker");
-        let steady_state = journal
-            .preflight()
-            .await
-            .expect("preflight after v1 migration");
-        assert!(!steady_state.needs_legacy_attachments());
-
-        let catalog = ProjectCatalog::with_path(directory.path().join("catalog.json"));
-        let steady_tx = LifecycleTransaction::new(
-            LifecycleTransactionKind::LifecycleMutation,
-            SystemTime::now(),
-            Some(
-                CatalogTransactionImages::new(catalog.clone(), catalog.clone())
-                    .expect("prepare steady catalog images"),
-            ),
-            Vec::new(),
-            None,
-        )
-        .expect("prepare steady-state lifecycle transaction");
-        journal
-            .create(&steady_tx)
-            .await
-            .expect("write steady-state lifecycle journal");
-        let steady_journal_preflight = journal
-            .preflight()
-            .await
-            .expect("preflight steady-state journal");
-        assert!(!steady_journal_preflight.needs_legacy_attachments());
-
-        let legacy_dir = tempfile::tempdir().expect("create legacy journal preflight directory");
-        let legacy_journal = LifecycleJournal::at(legacy_dir.path());
-        legacy_journal
-            .mark_migration_complete(uuid::Uuid::new_v4(), SystemTime::now())
-            .await
-            .expect("write legacy v1 migration marker");
-        let legacy_tx = LifecycleTransaction::new(
-            LifecycleTransactionKind::LifecycleMutation,
-            SystemTime::now(),
-            Some(
-                CatalogTransactionImages::new(catalog.clone(), catalog)
-                    .expect("prepare legacy catalog images"),
-            ),
-            Vec::new(),
-            Some(AttachmentTransactionImages::new(
-                AttachmentStoreSnapshot::default(),
-                AttachmentStoreSnapshot::default(),
-            )),
-        )
-        .expect("prepare v0.1.1 legacy attachment transaction");
-        legacy_journal
-            .create(&legacy_tx)
-            .await
-            .expect("write v0.1.1 legacy attachment journal");
-        let legacy_journal_preflight = legacy_journal
-            .preflight()
-            .await
-            .expect("preflight v0.1.1 legacy attachment journal");
-        assert!(legacy_journal_preflight.needs_legacy_attachments());
     }
 }
 

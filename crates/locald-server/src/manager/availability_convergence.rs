@@ -406,14 +406,6 @@ impl ProcessManager {
         if self.availability.is_pending_initial(instance_id) {
             return Ok(AvailabilityManagementState::PendingInitial);
         }
-        anyhow::ensure!(
-            self.publication
-                .lifecycle_journal()
-                .migration_marker()
-                .await?
-                .is_none(),
-            "project instance {instance_id} is missing availability state after lifecycle-v2 migration; restart locald to recover authoritative lifecycle state"
-        );
         Ok(AvailabilityManagementState::LegacyUnmanaged)
     }
 

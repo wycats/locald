@@ -1894,7 +1894,6 @@ impl ProcessManager {
             effective_at,
             Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
             prepared_availability,
-            None,
         )?;
         self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
             .await?;

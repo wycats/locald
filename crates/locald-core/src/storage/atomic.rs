@@ -1,8 +1,8 @@
 //! Durable atomic file persistence primitives shared across locald state stores.
 //!
 //! Every store that persists crash-recoverable state (`ProjectCatalog`,
-//! `AvailabilityStore`, `AttachmentStore`, `LifecycleJournal`, and
-//! `CatalogPublicationJournal`) needs the same crash-durability guarantees:
+//! `AvailabilityStore`, `LifecycleJournal`, and `CatalogPublicationJournal`)
+//! needs the same crash-durability guarantees:
 //!
 //! 1. **Fail-closed existence & optional reads:** a broken symlink must never
 //!    look absent (`symlink_metadata` check on `NotFound`).

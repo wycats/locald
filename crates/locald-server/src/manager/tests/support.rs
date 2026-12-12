@@ -1609,40 +1609,6 @@ pub(super) async fn unregistered_replacement_fixture(
         .expect("install historical domain claim");
     catalog.save().await.expect("persist historical catalog");
 
-    let attachments_path = root.join("attachments.json");
-    let mut attachments = AttachmentStore::new(attachments_path);
-    let created_at = SystemTime::now();
-    attachments.replace_project(
-        &canonical,
-        vec![
-            Attachment {
-                project_path: canonical.clone(),
-                source: AttachmentSource::Pin,
-                created_at,
-            },
-            Attachment {
-                project_path: canonical.clone(),
-                source: AttachmentSource::Editor {
-                    name: "vscode".to_owned(),
-                    id: "historical-window".to_owned(),
-                    pid: None,
-                },
-                created_at,
-            },
-            Attachment {
-                project_path: canonical.clone(),
-                source: AttachmentSource::CLI { pid: u32::MAX },
-                created_at,
-            },
-        ],
-        false,
-    );
-    attachments.set_instance_owner(&canonical, historical_instance);
-    attachments
-        .save()
-        .await
-        .expect("persist historical attachments");
-
     let availability_data_dir = root.join("availability-data");
     let mut availability = AvailabilityStore::load(&availability_data_dir, historical_instance)
         .await
