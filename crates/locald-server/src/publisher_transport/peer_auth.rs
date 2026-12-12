@@ -6,10 +6,11 @@ use crate::publication::{PublisherPrincipal, PublisherProcessBirth};
 use locald_publisher_protocol::MACOS_PUBLISHER_AUDIT_TOKEN_PROOF_BYTES;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use nix::sys::socket::getsockopt;
+#[cfg(any(target_os = "macos", test))]
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use std::mem::size_of;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd as _, OwnedFd};
