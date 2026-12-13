@@ -130,7 +130,6 @@ pub use identity::{
 };
 #[doc(inline)]
 pub use resolver::ServiceResolver;
-pub mod buildpack;
 pub mod plugin;
 #[doc(inline)]
 pub use plugin::{
