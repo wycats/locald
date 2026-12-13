@@ -33,8 +33,9 @@ tmp-container-test/
 .plans/
 references/
 
-# locald-vmm build/runtime artifacts
-locald-vmm/assets/
+# VS Code extension build artifacts
+locald-vscode/out/
+locald-vscode/*.vsix
 
 # Exosuit local state
 .exo/
