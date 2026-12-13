@@ -323,7 +323,7 @@ async fn handle_proxy(State(state): State<AppState>, req: Request) -> Response {
     // Dev UI fallback: support standalone Vite/Astro development when no
     // locald-managed project currently owns the dev domain.
     if dev_ui_enabled() {
-        if host == "dev.locald.localhost" || host == "dev.locald.local" {
+        if host == "dev.locald.localhost" {
             let port = dev_ui_port("LOCALD_DASHBOARD_DEV_PORT", 5173);
             return proxy_to_local_port(state, req, port, "dashboard").await;
         }
@@ -339,7 +339,7 @@ async fn handle_proxy(State(state): State<AppState>, req: Request) -> Response {
     }
 
     // Fallback to embedded dashboard if no service claims the domain
-    if host == "locald.localhost" || host == "locald.local" || host == "localhost" {
+    if host == "locald.localhost" || host == "localhost" {
         return assets::handle_dashboard(req.uri()).into_response();
     }
 
@@ -367,8 +367,8 @@ fn is_api_request(req: &Request) -> bool {
 }
 
 fn is_dashboard_host(host: &str) -> bool {
-    matches!(host, "locald.localhost" | "locald.local" | "localhost")
-        || (dev_ui_enabled() && matches!(host, "dev.locald.localhost" | "dev.locald.local"))
+    matches!(host, "locald.localhost" | "localhost")
+        || (dev_ui_enabled() && host == "dev.locald.localhost")
 }
 
 async fn route_locald_api(state: &AppState, req: Request) -> Response {

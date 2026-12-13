@@ -45,16 +45,6 @@ async fn test_dashboard_routing() {
     // Verify content type (should be html)
     let content_type = response.headers().get("content-type").unwrap();
     assert_eq!(content_type, "text/html");
-
-    // Test locald.local alias
-    let req = Request::builder()
-        .uri("/")
-        .header("Host", "locald.local")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(req).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -567,12 +557,7 @@ async fn test_dashboard_hosts_serve_locald_api() {
     let api = Router::new().route("/state", get(|| async { "locald-api" }));
     let app = ProxyManager::new(Arc::new(UnknownDomainResolver), api, None).make_app();
 
-    for host in [
-        "locald.localhost",
-        "locald.local",
-        "localhost",
-        "dev.locald.localhost",
-    ] {
+    for host in ["locald.localhost", "localhost", "dev.locald.localhost"] {
         let req = Request::builder()
             .uri("/api/state")
             .header("Host", host)
