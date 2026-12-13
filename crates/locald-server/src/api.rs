@@ -1,13 +1,13 @@
 use axum::{
     Router,
-    extract::{Path, State, WebSocketUpgrade, ws::WebSocket},
+    extract::{Path, State},
     response::{
         IntoResponse,
         sse::{Event as SseEvent, Sse},
     },
     routing::{get, post},
 };
-use futures_util::{SinkExt, StreamExt, stream::Stream};
+use futures_util::stream::Stream;
 use hyper::StatusCode;
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -21,7 +21,6 @@ use locald_core::{DemandKey, ProjectInstanceId};
 pub fn router(pm: ProcessManager) -> Router {
     Router::new()
         .route("/state", get(handle_state))
-        .route("/logs", get(handle_ws))
         .route("/events", get(handle_events))
         .route("/projects", get(handle_projects))
         .route("/projects/resume", post(handle_project_resume))
@@ -40,7 +39,6 @@ pub fn router(pm: ProcessManager) -> Router {
         .route("/services/:name/stop", post(handle_service_stop))
         .route("/services/:name/restart", post(handle_service_restart))
         .route("/services/:name/reset", post(handle_service_reset))
-        .route("/services/:name/pty", get(handle_pty_ws))
         .route("/services/:name", get(handle_service_inspect))
         .route(
             "/instances/:instance_id/services/:name/start",
@@ -59,134 +57,15 @@ pub fn router(pm: ProcessManager) -> Router {
             post(handle_instance_service_reset),
         )
         .route(
-            "/instances/:instance_id/services/:name/pty",
-            get(handle_instance_pty_ws),
-        )
-        .route(
             "/instances/:instance_id/services/:name",
             get(handle_instance_service_inspect),
         )
         .with_state(Arc::new(pm))
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-enum PtyRequest {
-    Input { data: String },
-    Resize { rows: u16, cols: u16 },
-}
-
-async fn handle_pty_ws(
-    ws: WebSocketUpgrade,
-    Path(name): Path<String>,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_pty_socket(socket, name, pm))
-}
-
-async fn handle_instance_pty_ws(
-    ws: WebSocketUpgrade,
-    Path((instance_id, name)): Path<(ProjectInstanceId, String)>,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_instance_pty_socket(socket, instance_id, name, pm))
-}
-
-async fn handle_pty_socket(socket: WebSocket, name: String, pm: Arc<ProcessManager>) {
-    let controller = match pm.get_service_controller(&name).await {
-        Some(c) => c,
-        None => return,
-    };
-    handle_pty_controller(socket, controller).await;
-}
-
-async fn handle_instance_pty_socket(
-    socket: WebSocket,
-    instance_id: ProjectInstanceId,
-    name: String,
-    pm: Arc<ProcessManager>,
-) {
-    let controller = match pm.get_instance_service_controller(instance_id, &name).await {
-        Some(controller) => controller,
-        None => return,
-    };
-    handle_pty_controller(socket, controller).await;
-}
-
-async fn handle_pty_controller(
-    socket: WebSocket,
-    controller: Arc<tokio::sync::Mutex<dyn locald_core::service::ServiceController>>,
-) {
-    let (mut sender, mut receiver) = socket.split();
-
-    // Subscribe to PTY output
-    let mut pty_rx = {
-        let c = controller.lock().await;
-        match c.subscribe_pty() {
-            Some(rx) => rx,
-            None => return, // Service doesn't support PTY
-        }
-    };
-
-    // Task to forward PTY output to WebSocket
-    let mut send_task = tokio::spawn(async move {
-        while let Ok(data) = pty_rx.recv().await {
-            if sender
-                .send(axum::extract::ws::Message::Binary(data))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    // Task to forward WebSocket input to PTY
-    let mut recv_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = receiver.next().await {
-            match msg {
-                axum::extract::ws::Message::Text(text) => {
-                    if let Ok(req) = serde_json::from_str::<PtyRequest>(&text) {
-                        let controller = controller.lock().await;
-                        match req {
-                            PtyRequest::Input { data } => {
-                                let _ = controller.write_stdin(data.as_bytes()).await;
-                            }
-                            PtyRequest::Resize { rows, cols } => {
-                                let _ = controller.resize_pty(rows, cols).await;
-                            }
-                        }
-                    }
-                }
-                axum::extract::ws::Message::Binary(data) => {
-                    let controller = controller.lock().await;
-                    let _ = controller.write_stdin(&data).await;
-                }
-                axum::extract::ws::Message::Ping(_)
-                | axum::extract::ws::Message::Pong(_)
-                | axum::extract::ws::Message::Close(_) => {
-                    break;
-                }
-            }
-        }
-    });
-
-    tokio::select! {
-        _ = (&mut send_task) => recv_task.abort(),
-        _ = (&mut recv_task) => send_task.abort(),
-    };
-}
-
 async fn handle_state(State(pm): State<Arc<ProcessManager>>) -> impl IntoResponse {
     let services = pm.list().await;
     axum::Json(services)
-}
-
-async fn handle_ws(
-    ws: WebSocketUpgrade,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, pm))
 }
 
 async fn handle_events(
@@ -240,32 +119,6 @@ async fn next_event_batch(
             )
         }
         Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
-    }
-}
-
-async fn handle_socket(mut socket: WebSocket, pm: Arc<ProcessManager>) {
-    let mut rx = pm.log_sender().subscribe();
-    let recent = pm.get_recent_logs();
-    for entry in recent {
-        if let Ok(msg) = serde_json::to_string(&entry)
-            && socket
-                .send(axum::extract::ws::Message::Text(msg))
-                .await
-                .is_err()
-        {
-            return;
-        }
-    }
-
-    while let Ok(entry) = rx.recv().await {
-        if let Ok(msg) = serde_json::to_string(&entry)
-            && socket
-                .send(axum::extract::ws::Message::Text(msg))
-                .await
-                .is_err()
-        {
-            break;
-        }
     }
 }
 

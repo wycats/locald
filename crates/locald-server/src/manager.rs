@@ -321,6 +321,7 @@ impl ProcessManager {
             .await
     }
 
+    #[cfg(test)]
     pub async fn get_service_controller(
         &self,
         name: &str,
@@ -330,16 +331,7 @@ impl ProcessManager {
         Self::controller_for_key(&services, &key)
     }
 
-    pub(crate) async fn get_instance_service_controller(
-        &self,
-        instance_id: ProjectInstanceId,
-        name: &str,
-    ) -> Option<Arc<tokio::sync::Mutex<dyn ServiceController>>> {
-        let services = self.services.lock().await;
-        let key = Self::service_key_for_instance(&services, instance_id, name)?;
-        Self::controller_for_key(&services, &key)
-    }
-
+    #[cfg(test)]
     fn controller_for_key(
         services: &HashMap<ServiceKey, Service>,
         key: &ServiceKey,

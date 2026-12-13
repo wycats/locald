@@ -34,17 +34,6 @@ export interface ServiceStatus {
 	constellation: string | null;
 	warnings: string[];
 	publication?: PublicationStatus;
-	metrics?: ServiceMetrics;
-	cpu_history?: number[];
-}
-
-export interface ServiceMetrics {
-	name: string;
-	instance_id: string | null;
-	service_name: string | null;
-	cpu_percent: number;
-	memory_bytes: number;
-	timestamp: number;
 }
 
 export interface LogEntry {

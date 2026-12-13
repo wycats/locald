@@ -1,5 +1,5 @@
 import { writable, derived } from 'svelte/store';
-import { serviceIdentity, type ServiceStatus, type ServiceMetrics } from '$lib/types';
+import { serviceIdentity, type ServiceStatus } from '$lib/types';
 import { getServices } from '$lib/api';
 
 export const servicesLoading = writable<boolean>(true);
@@ -77,55 +77,6 @@ function createServicesStore() {
 					return newServices.sort((a, b) => a.name.localeCompare(b.name));
 				}
 			});
-		},
-		handleEvent: (event: { type: string; data: unknown }) => {
-			if (event.type === 'ServiceUpdate') {
-				const updatedService = event.data as ServiceStatus;
-				recordStateChange();
-				mutate((services) => {
-					const identity = serviceIdentity(updatedService);
-					const index = services.findIndex((s) => serviceIdentity(s) === identity);
-					if (index !== -1) {
-						const newServices = [...services];
-						// Preserve metrics/history across status updates
-						const oldService = newServices[index];
-						newServices[index] = {
-							...updatedService,
-							metrics: oldService.metrics,
-							cpu_history: oldService.cpu_history
-						};
-						return newServices;
-					} else {
-						const newServices = [...services, updatedService];
-						return newServices.sort((a, b) => a.name.localeCompare(b.name));
-					}
-				});
-			} else if (event.type === 'Metrics') {
-				const metrics = event.data as ServiceMetrics;
-				recordStateChange();
-				mutate((services) => {
-					const identity = serviceIdentity(metrics);
-					const index = services.findIndex((s) => serviceIdentity(s) === identity);
-					if (index !== -1) {
-						const newServices = [...services];
-						const oldService = newServices[index];
-						const history = oldService.cpu_history
-							? [...oldService.cpu_history]
-							: Array(20).fill(0);
-
-						history.push(metrics.cpu_percent);
-						if (history.length > 20) history.shift();
-
-						newServices[index] = {
-							...oldService,
-							metrics,
-							cpu_history: history
-						};
-						return newServices;
-					}
-					return services;
-				});
-			}
 		}
 	};
 }

@@ -1329,17 +1329,7 @@ impl ProcessManager {
         Ok(info)
     }
 
-    pub fn spawn_metrics_collector(&self) {
-        let manager = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                interval.tick().await;
-                manager.collect_metrics().await;
-            }
-        });
-    }
-
+    #[cfg(test)]
     pub(super) async fn collect_metrics(&self) {
         let services = {
             let services = self.services.lock().await;

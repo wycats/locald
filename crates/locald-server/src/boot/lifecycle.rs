@@ -30,7 +30,6 @@ pub(super) async fn async_main(
     let startup_policy = policy::load_startup_policy(&progress).await?;
     let (manager, notify_path) =
         recovery::recover_catalog_and_manager(startup_policy.sandbox, log_tx, &progress).await?;
-    manager.spawn_metrics_collector();
 
     let data_dir = directories::ProjectDirs::from("com", "locald", "locald")
         .map(|dirs| dirs.data_local_dir().to_path_buf())
