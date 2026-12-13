@@ -126,7 +126,6 @@ mod tests {
         feature = "experimental-cnb",
         feature = "experimental-containers",
         feature = "experimental-plugins",
-        feature = "experimental-vmm",
     )))]
     fn cli_manifest_matches_committed_surface() {
         let manifest = from_clap_command(Cli::command());

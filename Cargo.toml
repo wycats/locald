@@ -12,26 +12,22 @@ members = [
     "crates/locald-utils",
     "crates/locald-oci",
     "crates/cnb-client",
-    "crates/locald-vmm",
     "crates/xtask",
     "crates/locald-helper",
     "crates/locald-helper-protocol",
     "crates/locald-hosts",
     "crates/locald-publisher-protocol",
     "crates/locald-publisher-client",
-    "tools/fetch-kernel",
     "vendor/xpc-connection",
 ]
-# Cross-platform crates. Platform-specific crates (locald-shim, locald-vmm,
-# locald-e2e = Linux-only; locald-agent = macOS-only) are still workspace
-# members but excluded from default operations.
+# Cross-platform crates. Platform-specific crates (locald-shim,
+# locald-e2e = Linux-only; locald-agent = macOS-only) and example crates
+# are still workspace members but excluded from default operations.
 default-members = [
     "crates/locald-server",
     "crates/locald-cli",
     "crates/locald-core",
     "crates/locald-builder",
-    "examples/cnb-test/rust-extractor",
-    "examples/oci-example",
     "crates/locald-utils",
     "crates/locald-oci",
     "crates/locald-hosts",
@@ -39,7 +35,6 @@ default-members = [
     "crates/locald-publisher-client",
     "crates/cnb-client",
     "crates/xtask",
-    "tools/fetch-kernel",
 ]
 resolver = "3"
 

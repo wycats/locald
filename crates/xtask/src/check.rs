@@ -327,9 +327,7 @@ fn should_skip_rust_for_host_os(changed_files: &[String], host_os: &str) -> bool
 
     match host_os {
         "macos" => rust_files.iter().all(|path| {
-            path.starts_with("crates/locald-shim/")
-                || path.starts_with("crates/locald-vmm/")
-                || path.starts_with("e2e/rust/locald-e2e/")
+            path.starts_with("crates/locald-shim/") || path.starts_with("e2e/rust/locald-e2e/")
         }),
         "linux" => rust_files.iter().all(|path| {
             path.starts_with("crates/locald-agent/") || path.starts_with("crates/locald-helper/")
@@ -717,7 +715,6 @@ mod tests {
     fn pre_push_skips_non_host_platform_only_rust_diffs() {
         let linux_only = vec![
             "crates/locald-shim/src/main.rs".to_string(),
-            "crates/locald-vmm/src/lib.rs".to_string(),
             "e2e/rust/locald-e2e/tests/daemon_lifecycle.rs".to_string(),
             "docs/notes.md".to_string(),
         ];
