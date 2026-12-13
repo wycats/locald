@@ -2,8 +2,10 @@ use super::project_commands::EnsureProjectIntent;
 use super::{ConfigLoader, ProcessManager, Registry, ServiceRuntime};
 use anyhow::{Context, Result, ensure};
 use locald_core::{
-    ProjectDiscovery, ProjectInstanceId, ProjectInstanceOrigin, config::LocaldConfig,
-    ipc::EnsureProjectResult, project::DraftInfo,
+    ProjectDiscovery, ProjectInstanceId, ProjectInstanceOrigin,
+    config::LocaldConfig,
+    ipc::EnsureProjectResult,
+    project::{DraftInfo, DraftTerminalOutcome},
 };
 use std::{
     collections::HashMap,
@@ -172,7 +174,10 @@ impl ProcessManager {
             self.drafts
                 .set_terminal(
                     &path,
-                    Some(format!("Could not start this draft: {error:#}")),
+                    Some((
+                        DraftTerminalOutcome::Failed,
+                        format!("Could not start this draft: {error:#}"),
+                    )),
                 )
                 .await?;
         }
@@ -245,9 +250,9 @@ impl ProcessManager {
         if draft.established {
             return Ok(());
         }
-        if let Some(message) = self.draft_completed_outcome(instance).await {
+        if let Some((outcome, message)) = self.draft_completed_outcome(instance).await {
             self.drafts
-                .set_terminal(path, Some(message.clone()))
+                .set_terminal(path, Some((outcome, message.clone())))
                 .await?;
             anyhow::bail!("{message}");
         }
@@ -257,7 +262,7 @@ impl ProcessManager {
     pub(super) async fn draft_completed_outcome(
         &self,
         instance: locald_core::ProjectInstanceId,
-    ) -> Option<String> {
+    ) -> Option<(DraftTerminalOutcome, String)> {
         let controllers = self
             .services
             .lock()
@@ -272,7 +277,19 @@ impl ProcessManager {
         for controller in controllers {
             let outcome = controller.lock().await.completed_successfully();
             if let Some(success) = outcome {
-                return Some(if success { "Finished. This command exited successfully. Resume explicitly to run it again." } else { "The command exited with an error. Inspect its logs and repair the command before resuming." }.to_owned());
+                return Some(if success {
+                    (
+                        DraftTerminalOutcome::Succeeded,
+                        "Finished. This command exited successfully. Resume explicitly to run it again."
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        DraftTerminalOutcome::Failed,
+                        "The command exited with an error. Inspect its logs and repair the command before resuming."
+                            .to_owned(),
+                    )
+                });
             }
         }
         None

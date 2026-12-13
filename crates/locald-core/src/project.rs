@@ -89,6 +89,16 @@ pub enum ProjectFilter {
     All,
 }
 
+/// Structured outcome of a completed local draft attempt.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftTerminalOutcome {
+    /// The draft command exited with status 0.
+    Succeeded,
+    /// The draft command exited with an error or failed before becoming ready.
+    Failed,
+}
+
 /// A local declaration that has not yet been saved in the checkout.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct DraftInfo {
@@ -96,6 +106,9 @@ pub struct DraftInfo {
     pub configuration: String,
     /// Why the last attempt ended; explicit Resume may retry it.
     pub terminal: Option<String>,
+    /// Typed terminal outcome when the last attempt ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<DraftTerminalOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

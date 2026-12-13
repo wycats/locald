@@ -1181,7 +1181,10 @@ impl ProcessManager {
                     .await;
                     let failure = if action.is_err() {
                         Some(self.draft_completed_outcome(instance_id).await.unwrap_or_else(|| {
-                            "The command did not become ready. Inspect its logs, repair the command, then Resume to retry.".to_owned()
+                            (
+                                locald_core::DraftTerminalOutcome::Failed,
+                                "The command did not become ready. Inspect its logs, repair the command, then Resume to retry.".to_owned(),
+                            )
                         }))
                     } else {
                         None

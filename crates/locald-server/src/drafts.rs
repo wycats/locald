@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use locald_core::config::{
     ExecServiceConfig, LocaldConfig, ProjectConfig, ServiceConfig, TypedServiceConfig,
 };
+use locald_core::project::DraftTerminalOutcome;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,6 +37,9 @@ pub(crate) struct Draft {
     /// Terminal attempts require explicit retry, including after daemon restart.
     #[serde(default)]
     pub terminal: Option<String>,
+    /// Typed outcome of a terminal draft attempt.
+    #[serde(default)]
+    pub terminal_outcome: Option<DraftTerminalOutcome>,
 }
 
 #[allow(
@@ -121,12 +125,20 @@ impl DraftStore {
         tokio::task::spawn_blocking(move || store.create_blocking(&path, command, name)).await?
     }
 
-    pub(crate) async fn set_terminal(&self, path: &Path, terminal: Option<String>) -> Result<()> {
+    pub(crate) async fn set_terminal(
+        &self,
+        path: &Path,
+        terminal: Option<(DraftTerminalOutcome, String)>,
+    ) -> Result<()> {
         let (store, path) = (self.clone(), path.to_owned());
         tokio::task::spawn_blocking(move || store.set_terminal_blocking(&path, terminal)).await?
     }
 
-    pub(crate) async fn record_attempt(&self, path: &Path, failure: Option<String>) -> Result<()> {
+    pub(crate) async fn record_attempt(
+        &self,
+        path: &Path,
+        failure: Option<(DraftTerminalOutcome, String)>,
+    ) -> Result<()> {
         let (store, path) = (self.clone(), path.to_owned());
         tokio::task::spawn_blocking(move || {
             let lock = store.operation_lock(&path)?;
@@ -134,13 +146,19 @@ impl DraftStore {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
             if let Some(mut draft) = store.read_locked(&path)? {
-                if failure.is_none() {
-                    draft.established = true;
-                    draft.terminal = None;
-                    store.write_locked(&draft)?;
-                } else if !draft.established {
-                    draft.terminal = failure;
-                    store.write_locked(&draft)?;
+                match failure {
+                    None => {
+                        draft.established = true;
+                        draft.terminal = None;
+                        draft.terminal_outcome = None;
+                        store.write_locked(&draft)?;
+                    }
+                    Some((outcome, message)) if !draft.established => {
+                        draft.terminal = Some(message);
+                        draft.terminal_outcome = Some(outcome);
+                        store.write_locked(&draft)?;
+                    }
+                    Some(_) => {}
                 }
             }
             Ok(())
@@ -275,18 +293,32 @@ impl DraftStore {
             established: false,
             save_pending: false,
             terminal: None,
+            terminal_outcome: None,
         };
         self.write_locked(&draft)?;
         Ok(draft)
     }
 
-    fn set_terminal_blocking(&self, path: &Path, terminal: Option<String>) -> Result<()> {
+    fn set_terminal_blocking(
+        &self,
+        path: &Path,
+        terminal: Option<(DraftTerminalOutcome, String)>,
+    ) -> Result<()> {
         let lock = self.operation_lock(path)?;
         let _guard = lock
             .lock()
             .map_err(|_| anyhow::anyhow!("draft store lock poisoned"))?;
         if let Some(mut draft) = self.read_locked(path)? {
-            draft.terminal = terminal;
+            match terminal {
+                Some((outcome, message)) => {
+                    draft.terminal = Some(message);
+                    draft.terminal_outcome = Some(outcome);
+                }
+                None => {
+                    draft.terminal = None;
+                    draft.terminal_outcome = None;
+                }
+            }
             self.write_locked(&draft)?;
         }
         Ok(())
@@ -352,10 +384,23 @@ impl Draft {
     pub(crate) fn contents(&self) -> Result<String> {
         Ok(toml::to_string_pretty(&self.config)?)
     }
+    pub(crate) fn resolved_terminal_outcome(&self) -> Option<DraftTerminalOutcome> {
+        self.terminal_outcome.or_else(|| {
+            self.terminal.as_deref().map(|message| {
+                if message.starts_with("Finished.") {
+                    DraftTerminalOutcome::Succeeded
+                } else {
+                    DraftTerminalOutcome::Failed
+                }
+            })
+        })
+    }
+
     pub(crate) fn info(&self) -> Result<locald_core::project::DraftInfo> {
         Ok(locald_core::project::DraftInfo {
             configuration: self.contents()?,
             terminal: self.terminal.clone(),
+            terminal_outcome: self.resolved_terminal_outcome(),
         })
     }
 }
@@ -556,6 +601,32 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(path.join("locald.toml")).unwrap(),
             draft.contents().unwrap()
+        );
+    }
+
+    #[test]
+    fn typed_terminal_outcome_persists_and_projects_into_draft_info() {
+        let (_root, store, path) = fixture();
+        store
+            .create_blocking(&path, "echo ok".into(), "web".into())
+            .unwrap();
+        store
+            .set_terminal_blocking(
+                &path,
+                Some((
+                    DraftTerminalOutcome::Succeeded,
+                    "Completed without error.".into(),
+                )),
+            )
+            .unwrap();
+        let recovered = store.read_blocking(&path).unwrap().unwrap();
+        assert_eq!(
+            recovered.resolved_terminal_outcome(),
+            Some(DraftTerminalOutcome::Succeeded)
+        );
+        assert_eq!(
+            recovered.info().unwrap().terminal_outcome,
+            Some(DraftTerminalOutcome::Succeeded)
         );
     }
 }
