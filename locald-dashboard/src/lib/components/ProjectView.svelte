@@ -446,10 +446,12 @@
 	.service-indicator[data-condition='ready'] {
 		background: #7dcba3;
 	}
+	.status[data-state='verifying'] i,
 	.status[data-state='starting'] i,
 	.service-indicator[data-condition='starting'] {
 		background: #d9bb76;
 	}
+	.status[data-state='verifying'],
 	.status[data-state='starting'] {
 		color: #d9bb76;
 	}

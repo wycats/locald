@@ -8,7 +8,9 @@ export function projectVerificationPending(
 	availability: ProjectAvailabilityStatus | null | undefined
 ): boolean {
 	return (
-		availability?.reasons.some((reason) => reason.code === 'project_verification_pending') ?? false
+		availability?.state === 'verifying' ||
+		(availability?.reasons.some((reason) => reason.code === 'project_verification_pending') ??
+			false)
 	);
 }
 

@@ -334,7 +334,7 @@ impl ProcessManager {
         };
         ProjectAvailabilityStatus {
             desired: false,
-            state: ProjectLifecycleState::Starting,
+            state: ProjectLifecycleState::Verifying,
             always_on: false,
             paused: false,
             reasons: vec![AvailabilityReason {

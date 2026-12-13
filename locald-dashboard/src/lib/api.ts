@@ -74,6 +74,7 @@ export type DemandKind =
 	| 'stopped_page_resume';
 
 export type ProjectLifecycleState =
+	| 'verifying'
 	| 'starting'
 	| 'ready'
 	| 'degraded'

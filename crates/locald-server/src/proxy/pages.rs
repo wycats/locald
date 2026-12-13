@@ -325,6 +325,9 @@ pub(super) fn unavailable_project_response(
             Some(ProjectLifecycleState::Missing) => {
                 "Restore the project worktree, then run <code>locald up</code> from that directory."
             }
+            Some(ProjectLifecycleState::Verifying) => {
+                "locald is checking this project's checkout and previous processes before routing traffic. Open the dashboard to inspect startup checks."
+            }
             Some(ProjectLifecycleState::Starting) => {
                 "This project is already starting. Open the dashboard to inspect its service status and logs."
             }

@@ -35,7 +35,8 @@ export function currentSection(project: ProjectGroup): EverydaySection {
 		)
 	)
 		return 'Attention';
-	if (state && ['ready', 'starting', 'cooling_down', 'degraded'].includes(state)) return 'Running';
+	if (state && ['ready', 'verifying', 'starting', 'cooling_down', 'degraded'].includes(state))
+		return 'Running';
 	if (
 		project.services.some(
 			(service) =>
