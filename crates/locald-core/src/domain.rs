@@ -435,11 +435,9 @@ impl Default for DomainIndex {
 const PLATFORM_DOMAINS: &[(&str, PlatformDomain)] = &[
     ("localhost", PlatformDomain::Dashboard),
     ("locald.localhost", PlatformDomain::Dashboard),
-    ("locald.local", PlatformDomain::Dashboard),
     ("docs.localhost", PlatformDomain::Docs),
     ("docs.local", PlatformDomain::Docs),
     ("dev.locald.localhost", PlatformDomain::DashboardDev),
-    ("dev.locald.local", PlatformDomain::DashboardDev),
     ("dev.docs.localhost", PlatformDomain::DocsDev),
     ("dev.docs.local", PlatformDomain::DocsDev),
 ];
@@ -1073,12 +1071,7 @@ mod tests {
                 .into_iter()
                 .map(|domain| domain.to_string())
                 .collect::<Vec<_>>(),
-            [
-                "dev.docs.local",
-                "dev.locald.local",
-                "docs.local",
-                "locald.local",
-            ]
+            ["dev.docs.local", "docs.local",]
         );
     }
 
@@ -1101,13 +1094,7 @@ mod tests {
                 .into_iter()
                 .map(|domain| domain.to_string())
                 .collect::<Vec<_>>(),
-            [
-                "app.localhost",
-                "dev.docs.local",
-                "dev.locald.local",
-                "docs.local",
-                "locald.local",
-            ]
+            ["app.localhost", "dev.docs.local", "docs.local",]
         );
     }
 

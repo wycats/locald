@@ -192,12 +192,10 @@ pub struct RuntimeState {
 }
 
 /// Commands supported by controllers beyond start/stop.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum ServiceCommand {
     /// Reset the service to its initial state (e.g., wipe data).
     Reset,
-    /// Custom command (e.g., "run-migration").
-    Custom(String, Vec<String>),
 }
 
 /// A controller manages the lifecycle and runtime I/O for a single service.
