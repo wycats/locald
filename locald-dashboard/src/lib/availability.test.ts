@@ -25,12 +25,13 @@ function status(overrides: Partial<ProjectAvailabilityStatus> = {}): ProjectAvai
 describe('project availability presentation', () => {
 	it('keeps an unverified setting unknown while allowing Pause without offering Resume', () => {
 		const pending = status({
-			state: 'starting',
+			state: 'verifying',
 			desired: false,
 			always_on: false,
 			reasons: [{ code: 'project_verification_pending', message: 'Checking the checkout.' }]
 		});
 		expect(availabilityLabel(pending)).toBe('Checking');
+		expect(availabilityLabel(status({ state: 'verifying', reasons: [] }))).toBe('Checking');
 		expect(keepAvailable(pending, { now: 0, current: true })).toMatchObject({
 			enabled: null,
 			changeable: false

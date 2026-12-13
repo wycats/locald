@@ -2660,7 +2660,7 @@ domains = ["workbench"]
     std::fs::rename(&policy_path, &retained_policy_path).unwrap();
     let pending = restarted.project_status(&project_path).await.unwrap();
     let pending_availability = pending.availability.unwrap();
-    assert_eq!(pending_availability.state, ProjectLifecycleState::Starting);
+    assert_eq!(pending_availability.state, ProjectLifecycleState::Verifying);
     assert!(!pending_availability.paused);
     assert_eq!(
         pending_availability.reasons[0].code,
@@ -2690,7 +2690,7 @@ domains = ["workbench"]
             .as_deref()
             .is_some_and(|error| error.contains("availability policy is missing"))
     );
-    assert_eq!(failed.state, ProjectLifecycleState::Starting);
+    assert_eq!(failed.state, ProjectLifecycleState::Verifying);
     assert!(!failed.paused);
     std::fs::rename(&retained_policy_path, &policy_path).unwrap();
 

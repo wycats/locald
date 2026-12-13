@@ -15,6 +15,15 @@ use uuid::Uuid;
 
 const START_SECONDS: u64 = 1_000_000;
 
+#[test]
+fn verifying_lifecycle_state_serializes_and_displays_distinctly() {
+    assert_eq!(ProjectLifecycleState::Verifying.to_string(), "Verifying");
+    let encoded = serde_json::to_string(&ProjectLifecycleState::Verifying).unwrap();
+    assert_eq!(encoded, "\"verifying\"");
+    let decoded: ProjectLifecycleState = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, ProjectLifecycleState::Verifying);
+}
+
 #[derive(Debug, Clone)]
 struct FakeClock {
     seconds: Arc<AtomicU64>,
