@@ -126,9 +126,6 @@ pub mod toolbar;
 
 #[cfg(test)]
 mod proxy_test;
-#[cfg(test)]
-mod test_create;
-
 pub use boot::{ShutdownReason, run_with_preflight};
 
 use locald_core::storage::atomic::path_entry_exists;

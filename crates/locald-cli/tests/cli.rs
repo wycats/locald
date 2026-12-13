@@ -101,7 +101,6 @@ fn cli_tests() {
     if cfg!(feature = "experimental-cnb")
         || cfg!(feature = "experimental-containers")
         || cfg!(feature = "experimental-plugins")
-        || cfg!(feature = "experimental-vmm")
     {
         t.case("tests/cmd/help-nightly.md");
     } else {

@@ -29,7 +29,6 @@ channel-beta = ["channel-stable"]
 channel-nightly = [
     "channel-beta",
     "experimental-plugins",
-    "experimental-vmm",
     "experimental-cnb",
     "experimental-containers",
 ]
@@ -38,8 +37,6 @@ channel-nightly = [
 # Experimental feature flags
 # -----------------------------------------------------------------------------
 experimental-plugins = [] # WASM plugin system (locald plugin ...)
-experimental-vmm = [
-] # Placeholder for planned VMM support; no functionality yet
 experimental-cnb = [] # Cloud Native Buildpacks (locald build)
 experimental-containers = [] # OCI container execution (locald container ...)
 

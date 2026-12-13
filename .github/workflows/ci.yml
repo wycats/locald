@@ -694,7 +694,6 @@ jobs:
             --workspace \
             ${{ matrix.cargo_args }} \
             --exclude locald-shim \
-            --exclude locald-vmm \
             --exclude locald-e2e
 
       - name: Run CLI and macOS integration tests (${{ matrix.label }})

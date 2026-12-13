@@ -19,9 +19,6 @@ fn enabled_features() -> Vec<&'static str> {
     #[cfg(feature = "experimental-plugins")]
     features.push("plugins");
 
-    #[cfg(feature = "experimental-vmm")]
-    features.push("vmm");
-
     #[cfg(feature = "experimental-cnb")]
     features.push("cnb");
 
