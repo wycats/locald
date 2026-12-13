@@ -1,4 +1,4 @@
-import type { ServiceInspectResponse, ServiceStatus } from './types';
+import type { ServiceStatus } from './types';
 import { connection } from '$lib/stores/connection';
 
 export async function getServices(): Promise<ServiceStatus[]> {
@@ -10,10 +10,10 @@ export async function getServices(): Promise<ServiceStatus[]> {
 }
 
 function serviceApiPath(name: string, instanceId: string | null): string {
-	const encodedName = encodeURIComponent(name);
-	return instanceId
-		? `/api/instances/${encodeURIComponent(instanceId)}/services/${encodedName}`
-		: `/api/services/${encodedName}`;
+	if (!instanceId) {
+		throw new Error(`Missing project instance ID for service ${name}`);
+	}
+	return `/api/instances/${encodeURIComponent(instanceId)}/services/${encodeURIComponent(name)}`;
 }
 
 export async function startService(name: string, instanceId: string | null): Promise<void> {
@@ -152,17 +152,6 @@ export async function setProjectAlwaysOn(path: string, enabled: boolean): Promis
 
 import { services } from '$lib/stores/services';
 import { logs } from '$lib/stores/logs';
-
-export async function getServiceInspect(
-	name: string,
-	instanceId: string | null
-): Promise<ServiceInspectResponse> {
-	const res = await fetch(serviceApiPath(name, instanceId));
-	if (!res.ok) {
-		throw new Error(`Failed to inspect service ${name}`);
-	}
-	return res.json();
-}
 
 let eventSource: EventSource | null = null;
 let lifecycleChangeCallback: (() => void) | undefined;

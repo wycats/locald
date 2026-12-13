@@ -3555,7 +3555,9 @@ async fn service_start_route_semantically_resumes_a_paused_project() {
 
     let response = crate::api::router(manager.clone())
         .oneshot(
-            Request::post("/services/paused-service-start:web/start")
+            Request::post(format!("/instances/{instance_id}/services/web/start"))
+                .header("host", "locald.localhost")
+                .header("origin", "https://locald.localhost")
                 .body(Body::empty())
                 .expect("build paused service-start request"),
         )
