@@ -1,13 +1,47 @@
 use super::project_commands::EnsureProjectIntent;
 use super::{ConfigLoader, ProcessManager, Registry, ServiceRuntime};
 use anyhow::{Context, Result, ensure};
-use locald_core::{config::LocaldConfig, ipc::EnsureProjectResult, project::DraftInfo};
+use locald_core::{
+    ProjectDiscovery, ProjectInstanceId, ProjectInstanceOrigin, config::LocaldConfig,
+    ipc::EnsureProjectResult, project::DraftInfo,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
 
 impl ProcessManager {
+    fn registered_instance_for_discovery(
+        registry: &Registry,
+        discovery: &ProjectDiscovery,
+    ) -> Option<ProjectInstanceId> {
+        match discovery.git_project_instance_id() {
+            Some(instance_id) => registry
+                .instances
+                .contains_key(&instance_id)
+                .then_some(instance_id),
+            None => Self::non_git_instance_for_path(registry, discovery.project_root()),
+        }
+    }
+
+    fn non_git_instance_for_path(registry: &Registry, path: &Path) -> Option<ProjectInstanceId> {
+        registry
+            .instances
+            .iter()
+            .filter(|(_, record)| matches!(record.origin, ProjectInstanceOrigin::NonGit))
+            .filter(|(_, record)| {
+                record.current_path.as_deref() == Some(path) || record.last_known_path == path
+            })
+            .max_by_key(|(id, record)| {
+                (
+                    record.current_path.as_deref() == Some(path),
+                    record.last_seen,
+                    **id,
+                )
+            })
+            .map(|(id, _)| *id)
+    }
+
     async fn draft_operation(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = self
             .draft_operations

@@ -243,25 +243,6 @@ pub(super) async fn handle_connection(
             Ok(()) => ok_or_error(manager.editor_release_project(project_path, &editor).await),
             Err(error) => IpcResponse::Error(format!("{error:#}")),
         },
-        IpcRequest::AgentInspectProject { context } => {
-            match auth::validate_agent_adapter(&stream, &context) {
-                Ok(()) => match manager.agent_inspect_project(&context).await {
-                    Ok(status) => IpcResponse::AgentProject(status),
-                    Err(error) => auth::agent_operation_error("inspection", &error),
-                },
-                Err(error) => auth::agent_authentication_error(&error),
-            }
-        }
-        IpcRequest::AgentEnsureProject {
-            context,
-            launch_path,
-        } => match auth::validate_agent_adapter(&stream, &context) {
-            Ok(()) => match manager.agent_ensure_project(&context, launch_path).await {
-                Ok(status) => IpcResponse::AgentProject(status),
-                Err(error) => auth::agent_operation_error("ensure", &error),
-            },
-            Err(error) => auth::agent_authentication_error(&error),
-        },
         IpcRequest::ResolvePublishedEndpointProject { project_locator } => {
             match auth::authenticate_same_daemon_user(&stream) {
                 Ok(()) => map_or_error(

@@ -1,16 +1,11 @@
 use std::ffi::{OsStr, OsString};
-#[cfg(target_os = "macos")]
-use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use locald_core::DemandKey;
 use locald_core::project::EditorSession;
-use locald_core::{AgentWorkspaceContext, DemandKey, IpcResponse};
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 use tokio::net::UnixStream;
-use tracing::warn;
-
-use crate::agent_context::AgentWorkspaceResolutionError;
 
 pub(super) fn authenticated_peer_pid(stream: &UnixStream) -> Result<u32> {
     let credentials = stream
@@ -211,112 +206,4 @@ where
 
 pub(super) fn validate_editor_session(stream: &UnixStream, editor: &EditorSession) -> Result<()> {
     validate_editor_session_with(stream, editor, validate_editor_process_chain)
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn authenticated_peer_audit_token(stream: &UnixStream) -> Result<[u8; 32]> {
-    let mut token = [0_u8; 32];
-    let mut length =
-        libc::socklen_t::try_from(token.len()).context("audit token length was invalid")?;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERTOKEN,
-            token.as_mut_ptr().cast(),
-            &raw mut length,
-        )
-    };
-    if result == -1 {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to read kernel-authenticated agent-adapter audit token");
-    }
-    anyhow::ensure!(
-        usize::try_from(length).ok() == Some(token.len()),
-        "kernel-authenticated agent-adapter audit token had an invalid length"
-    );
-    Ok(token)
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn validate_agent_adapter_credential(
-    stream: &UnixStream,
-    daemon_executable: &Path,
-) -> Result<()> {
-    let requirement =
-        locald_helper_protocol::code_signing::designated_requirement_for_path(daemon_executable)
-            .context("failed to derive the running locald code requirement")?;
-    let audit_token = authenticated_peer_audit_token(stream)?;
-    locald_helper_protocol::code_signing::audit_token_satisfies_requirement(
-        &audit_token,
-        &requirement,
-    )
-    .context("agent adapter does not satisfy the running locald code requirement")
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(super) fn validate_agent_adapter_credential(
-    _stream: &UnixStream,
-    _daemon_executable: &Path,
-) -> Result<()> {
-    // Executable-path equality is not an authentication boundary on platforms
-    // where same-UID callers can inject code into an otherwise approved image.
-    anyhow::bail!(
-        "ambient agent adapter authentication requires macOS audit-token code signing in this release"
-    )
-}
-
-pub(super) fn validate_agent_adapter_with<ValidateProcess>(
-    stream: &UnixStream,
-    context: &AgentWorkspaceContext,
-    validate_process: ValidateProcess,
-) -> Result<()>
-where
-    ValidateProcess: FnOnce(u32, u32, &Path) -> Result<()>,
-{
-    context.validate().map_err(anyhow::Error::new)?;
-    let credentials = stream
-        .peer_cred()
-        .context("failed to read kernel-authenticated agent-adapter IPC credentials")?;
-    let daemon_uid = nix::unistd::geteuid().as_raw();
-    anyhow::ensure!(
-        credentials.uid() == daemon_uid,
-        "agent adapter UID {} does not match locald daemon UID {daemon_uid}",
-        credentials.uid()
-    );
-    let peer_pid = authenticated_peer_pid(stream)?;
-    let daemon_executable =
-        std::env::current_exe().context("failed to resolve the running locald executable")?;
-    validate_process(peer_pid, daemon_uid, &daemon_executable)
-}
-
-pub(super) fn validate_agent_adapter(
-    stream: &UnixStream,
-    context: &AgentWorkspaceContext,
-) -> Result<()> {
-    validate_agent_adapter_with(stream, context, |_, _, daemon_executable| {
-        validate_agent_adapter_credential(stream, daemon_executable)
-    })
-}
-
-pub(super) fn agent_authentication_error(error: &anyhow::Error) -> IpcResponse {
-    warn!("Rejected ambient agent adapter: {error:#}");
-    IpcResponse::Error(
-        "locald rejected the agent adapter; restart it from the installed locald executable"
-            .to_owned(),
-    )
-}
-
-pub(super) fn agent_operation_error(operation: &str, error: &anyhow::Error) -> IpcResponse {
-    warn!("Ambient agent {operation} failed: {error:#}");
-    if let Some(resolution) = error.downcast_ref::<AgentWorkspaceResolutionError>() {
-        return IpcResponse::Error(format!(
-            "ambient project {operation} failed: {}",
-            resolution.safe_message()
-        ));
-    }
-    IpcResponse::Error(format!(
-        "ambient project {operation} failed; inspect `locald status` and project logs for details"
-    ))
 }
