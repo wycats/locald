@@ -118,7 +118,8 @@ pub mod identity;
 pub mod project;
 #[doc(inline)]
 pub use project::{
-    DraftInfo, EditorSession, ProjectFilter, ProjectListEntry, ProjectSection, ProjectStatusInfo,
+    DraftInfo, DraftTerminalOutcome, EditorSession, ProjectFilter, ProjectListEntry,
+    ProjectSection, ProjectStatusInfo,
 };
 pub mod resolver;
 pub mod worktree;

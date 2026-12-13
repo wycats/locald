@@ -272,7 +272,13 @@ impl ProcessManager {
             self.active_path_for_instance(instance_id).await
         {
             match self.drafts.read_metadata(&path).await {
-                Ok(draft) => (draft.and_then(|draft| draft.terminal), None),
+                Ok(draft) => (
+                    draft.and_then(|draft| {
+                        let outcome = draft.resolved_terminal_outcome()?;
+                        draft.terminal.map(|message| (outcome, message))
+                    }),
+                    None,
+                ),
                 Err(error) => (
                     None,
                     Some(format!(
@@ -293,16 +299,16 @@ impl ProcessManager {
             next_transition_at,
             last_error,
         };
-        if let Some(terminal) = terminal {
+        if let Some((outcome, terminal)) = terminal {
             status.next_transition_at = None;
             status
                 .reasons
                 .retain(|reason| reason.code != "convergence_failed");
             status.reasons.push(AvailabilityReason {
                 code: "draft_attempt_ended".to_owned(),
-                message: terminal.clone(),
+                message: terminal,
             });
-            if !status.paused && terminal.starts_with("Finished.") {
+            if !status.paused && outcome == locald_core::DraftTerminalOutcome::Succeeded {
                 status.state = ProjectLifecycleState::Stopped;
                 status.last_error = None;
             }

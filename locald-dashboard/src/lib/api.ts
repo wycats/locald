@@ -59,7 +59,11 @@ export async function restartAllServices(): Promise<void> {
 }
 
 export interface ProjectListEntry {
-	draft?: { configuration: string; terminal: string | null };
+	draft?: {
+		configuration: string;
+		terminal: string | null;
+		terminal_outcome?: 'succeeded' | 'failed';
+	};
 	project_path: string;
 	project_name: string | null;
 	is_running: boolean;

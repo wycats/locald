@@ -164,7 +164,8 @@
 					<span class="fact-label">Status</span>
 					<span class="status" data-state={project.availability?.state}
 						><i></i>{!project.availability?.paused &&
-						project.draft?.terminal?.startsWith('Finished.')
+						(project.draft?.terminal_outcome === 'succeeded' ||
+							project.draft?.terminal?.startsWith('Finished.'))
 							? 'Finished'
 							: availabilityState}</span
 					>
