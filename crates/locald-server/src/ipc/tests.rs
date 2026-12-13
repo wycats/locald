@@ -1,13 +1,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use locald_core::ipc::LogEntry;
 use locald_core::project::EditorSession;
-use locald_core::{
-    AGENT_ADAPTER_PROTOCOL_VERSION, AgentConversationKey, AgentWorkspaceContext, DemandKey,
-    IpcRequest, IpcResponse,
-};
+use locald_core::{DemandKey, IpcRequest, IpcResponse};
 use locald_publisher_protocol::{AbsolutePath, DaemonEpoch, PublishedEndpointProtocolInfo};
 use sysinfo::{ProcessRefreshKind, RefreshKind, System};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,15 +11,10 @@ use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
 use super::PublisherTransportDiscovery;
-#[cfg(not(target_os = "macos"))]
-use super::auth::validate_agent_adapter;
-#[cfg(target_os = "macos")]
-use super::auth::validate_agent_adapter_credential;
 use super::auth::{
-    agent_authentication_error, agent_operation_error, authenticate_ensure_launch_path,
-    authenticate_same_daemon_user, authenticated_peer_pid, ensure_peer_uid_matches_daemon,
-    is_supported_vscode_extension_host, validate_agent_adapter_with, validate_editor_process_chain,
-    validate_editor_session_with, validate_generic_ensure_demand,
+    authenticate_ensure_launch_path, authenticate_same_daemon_user, authenticated_peer_pid,
+    ensure_peer_uid_matches_daemon, is_supported_vscode_extension_host,
+    validate_editor_process_chain, validate_editor_session_with, validate_generic_ensure_demand,
 };
 use super::dispatch::publisher_protocol_info_response;
 use super::stream::{
@@ -33,17 +24,6 @@ use super::stream::{
 
 fn different_pid(pid: u32) -> u32 {
     pid.wrapping_add(1)
-}
-
-fn agent_context(protocol_version: u32) -> AgentWorkspaceContext {
-    AgentWorkspaceContext {
-        protocol_version,
-        conversation: AgentConversationKey::digest("private test conversation")
-            .expect("digest conversation"),
-        workspace_roots: vec![Path::new("/tmp/project").to_path_buf()],
-        sandbox_cwd: None,
-        process_cwd: None,
-    }
 }
 
 fn publisher_protocol_info() -> PublishedEndpointProtocolInfo {
@@ -104,119 +84,6 @@ fn active_publisher_discovery_returns_the_exact_bound_transport() {
         response,
         IpcResponse::PublishedEndpointProtocolInfo(expected)
     );
-}
-
-#[tokio::test]
-async fn agent_adapter_authenticates_protocol_uid_and_kernel_peer() {
-    let (_client, server) = UnixStream::pair().expect("create connected IPC pair");
-    let peer_pid = authenticated_peer_pid(&server).expect("authenticate IPC peer PID");
-    let context = agent_context(AGENT_ADAPTER_PROTOCOL_VERSION);
-
-    validate_agent_adapter_with(
-        &server,
-        &context,
-        |observed_peer, observed_uid, daemon_executable| {
-            assert_eq!(observed_peer, peer_pid);
-            assert_eq!(observed_uid, nix::unistd::geteuid().as_raw());
-            assert_eq!(
-                std::fs::canonicalize(daemon_executable).expect("canonical daemon executable"),
-                std::fs::canonicalize(std::env::current_exe().expect("current executable"))
-                    .expect("canonical current executable")
-            );
-            Ok(())
-        },
-    )
-    .expect("authenticated adapter reaches process validation");
-}
-
-#[tokio::test]
-async fn agent_adapter_rejects_protocol_mismatch_before_process_trust() {
-    let (_client, server) = UnixStream::pair().expect("create connected IPC pair");
-    let context = agent_context(AGENT_ADAPTER_PROTOCOL_VERSION + 1);
-    let called = AtomicBool::new(false);
-
-    let error = validate_agent_adapter_with(&server, &context, |_, _, _| {
-        called.store(true, Ordering::SeqCst);
-        Ok(())
-    })
-    .expect_err("unsupported protocol must fail");
-
-    assert!(error.to_string().contains("unsupported"));
-    assert!(!called.load(Ordering::SeqCst));
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn agent_adapter_credential_requires_the_running_locald_code_identity() {
-    let (_client, server) = UnixStream::pair().expect("create connected IPC pair");
-    let current = std::env::current_exe().expect("resolve test executable");
-    validate_agent_adapter_credential(&server, &current)
-        .expect("current locald test executable authenticates");
-
-    let directory = tempfile::tempdir().expect("create unrelated executable directory");
-    let unrelated = directory.path().join("unrelated-locald");
-    std::fs::write(&unrelated, "not the current executable").expect("write unrelated executable");
-    validate_agent_adapter_credential(&server, &unrelated)
-        .expect_err("unrelated executable identity must fail");
-}
-
-#[cfg(not(target_os = "macos"))]
-#[tokio::test]
-async fn production_agent_adapter_authentication_fails_closed_without_code_signing() {
-    let (_client, server) = UnixStream::pair().expect("create connected IPC pair");
-    let context = agent_context(AGENT_ADAPTER_PROTOCOL_VERSION);
-
-    let error = validate_agent_adapter(&server, &context)
-        .expect_err("non-macOS adapter authentication must fail closed");
-
-    assert!(error.to_string().contains("macOS audit-token code signing"));
-}
-
-#[test]
-fn agent_error_responses_keep_private_diagnostics_in_daemon_logs() {
-    let private = anyhow::anyhow!(
-        "conversation private-thread at port 54321 from PID 123 and instance 00000000"
-    );
-
-    for response in [
-        agent_authentication_error(&private),
-        agent_operation_error("inspection", &private),
-    ] {
-        let rendered = serde_json::to_string(&response).expect("serialize safe agent error");
-        for forbidden in ["private-thread", "54321", "PID 123", "00000000"] {
-            assert!(
-                !rendered.contains(forbidden),
-                "agent error response leaked `{forbidden}`: {rendered}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn agent_workspace_errors_preserve_safe_recovery_guidance() {
-    let directory = tempfile::tempdir().expect("create ambiguous workspace");
-    for name in ["private-one", "private-two"] {
-        let project = directory.path().join(name);
-        std::fs::create_dir(&project).expect("create private project");
-        std::fs::write(
-            project.join("locald.toml"),
-            format!("[project]\nname = \"{name}\"\n"),
-        )
-        .expect("write private project config");
-    }
-    let mut context = agent_context(AGENT_ADAPTER_PROTOCOL_VERSION);
-    context.workspace_roots = vec![directory.path().to_path_buf()];
-    let error = crate::agent_context::resolve_agent_workspace(&context)
-        .await
-        .expect_err("ambiguous workspace must fail");
-
-    let rendered = serde_json::to_string(&agent_operation_error("inspection", &error))
-        .expect("serialize guided workspace error");
-
-    assert!(rendered.contains("narrow the task workspace"));
-    assert!(!rendered.contains("private-one"));
-    assert!(!rendered.contains("private-two"));
-    assert!(!rendered.contains(directory.path().to_string_lossy().as_ref()));
 }
 
 #[tokio::test]

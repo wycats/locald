@@ -1373,16 +1373,6 @@ pub(super) fn unregistered_availability_manager(root: &Path) -> ProcessManager {
         .build()
 }
 
-pub(super) fn test_agent_context(project_path: &Path, identity: &str) -> AgentWorkspaceContext {
-    AgentWorkspaceContext {
-        protocol_version: locald_core::AGENT_ADAPTER_PROTOCOL_VERSION,
-        conversation: AgentConversationKey::digest(identity).expect("digest conversation"),
-        workspace_roots: vec![project_path.to_path_buf()],
-        sandbox_cwd: Some(project_path.to_path_buf()),
-        process_cwd: None,
-    }
-}
-
 pub(super) async fn availability_manager_with_clock(
     root: &Path,
     project_path: &Path,

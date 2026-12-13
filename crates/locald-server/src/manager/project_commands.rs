@@ -305,10 +305,6 @@ impl ProcessManager {
                 .await?;
             self.ensure_project_verified(instance_id).await?;
         }
-        if let Some(conversation) = &agent_conversation {
-            self.bind_agent_conversation(conversation, instance_id)
-                .await?;
-        }
 
         // Runtime convergence owns the outer per-instance lock and may
         // briefly acquire lifecycle publication while it is held. Every

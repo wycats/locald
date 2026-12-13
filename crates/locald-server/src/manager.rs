@@ -1,6 +1,5 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::option_if_let_else)]
-mod agent_workspace;
 mod availability_convergence;
 mod availability_runtime;
 mod catalog_publication_store;
@@ -108,10 +107,9 @@ use locald_core::{
 };
 #[cfg(test)]
 use locald_core::{
-    AgentProjectRegistration, AgentWorkspaceContext, AvailabilityBatch, AvailabilityBatchOperation,
-    ConvergenceDecision, DemandKey, DemandKind, DomainClaim, DomainIndex, DomainPattern,
-    DomainTarget, ProjectDiscovery, ProjectLifecycleState, PublishedHttpHealthPolicy,
-    SemanticOrigin, availability_path,
+    AvailabilityBatch, AvailabilityBatchOperation, ConvergenceDecision, DemandKey, DemandKind,
+    DomainClaim, DomainIndex, DomainPattern, DomainTarget, ProjectDiscovery, ProjectLifecycleState,
+    PublishedHttpHealthPolicy, SemanticOrigin, availability_path,
 };
 #[cfg(test)]
 use locald_core::{AvailabilityError, AvailabilityStore};
