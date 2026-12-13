@@ -1030,7 +1030,9 @@ async fn service_start_route_resumes_only_the_selected_stopped_service() {
 
     let response = crate::api::router(manager.clone())
         .oneshot(
-            Request::post("/services/selective-service-start:web/start")
+            Request::post(format!("/instances/{instance_id}/services/web/start"))
+                .header("host", "locald.localhost")
+                .header("origin", "https://locald.localhost")
                 .body(Body::empty())
                 .expect("build service-start request"),
         )
@@ -1137,7 +1139,9 @@ PATH = "/usr/bin:/bin"
 
     let response = crate::api::router(manager.clone())
         .oneshot(
-            Request::post("/services/dependency-service-start:web/start")
+            Request::post(format!("/instances/{instance_id}/services/web/start"))
+                .header("host", "locald.localhost")
+                .header("origin", "https://locald.localhost")
                 .body(Body::empty())
                 .expect("build dependency service-start request"),
         )
@@ -4066,10 +4070,13 @@ async fn service_restart_removed_during_transition_returns_not_found() {
     let transition_guard = transition_lock.lock().await;
     let services_guard = manager.services.lock().await;
 
+    let instance_id = test_instance_id();
     let app = crate::api::router(manager.clone());
     let restart = tokio::spawn(async move {
         app.oneshot(
-            Request::post("/services/project:web/restart")
+            Request::post(format!("/instances/{instance_id}/services/web/restart"))
+                .header("host", "locald.localhost")
+                .header("origin", "https://locald.localhost")
                 .body(Body::empty())
                 .expect("build restart request"),
         )

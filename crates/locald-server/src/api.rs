@@ -1,8 +1,10 @@
 use axum::{
     Router,
-    extract::{Path, State},
+    extract::{Path, Request, State},
+    http::{HeaderMap, Method, Uri, header},
+    middleware::{self, Next},
     response::{
-        IntoResponse,
+        IntoResponse, Response,
         sse::{Event as SseEvent, Sse},
     },
     routing::{get, post},
@@ -35,11 +37,6 @@ pub fn router(pm: ProcessManager) -> Router {
         .route("/projects/discard-draft", post(handle_discard_draft))
         .route("/services/stop-all", post(handle_stop_all))
         .route("/services/restart-all", post(handle_restart_all))
-        .route("/services/:name/start", post(handle_service_start))
-        .route("/services/:name/stop", post(handle_service_stop))
-        .route("/services/:name/restart", post(handle_service_restart))
-        .route("/services/:name/reset", post(handle_service_reset))
-        .route("/services/:name", get(handle_service_inspect))
         .route(
             "/instances/:instance_id/services/:name/start",
             post(handle_instance_service_start),
@@ -60,7 +57,64 @@ pub fn router(pm: ProcessManager) -> Router {
             "/instances/:instance_id/services/:name",
             get(handle_instance_service_inspect),
         )
+        .layer(middleware::from_fn(require_same_origin_for_mutations))
         .with_state(Arc::new(pm))
+}
+
+/// Reject cross-origin mutating HTTP API requests.
+///
+/// The HTTP API is exclusively for the embedded dashboard (on `locald.localhost`)
+/// and the proxy's stopped-project resume page (same-origin on the paused project's
+/// host). Requiring an `Origin` matching `Host` and rejecting non-`same-origin`
+/// `Sec-Fetch-Site` values blocks cross-site CSRF from arbitrary web pages.
+async fn require_same_origin_for_mutations(request: Request, next: Next) -> Response {
+    if matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) {
+        return next.run(request).await;
+    }
+
+    if !is_same_origin_request(request.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cross-origin API mutation rejected; send requests from the same origin",
+        )
+            .into_response();
+    }
+
+    next.run(request).await
+}
+
+fn is_same_origin_request(headers: &HeaderMap) -> bool {
+    if let Some(sec_fetch_site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+    {
+        if !sec_fetch_site.eq_ignore_ascii_case("same-origin") {
+            return false;
+        }
+    }
+
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(origin_uri) = origin.parse::<Uri>() else {
+        return false;
+    };
+    let Some(origin_authority) = origin_uri.authority() else {
+        return false;
+    };
+    origin_authority.as_str().eq_ignore_ascii_case(host.trim())
 }
 
 async fn handle_state(State(pm): State<Arc<ProcessManager>>) -> impl IntoResponse {
@@ -136,19 +190,6 @@ async fn handle_restart_all(State(pm): State<Arc<ProcessManager>>) -> impl IntoR
     }
 }
 
-async fn handle_service_start(
-    Path(name): Path<String>,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    match pm.start_service(&name).await {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(error) if error.is::<ServiceNotFoundError>() => {
-            (StatusCode::NOT_FOUND, "Service not found").into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
 async fn handle_instance_service_start(
     Path((instance_id, name)): Path<(ProjectInstanceId, String)>,
     State(pm): State<Arc<ProcessManager>>,
@@ -162,16 +203,6 @@ async fn handle_instance_service_start(
     }
 }
 
-async fn handle_service_stop(
-    Path(name): Path<String>,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    match pm.stop(&name).await {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
 async fn handle_instance_service_stop(
     Path((instance_id, name)): Path<(ProjectInstanceId, String)>,
     State(pm): State<Arc<ProcessManager>>,
@@ -179,19 +210,6 @@ async fn handle_instance_service_stop(
     match pm.stop_instance_service(instance_id, &name).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
-    }
-}
-
-async fn handle_service_restart(
-    Path(name): Path<String>,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    match pm.restart(&name).await {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(error) if error.is::<ServiceNotFoundError>() => {
-            (StatusCode::NOT_FOUND, "Service not found").into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -208,16 +226,6 @@ async fn handle_instance_service_restart(
     }
 }
 
-async fn handle_service_reset(
-    Path(name): Path<String>,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    match pm.reset(&name).await {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
 async fn handle_instance_service_reset(
     Path((instance_id, name)): Path<(ProjectInstanceId, String)>,
     State(pm): State<Arc<ProcessManager>>,
@@ -225,16 +233,6 @@ async fn handle_instance_service_reset(
     match pm.reset_instance_service(instance_id, &name).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
-    }
-}
-
-async fn handle_service_inspect(
-    Path(name): Path<String>,
-    State(pm): State<Arc<ProcessManager>>,
-) -> impl IntoResponse {
-    match pm.inspect(&name).await {
-        Ok(info) => axum::Json(info).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }
 }
 
@@ -467,5 +465,29 @@ mod tests {
             next_event_batch(&manager, &mut receiver).await,
             Some(vec![Event::Log(make_entry(129))])
         );
+    }
+
+    #[test]
+    fn same_origin_guard_accepts_matching_origin_and_rejects_cross_origin() {
+        let mut same = HeaderMap::new();
+        same.insert(header::HOST, "locald.localhost".parse().unwrap());
+        same.insert(header::ORIGIN, "https://locald.localhost".parse().unwrap());
+        same.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(is_same_origin_request(&same));
+
+        let mut cross = HeaderMap::new();
+        cross.insert(header::HOST, "locald.localhost".parse().unwrap());
+        cross.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!is_same_origin_request(&cross));
+
+        let mut cross_site_fetch = HeaderMap::new();
+        cross_site_fetch.insert(header::HOST, "locald.localhost".parse().unwrap());
+        cross_site_fetch.insert(header::ORIGIN, "https://locald.localhost".parse().unwrap());
+        cross_site_fetch.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!is_same_origin_request(&cross_site_fetch));
+
+        let mut missing_origin = HeaderMap::new();
+        missing_origin.insert(header::HOST, "locald.localhost".parse().unwrap());
+        assert!(!is_same_origin_request(&missing_origin));
     }
 }
