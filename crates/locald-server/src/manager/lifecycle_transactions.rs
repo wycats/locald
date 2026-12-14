@@ -1,5 +1,5 @@
 use super::ProcessManager;
-use super::availability_runtime::AvailabilityManagementState;
+use super::availability_runtime::{AvailabilityManagementState, AvailabilityRuntime};
 use super::catalog_publication_store::{
     CatalogPublicationOutcome, PublicationGuard, catalog_publication_outcome,
 };
@@ -553,6 +553,79 @@ impl ProcessManager {
             self.apply_lifecycle_transaction_locked(publication_guard, &transaction),
         ))
         .await
+    }
+
+    /// Return `true` when `target.catalog_target` differs from
+    /// `target.catalog_base` only by `last_seen` on `target.instance_id`.
+    ///
+    /// Steady-state availability transitions (`ensure_project`, `start`,
+    /// `project_set_always_on`) do not need a journaled catalog + hosts
+    /// transaction merely to bump `last_seen`.
+    pub(super) fn catalog_unchanged_except_last_seen(target: &CataloguedLifecycleTarget) -> bool {
+        if target.catalog_base == target.catalog_target {
+            return true;
+        }
+        let Some(base_last_seen) = target
+            .catalog_base
+            .instances
+            .get(&target.instance_id)
+            .map(|record| record.last_seen)
+        else {
+            return false;
+        };
+        let mut normalized = target.catalog_target.clone();
+        if let Some(record) = normalized.instances.get_mut(&target.instance_id) {
+            record.last_seen = base_last_seen;
+        }
+        normalized == target.catalog_base
+    }
+
+    /// Single lifecycle commit entry point for project availability + catalog
+    /// mutations under an already-held `PublicationGuard`.
+    ///
+    /// Decides internally whether the change can publish directly to the
+    /// instance's availability store or requires a replayable cross-store
+    /// catalog + availability transaction, and propagates any pause transition
+    /// to external publisher authority.
+    pub(super) async fn commit_project_lifecycle_change_locked(
+        &self,
+        publication_guard: &PublicationGuard<'_>,
+        target: CataloguedLifecycleTarget,
+        batch: &AvailabilityBatch,
+        fallback_paused_on_durability_error: impl FnOnce(bool) -> bool,
+    ) -> Result<Option<anyhow::Error>> {
+        let instance_id = target.instance_id;
+        let availability_managed = matches!(
+            self.availability_management_state(instance_id).await?,
+            AvailabilityManagementState::Managed
+        );
+        if Self::catalog_unchanged_except_last_seen(&target) && availability_managed {
+            let mut availability = self.availability.load(instance_id).await?;
+            let was_paused = availability.snapshot().await?.is_paused();
+            let (applied, durability_error) =
+                AvailabilityRuntime::capture_availability_publication(
+                    availability.apply_batch(batch).await,
+                )?;
+            let is_paused = applied.as_ref().map_or_else(
+                || fallback_paused_on_durability_error(was_paused),
+                |result| {
+                    result
+                        .target()
+                        .availability()
+                        .is_some_and(ProjectAvailability::is_paused)
+                },
+            );
+            self.publish_publisher_pause_transition(instance_id, was_paused, is_paused)
+                .await?;
+            Ok(durability_error)
+        } else {
+            let transaction = self
+                .prepare_project_lifecycle_transaction(target, batch)
+                .await?;
+            self.create_and_apply_lifecycle_transaction_locked(publication_guard, &transaction)
+                .await?;
+            Ok(None)
+        }
     }
 
     pub(super) async fn create_and_apply_lifecycle_transaction_locked(
