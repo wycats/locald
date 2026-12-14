@@ -1,6 +1,7 @@
 ---
 title: Ephemeral Containers (Experimental)
 description: Run one-off OCI containers with locald.
+feature: containers
 ---
 
 > **Experimental**: Ephemeral containers are experimental and available only in nightly builds. Expect changes.

@@ -13,9 +13,13 @@ fn main() {
     println!("cargo:rerun-if-changed=../../locald-docs/astro.config.mjs");
     println!("cargo:rerun-if-changed=../../locald-docs/package.json");
 
-    // Feature gating for UI embedding.
+    // Feature gating for UI embedding & channel-matched docs.
     // (Cargo sets these env vars automatically when features are enabled.)
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_UI");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EXPERIMENTAL_PLUGINS");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EXPERIMENTAL_CNB");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EXPERIMENTAL_CONTAINERS");
+    println!("cargo:rerun-if-changed=../../features.toml");
 
     // Dashboard triggers
     println!("cargo:rerun-if-changed=../../locald-dashboard/build");
@@ -46,14 +50,30 @@ fn main() {
         return;
     }
 
+    let docs_channel = if env::var_os("CARGO_FEATURE_EXPERIMENTAL_PLUGINS").is_some()
+        || env::var_os("CARGO_FEATURE_EXPERIMENTAL_CNB").is_some()
+        || env::var_os("CARGO_FEATURE_EXPERIMENTAL_CONTAINERS").is_some()
+    {
+        "nightly"
+    } else {
+        "stable"
+    };
+
     // UI build: ensure artifacts exist and are up-to-date, then refresh assets.
     ensure_frontend_artifacts(
         &dashboard_root,
         &dashboard_dist,
         &dashboard_src,
         "locald-dashboard",
+        None,
     );
-    ensure_frontend_artifacts(&docs_root, &docs_dist, &docs_src, "locald-docs");
+    ensure_frontend_artifacts(
+        &docs_root,
+        &docs_dist,
+        &docs_src,
+        "locald-docs",
+        Some(docs_channel),
+    );
 
     // Clean up existing generated assets to ensure we don't have stale files.
     if assets_root.exists() {
@@ -69,11 +89,29 @@ fn main() {
     copy_dir_all(&docs_dist, &docs_destination).unwrap();
 }
 
-fn ensure_frontend_artifacts(root: &Path, dist: &Path, src: &Path, name: &str) {
-    let needs_build = !dist.exists() || is_dist_stale(root, dist, src);
-    if needs_build && let Err(e) = run_pnpm_build(root, name) {
+#[allow(clippy::disallowed_methods)]
+fn ensure_frontend_artifacts(
+    root: &Path,
+    dist: &Path,
+    src: &Path,
+    name: &str,
+    docs_channel: Option<&str>,
+) {
+    let channel_marker = dist.join(".locald-docs-channel");
+    let channel_mismatch = docs_channel.is_some_and(|expected| {
+        fs::read_to_string(&channel_marker).map_or(true, |actual| actual.trim() != expected)
+    });
+    let needs_build = !dist.exists() || channel_mismatch || is_dist_stale(root, dist, src);
+    if needs_build && let Err(e) = run_pnpm_build(root, name, docs_channel) {
         println!("cargo:error=Failed to build {name} assets via pnpm: {e}");
         std::process::exit(1);
+    }
+
+    if let Some(channel) = docs_channel
+        && dist.exists()
+        && let Err(e) = fs::write(&channel_marker, channel)
+    {
+        println!("cargo:warning=Failed to write docs channel marker: {e}");
     }
 
     if !dist.exists() {
@@ -86,7 +124,11 @@ fn ensure_frontend_artifacts(root: &Path, dist: &Path, src: &Path, name: &str) {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn run_pnpm_build(project_root: &Path, name: &str) -> std::io::Result<()> {
+fn run_pnpm_build(
+    project_root: &Path,
+    name: &str,
+    docs_channel: Option<&str>,
+) -> std::io::Result<()> {
     let repo_root = project_root.parent().unwrap_or(project_root);
 
     // Prefer pnpm since the repo uses pnpm-lock.yaml, and skip redundant
@@ -104,10 +146,14 @@ fn run_pnpm_build(project_root: &Path, name: &str) -> std::io::Result<()> {
         }
     }
 
-    let status = Command::new("pnpm")
+    let mut build_cmd = Command::new("pnpm");
+    build_cmd
         .current_dir(repo_root)
-        .args(["--filter", name, "build"])
-        .status()?;
+        .args(["--filter", name, "build"]);
+    if let Some(channel) = docs_channel {
+        build_cmd.env("LOCALD_DOCS_CHANNEL", channel);
+    }
+    let status = build_cmd.status()?;
     if !status.success() {
         println!("cargo:error=Failed to run 'pnpm build' for {name}");
         std::process::exit(1);

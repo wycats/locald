@@ -123,7 +123,12 @@ fn run_docs(sh: &Shell) -> Result<()> {
         &repo_root.join("locald-docs"),
         "locald-docs",
     )?;
-    cmd!(sh, "pnpm --filter locald-docs build").run()?;
+    cmd!(sh, "pnpm --filter locald-docs build")
+        .env("LOCALD_DOCS_CHANNEL", "stable")
+        .run()?;
+    cmd!(sh, "pnpm --filter locald-docs build")
+        .env("LOCALD_DOCS_CHANNEL", "nightly")
+        .run()?;
     Ok(())
 }
 

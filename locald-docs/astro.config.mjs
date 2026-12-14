@@ -2,12 +2,38 @@
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 
+const docsChannel =
+  process.env.LOCALD_DOCS_CHANNEL === "nightly" ? "nightly" : "stable";
+const isNightlyDocs = docsChannel === "nightly";
+
+const experimentalSidebar = isNightlyDocs
+  ? [
+      {
+        label: "Experimental",
+        collapsed: true,
+        badge: { text: "Nightly", variant: "caution" },
+        items: [
+          { label: "Overview", link: "/experimental/" },
+          {
+            label: "Execution Modes",
+            link: "/experimental/execution-modes/",
+          },
+          { label: "Builds", link: "/experimental/builds/" },
+          {
+            label: "Ephemeral Containers",
+            link: "/experimental/ephemeral-containers/",
+          },
+        ],
+      },
+    ]
+  : [];
+
 // https://astro.build/config
 export default defineConfig({
   site: "http://docs.localhost",
   integrations: [
     starlight({
-      title: "locald",
+      title: isNightlyDocs ? "locald (nightly)" : "locald",
       customCss: ["./src/styles/custom.css"],
       social: [
         {
@@ -52,22 +78,7 @@ export default defineConfig({
             { label: "Health Checks", link: "/reference/health-checks/" },
           ],
         },
-        {
-          label: "Experimental",
-          collapsed: true,
-          items: [
-            { label: "Overview", link: "/experimental/" },
-            {
-              label: "Execution Modes",
-              link: "/experimental/execution-modes/",
-            },
-            { label: "Builds", link: "/experimental/builds/" },
-            {
-              label: "Ephemeral Containers",
-              link: "/experimental/ephemeral-containers/",
-            },
-          ],
-        },
+        ...experimentalSidebar,
         {
           label: "Roadmap",
           collapsed: true,

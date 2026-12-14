@@ -196,9 +196,9 @@ health_check = "curl -f http://localhost:$PORT/health"
 
 ### Build Configuration (CNB)
 
-**Status**: Experimental / Active Development.
+**Status**: Experimental (nightly builds only, `--features experimental-cnb`).
 
-To run your service in a container using Cloud Native Buildpacks (CNB), add a `build` section. See [Cloud Native Builds](/experimental/builds/) for details.
+To run your service in a container using Cloud Native Buildpacks (CNB), add a `build` section.
 
 | Key          | Type         | Default             | Description                |
 | :----------- | :----------- | :------------------ | :------------------------- |
