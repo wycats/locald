@@ -21,6 +21,8 @@ test("activates for root and nested locald project configurations", () => {
   assert.deepEqual(manifest.activationEvents, [
     "workspaceContains:locald.toml",
     "workspaceContains:**/locald.toml",
+    "workspaceContains:Procfile",
+    "workspaceContains:**/Procfile",
   ]);
 });
 

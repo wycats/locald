@@ -21,3 +21,16 @@ test("project discovery enumerates every matching configuration", async () => {
   assert.equal(paths.length, 150);
   assert.equal(paths.at(-1), "/work/project-149/locald.toml");
 });
+
+test("project discovery recognizes Procfile-only projects and prefers locald.toml when both exist", async () => {
+  const paths = await findProjectConfigPaths(async () => [
+    { fsPath: "/work/procfile-only/Procfile" },
+    { fsPath: "/work/both/Procfile" },
+    { fsPath: "/work/both/locald.toml" },
+  ]);
+
+  assert.deepEqual(paths, [
+    "/work/procfile-only/Procfile",
+    "/work/both/locald.toml",
+  ]);
+});

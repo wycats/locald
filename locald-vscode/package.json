@@ -18,7 +18,9 @@
   ],
   "activationEvents": [
     "workspaceContains:locald.toml",
-    "workspaceContains:**/locald.toml"
+    "workspaceContains:**/locald.toml",
+    "workspaceContains:Procfile",
+    "workspaceContains:**/Procfile"
   ],
   "main": "./out/extension.js",
   "contributes": {

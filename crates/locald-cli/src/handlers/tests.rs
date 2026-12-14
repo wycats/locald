@@ -89,6 +89,12 @@ fn nearest_project_root_finds_the_closest_enclosing_config() {
         .expect("write inner project config");
     assert_eq!(nearest_project_root(&nested), Some(inner));
     assert_eq!(nearest_project_root(directory.path()), None);
+
+    let procfile_only = directory.path().join("procfile-only");
+    let procfile_nested = procfile_only.join("src");
+    std::fs::create_dir_all(&procfile_nested).expect("create procfile nested dir");
+    std::fs::write(procfile_only.join("Procfile"), "web: npm start\n").expect("write Procfile");
+    assert_eq!(nearest_project_root(&procfile_nested), Some(procfile_only));
 }
 
 #[test]
