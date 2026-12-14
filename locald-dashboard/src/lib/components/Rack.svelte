@@ -287,6 +287,7 @@
 					{@const sectionCopy = SECTION_COPY[rackEntry.section]}
 					<button
 						class="rack-section-header"
+						class:attention={rackEntry.section === 'Attention'}
 						data-rack-nav="section"
 						title={sectionCopy.subtitle}
 						aria-expanded={!sectionCollapsed}
@@ -305,8 +306,15 @@
 					{@const inSelectedProject = project.path != null && selectedProject === project.path}
 					{@const isCollapsed = collapsedGroups.includes(project.key)}
 					{@const availability = project.entry?.availability}
-					{@const projectIssue =
-						availability && ['failed', 'degraded', 'missing'].includes(availability.state)}
+					{@const projectIssue = Boolean(
+						availability &&
+						(['failed', 'degraded', 'missing'].includes(availability.state) ||
+							(availability.state === 'verifying' && Boolean(availability.last_error)))
+					)}
+					{@const showProjectState =
+						availability?.state !== 'missing' &&
+						availability?.state !== 'ready' &&
+						(projectIssue || project.services.length === 0)}
 					<!-- svelte-ignore a11y-no-static-element-interactions -->
 					<div
 						class="rack-group-header"
@@ -332,7 +340,7 @@
 										class="group-state"
 										title="Setup stored by locald, not yet saved to locald.toml">Draft setup</span
 									>{/if}
-								{#if availability?.state !== 'missing' && (projectIssue || project.services.length === 0)}
+								{#if showProjectState}
 									<span class="group-state" class:failed={projectIssue}
 										>{availabilityLabel(availability)}</span
 									>
@@ -576,6 +584,12 @@
 		text-align: left;
 		cursor: pointer;
 	}
+	.rack-section-header.attention {
+		color: #e9a79e;
+	}
+	.rack-section-header.attention .section-count {
+		color: #e9a79e;
+	}
 	.rack-section-header:first-child {
 		margin-top: 0;
 	}
@@ -599,9 +613,12 @@
 		color: #777782;
 	}
 	.rack-group-header {
-		margin-top: 4px;
+		margin-top: 8px;
 		padding: 0 8px;
 		border-radius: 5px;
+	}
+	.rack-section-header + .rack-group-header {
+		margin-top: 2px;
 	}
 	/* Focus is temporary and separate from the gutter's persistent selection. */
 	.rack-group-header:has(.group-title:focus-visible) {

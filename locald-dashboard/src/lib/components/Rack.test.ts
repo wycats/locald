@@ -269,4 +269,40 @@ describe('sidebar rows', () => {
 		expect(kept(true)).not.toMatch(/Always On|Keep running/);
 		expect(kept(false)).not.toContain('Keep available');
 	});
+
+	it('hides redundant Running badge on healthy Ready projects and styles failed verification as an issue', () => {
+		services.set([web]);
+		projectList.set([
+			{
+				...attached,
+				project_path: '/work/healthy',
+				project_name: 'healthy',
+				availability: {
+					desired: true,
+					state: 'ready',
+					always_on: false,
+					paused: false,
+					reasons: [],
+					demands: []
+				}
+			},
+			{
+				...attached,
+				project_path: '/work/broken',
+				project_name: 'broken',
+				availability: {
+					desired: false,
+					state: 'verifying',
+					always_on: false,
+					paused: false,
+					reasons: [],
+					demands: [],
+					last_error: 'checkout identity mismatch'
+				}
+			}
+		]);
+		const { body } = render(Rack, { props: { selectedProject: null } });
+		expect(rowContent(body, 'project', '/work/healthy')).not.toContain('group-state');
+		expect(rowContent(body, 'project', '/work/broken')).toMatch(/class="group-state[^"]*failed"/);
+	});
 });
