@@ -157,8 +157,8 @@ pub(super) fn validate_editor_process_chain(
         .process(peer)
         .context("kernel-authenticated editor IPC peer process was no longer live")?;
     anyhow::ensure!(
-        peer_process.parent() == Some(host),
-        "VS Code host PID {host_pid} is not the direct parent of kernel-authenticated IPC peer PID {peer_pid}"
+        peer == host || peer_process.parent() == Some(host),
+        "VS Code host PID {host_pid} is neither the kernel-authenticated IPC peer PID {peer_pid} nor its direct parent"
     );
     let host_process = system
         .process(host)

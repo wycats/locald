@@ -109,7 +109,24 @@ fn editor_process_chain_rejects_a_universal_ancestor() {
         validate_editor_process_chain(std::process::id(), 1, nix::unistd::geteuid().as_raw())
             .expect_err("PID 1 must not authenticate as a VS Code extension host");
 
-    assert!(error.to_string().contains("is not the direct parent"));
+    assert!(
+        error
+            .to_string()
+            .contains("neither the kernel-authenticated IPC peer PID")
+    );
+}
+
+#[test]
+fn editor_process_chain_allows_direct_peer_equal_to_host_before_executable_check() {
+    let peer_pid = std::process::id();
+    let error = validate_editor_process_chain(peer_pid, peer_pid, nix::unistd::geteuid().as_raw())
+        .expect_err("test binary is not a supported VS Code extension host");
+
+    assert!(
+        error
+            .to_string()
+            .contains("is not a supported VS Code extension-host process")
+    );
 }
 
 #[test]

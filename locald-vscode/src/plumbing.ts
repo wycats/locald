@@ -2,6 +2,11 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import {
+  isDaemonUnavailableError,
+  sendIpcRequest,
+  unwrapIpcResponse,
+} from "./ipc-client";
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 const LIFECYCLE_COMMAND_TIMEOUT_MS = 0;
@@ -203,21 +208,37 @@ export async function ensureEditorProject(
   windowId: string,
   hostPid: number,
 ): Promise<EnsureProjectResult> {
-  const output = await run(
-    [
-      "project",
-      "editor",
-      "ensure",
-      projectPath,
-      "--window-id",
-      windowId,
-      "--host-pid",
-      String(hostPid),
-      "--json",
-    ],
-    { timeout: LIFECYCLE_COMMAND_TIMEOUT_MS },
-  );
-  return parseJsonOutput<EnsureProjectResult>(output);
+  try {
+    const response = await sendIpcRequest<unknown>(
+      {
+        EditorEnsureProject: {
+          project_path: projectPath,
+          editor: { window_id: windowId, host_pid: hostPid },
+        },
+      },
+      { timeoutMs: LIFECYCLE_COMMAND_TIMEOUT_MS },
+    );
+    return unwrapIpcResponse<EnsureProjectResult>(response, "ProjectEnsured");
+  } catch (error) {
+    if (!isDaemonUnavailableError(error)) {
+      throw error;
+    }
+    const output = await run(
+      [
+        "project",
+        "editor",
+        "ensure",
+        projectPath,
+        "--window-id",
+        windowId,
+        "--host-pid",
+        String(hostPid),
+        "--json",
+      ],
+      { timeout: LIFECYCLE_COMMAND_TIMEOUT_MS },
+    );
+    return parseJsonOutput<EnsureProjectResult>(output);
+  }
 }
 
 export async function renewEditorProject(
@@ -225,17 +246,30 @@ export async function renewEditorProject(
   windowId: string,
   hostPid: number,
 ): Promise<void> {
-  await run([
-    "project",
-    "editor",
-    "renew",
-    projectPath,
-    "--window-id",
-    windowId,
-    "--host-pid",
-    String(hostPid),
-    "--json",
-  ]);
+  try {
+    const response = await sendIpcRequest<unknown>({
+      EditorRenewProject: {
+        project_path: projectPath,
+        editor: { window_id: windowId, host_pid: hostPid },
+      },
+    });
+    unwrapIpcResponse<void>(response, "Ok");
+  } catch (error) {
+    if (!isDaemonUnavailableError(error)) {
+      throw error;
+    }
+    await run([
+      "project",
+      "editor",
+      "renew",
+      projectPath,
+      "--window-id",
+      windowId,
+      "--host-pid",
+      String(hostPid),
+      "--json",
+    ]);
+  }
 }
 
 export async function releaseEditorProject(
@@ -243,22 +277,37 @@ export async function releaseEditorProject(
   windowId: string,
   hostPid: number,
 ): Promise<void> {
-  await run([
-    "project",
-    "editor",
-    "release",
-    projectPath,
-    "--window-id",
-    windowId,
-    "--host-pid",
-    String(hostPid),
-    "--json",
-  ]);
+  try {
+    const response = await sendIpcRequest<unknown>({
+      EditorReleaseProject: {
+        project_path: projectPath,
+        editor: { window_id: windowId, host_pid: hostPid },
+      },
+    });
+    unwrapIpcResponse<void>(response, "Ok");
+  } catch (error) {
+    if (!isDaemonUnavailableError(error)) {
+      throw error;
+    }
+    await run([
+      "project",
+      "editor",
+      "release",
+      projectPath,
+      "--window-id",
+      windowId,
+      "--host-pid",
+      String(hostPid),
+      "--json",
+    ]);
+  }
 }
 
 export async function status(projectPath: string): Promise<ProjectStatusInfo> {
-  const output = await run(["project", "status", projectPath, "--json"]);
-  return parseJsonOutput<ProjectStatusInfo>(output);
+  const response = await sendIpcRequest<unknown>({
+    ProjectStatus: { project_path: projectPath },
+  });
+  return unwrapIpcResponse<ProjectStatusInfo>(response, "ProjectStatus");
 }
 
 export async function listProjects(): Promise<ProjectStatusInfo[]> {
@@ -267,10 +316,13 @@ export async function listProjects(): Promise<ProjectStatusInfo[]> {
 }
 
 export async function stopProject(projectPath: string): Promise<void> {
-  await run(["stop", "--json"], {
-    cwd: projectPath,
-    timeout: LIFECYCLE_COMMAND_TIMEOUT_MS,
-  });
+  const response = await sendIpcRequest<unknown>(
+    {
+      ProjectPauseAvailability: { project_path: projectPath },
+    },
+    { timeoutMs: LIFECYCLE_COMMAND_TIMEOUT_MS },
+  );
+  unwrapIpcResponse<void>(response, "Ok");
 }
 
 export async function restartService(
