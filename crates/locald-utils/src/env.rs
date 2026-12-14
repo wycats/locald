@@ -1,13 +1,12 @@
 //! Environment variable and path utilities.
 
-use directories::ProjectDirs;
 use std::path::PathBuf;
 
 /// Returns true if the sandbox mode is active.
 ///
 /// This is determined by the `LOCALD_SANDBOX_ACTIVE` environment variable.
 pub fn is_sandbox_active() -> bool {
-    std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok()
+    locald_core::storage::is_sandbox_active()
 }
 
 /// Returns the sandbox name, if sandbox mode is active.
@@ -41,22 +40,12 @@ pub fn get_home_dir() -> Option<PathBuf> {
     directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
-/// Returns the XDG data directory for locald.
-///
-/// Defaults to `~/.local/share/locald` on Linux.
+/// Returns the sandbox-aware durable data directory for locald.
 pub fn get_xdg_data_home() -> PathBuf {
-    ProjectDirs::from("com", "locald", "locald").map_or_else(
-        || PathBuf::from(".locald"),
-        |proj_dirs| proj_dirs.data_dir().to_path_buf(),
-    )
+    locald_core::storage::data_dir()
 }
 
-/// Returns the XDG config directory for locald.
-///
-/// Defaults to `~/.config/locald` on Linux.
+/// Returns the sandbox-aware config directory for locald.
 pub fn get_xdg_config_home() -> PathBuf {
-    ProjectDirs::from("com", "locald", "locald").map_or_else(
-        || PathBuf::from(".locald"),
-        |proj_dirs| proj_dirs.config_dir().to_path_buf(),
-    )
+    locald_core::storage::config_dir()
 }

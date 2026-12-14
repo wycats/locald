@@ -4,6 +4,15 @@ pub mod atomic;
 
 use std::path::PathBuf;
 
+/// Return true when explicit sandbox mode is active in the current process.
+///
+/// This is the single canonical check for `LOCALD_SANDBOX_ACTIVE` across the
+/// workspace.
+#[must_use]
+pub fn is_sandbox_active() -> bool {
+    std::env::var_os("LOCALD_SANDBOX_ACTIVE").is_some()
+}
+
 /// Return locald's durable data directory.
 ///
 /// Explicit sandbox mode honors `XDG_DATA_HOME` on every supported platform.
@@ -13,7 +22,7 @@ use std::path::PathBuf;
 /// or home directory keeps daemon state attached to the current user.
 #[must_use]
 pub fn data_dir() -> PathBuf {
-    if std::env::var_os("LOCALD_SANDBOX_ACTIVE").is_some() {
+    if is_sandbox_active() {
         let sandbox_name = std::env::var("LOCALD_SANDBOX_NAME")
             .ok()
             .filter(|name| !name.trim().is_empty())
@@ -28,6 +37,43 @@ pub fn data_dir() -> PathBuf {
     standard_data_dir().unwrap_or_else(|| PathBuf::from(".locald"))
 }
 
+/// Return locald's config directory.
+///
+/// Explicit sandbox mode honors `XDG_CONFIG_HOME` on every supported platform
+/// so named macOS sandboxes stay isolated from `~/Library/Application Support`.
+#[must_use]
+pub fn config_dir() -> PathBuf {
+    if is_sandbox_active() {
+        let sandbox_name = std::env::var("LOCALD_SANDBOX_NAME")
+            .ok()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+        return sandbox_config_dir(
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            std::env::var_os("HOME").map(PathBuf::from),
+            &sandbox_name,
+        );
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    directories::ProjectDirs::from("com", "locald", "locald")
+        .map(|dirs| dirs.config_dir().to_path_buf())
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join("locald"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".config/locald"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".locald"))
+}
+
 /// Return the unambiguous standard installation's durable data directory.
 ///
 /// Publisher installation probing uses this path unless its caller explicitly
@@ -37,14 +83,16 @@ pub fn data_dir() -> PathBuf {
 /// paths are likewise excluded from this security boundary.
 #[must_use]
 pub fn standard_data_dir() -> Option<PathBuf> {
-    if std::env::var_os("LOCALD_SANDBOX_ACTIVE").is_some() {
+    if is_sandbox_active() {
         return select_standard_data_dir(true, None, None, None);
     }
 
+    #[allow(clippy::disallowed_methods)]
+    let platform_dir = directories::ProjectDirs::from("com", "locald", "locald")
+        .map(|dirs| dirs.data_local_dir().to_path_buf());
     select_standard_data_dir(
         false,
-        directories::ProjectDirs::from("com", "locald", "locald")
-            .map(|dirs| dirs.data_local_dir().to_path_buf()),
+        platform_dir,
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         std::env::var_os("HOME").map(PathBuf::from),
     )
@@ -93,6 +141,32 @@ fn sandbox_data_dir(xdg_data_home: Option<PathBuf>, home: Option<PathBuf>, name:
         },
         |xdg| xdg.join("locald"),
     )
+}
+
+fn sandbox_config_dir(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    name: &str,
+) -> PathBuf {
+    xdg_config_home
+        .filter(|path| path.is_absolute())
+        .map_or_else(
+            || {
+                home.filter(|path| path.is_absolute()).map_or_else(
+                    || {
+                        PathBuf::from(".locald/sandboxes")
+                            .join(name)
+                            .join("config/locald")
+                    },
+                    |home| {
+                        home.join(".local/share/locald/sandboxes")
+                            .join(name)
+                            .join("config/locald")
+                    },
+                )
+            },
+            |xdg| xdg.join("locald"),
+        )
 }
 
 #[cfg(test)]
@@ -211,6 +285,23 @@ mod tests {
                 Some(PathBuf::from("relative-home")),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn explicit_sandbox_config_isolated_from_platform_directory() {
+        let sandbox = sandbox_config_dir(
+            Some(PathBuf::from("/tmp/locald/sandboxes/alpha/config")),
+            Some(PathBuf::from("/Users/test")),
+            "alpha",
+        );
+        assert_eq!(
+            sandbox,
+            PathBuf::from("/tmp/locald/sandboxes/alpha/config/locald")
+        );
+        assert_eq!(
+            sandbox_config_dir(None, Some(PathBuf::from("/Users/test")), "alpha"),
+            PathBuf::from("/Users/test/.local/share/locald/sandboxes/alpha/config/locald")
         );
     }
 

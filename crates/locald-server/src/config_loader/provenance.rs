@@ -61,7 +61,7 @@ impl ConfigLoader {
     pub fn explain_global(&self, key: &str) -> Provenance {
         match key {
             "server.sandbox" => {
-                if std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok() {
+                if locald_core::storage::is_sandbox_active() {
                     Provenance::EnvVar("LOCALD_SANDBOX_ACTIVE".to_string())
                 } else if self.global_path.exists() {
                     Provenance::Global(self.global_path.clone())

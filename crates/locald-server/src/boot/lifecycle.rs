@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -31,9 +30,7 @@ pub(super) async fn async_main(
     let (manager, notify_path) =
         recovery::recover_catalog_and_manager(startup_policy.sandbox, log_tx, &progress).await?;
 
-    let data_dir = directories::ProjectDirs::from("com", "locald", "locald")
-        .map(|dirs| dirs.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".locald"));
+    let data_dir = locald_core::storage::data_dir();
     let container_manager = Arc::new(ContainerManager::new(&data_dir));
 
     listeners::start_notify_server(&manager, notify_path).await?;

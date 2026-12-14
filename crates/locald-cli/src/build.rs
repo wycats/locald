@@ -51,7 +51,7 @@ fn warn_broken_symlinks(project_root: &Path) -> Result<()> {
 }
 
 fn is_ephemeral_sandbox_run() -> bool {
-    if std::env::var("LOCALD_SANDBOX_ACTIVE").ok().as_deref() != Some("1") {
+    if !locald_core::storage::is_sandbox_active() {
         return false;
     }
 

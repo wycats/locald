@@ -1,4 +1,3 @@
-use directories::ProjectDirs;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -38,13 +37,8 @@ pub fn get_state_dir(project_path: &Path) -> PathBuf {
 
     let dir_name = format!("{project_name}-{short_hash}");
 
-    ProjectDirs::from("com", "locald", "locald").map_or_else(
-        || project_path.join(".locald"),
-        |dirs| {
-            dirs.data_local_dir()
-                .join("projects")
-                .join(dir_name)
-                .join(".locald")
-        },
-    )
+    locald_core::storage::data_dir()
+        .join("projects")
+        .join(dir_name)
+        .join(".locald")
 }

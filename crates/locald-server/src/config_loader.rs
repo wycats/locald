@@ -68,7 +68,7 @@ impl ConfigLoader {
         };
 
         // Sandbox override from environment
-        if std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok() {
+        if locald_core::storage::is_sandbox_active() {
             config.server.sandbox = true;
         }
 
