@@ -377,18 +377,30 @@ pub enum IpcRequest {
     ///
     /// **Response:** `IpcResponse::DaemonIdentity(DaemonIdentity)`
     GetDaemonIdentity,
-    /// Stop a service by name.
+    /// Stop a service by name, optionally scoped to a project locator.
     ///
     /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    Stop { name: String },
-    /// Restart a service by name.
+    Stop {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_path: Option<PathBuf>,
+    },
+    /// Restart a service by name, optionally scoped to a project locator.
     ///
     /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    Restart { name: String },
-    /// Reset a service (stop and clear data) by name.
+    Restart {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_path: Option<PathBuf>,
+    },
+    /// Reset a service (stop and clear data) by name, optionally scoped to a project locator.
     ///
     /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
-    Reset { name: String },
+    Reset {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_path: Option<PathBuf>,
+    },
     /// Stop all locald-managed services without pausing project availability.
     ///
     /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
@@ -559,7 +571,11 @@ pub enum IpcRequest {
     /// Get the resolved environment variables for a service.
     ///
     /// **Response:** `IpcResponse::ServiceEnv(HashMap<String, String>)`
-    GetServiceEnv { name: String },
+    GetServiceEnv {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_path: Option<PathBuf>,
+    },
     /// Run an ephemeral container.
     ///
     /// **Response:** `IpcResponse::Ok` (detached) or Stream of `Event::Log` (attached)
@@ -575,6 +591,66 @@ pub enum IpcRequest {
         #[serde(default)]
         detached: bool,
     },
+}
+
+/// Machine-readable category for daemon IPC failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcErrorCode {
+    /// The requested service was not found.
+    ServiceNotFound,
+    /// The selector matched multiple project instances or services.
+    AmbiguousSelector,
+    /// The requested service is externally published rather than locald-managed.
+    ExternallyManaged,
+    /// The request failed peer or provenance authentication.
+    Unauthorized,
+    /// The project or checkout is busy or in a conflicting transition.
+    Busy,
+    /// Any other daemon failure.
+    #[default]
+    Internal,
+}
+
+/// Structured error returned on the daemon IPC boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IpcError {
+    pub code: IpcErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+impl IpcError {
+    #[must_use]
+    pub fn new(code: IpcErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            next_step: None,
+        }
+    }
+
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(IpcErrorCode::Internal, message)
+    }
+
+    #[must_use]
+    pub fn with_next_step(mut self, next_step: impl Into<String>) -> Self {
+        self.next_step = Some(next_step.into());
+        self
+    }
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)?;
+        if let Some(next_step) = &self.next_step {
+            write!(f, " ({next_step})")?;
+        }
+        Ok(())
+    }
 }
 
 /// Responses sent from the Server to the CLI.
@@ -596,8 +672,8 @@ pub enum IpcResponse {
     Ok,
     /// Response to Status request.
     Status(Vec<ServiceStatus>),
-    /// Generic error response.
-    Error(String),
+    /// Structured error response.
+    Error(IpcError),
     /// Response to AiContext request.
     AiContext(String),
     /// Response to AiSchema request.

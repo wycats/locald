@@ -67,7 +67,7 @@ pub mod config;
 pub use config::LocaldConfig;
 pub mod ipc;
 #[doc(inline)]
-pub use ipc::{IpcRequest, IpcResponse};
+pub use ipc::{IpcError, IpcErrorCode, IpcRequest, IpcResponse};
 pub mod hosts;
 #[doc(inline)]
 pub use hosts::{HostsFileSection, LEGACY_MACOS_HOST_ALIASES};

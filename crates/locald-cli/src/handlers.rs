@@ -1,7 +1,7 @@
 mod admin;
 mod config;
 mod output;
-mod project;
+pub mod project;
 mod server;
 #[cfg(test)]
 mod tests;

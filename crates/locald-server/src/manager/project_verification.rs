@@ -33,6 +33,18 @@ const CHECKOUT_INSPECTION_BUSY_MESSAGE: &str =
 pub(super) const CONFIG_DISCOVERY_BUSY_MESSAGE: &str =
     "checkout verification is busy; retry configuration when an inspector finishes";
 
+#[allow(clippy::redundant_pub_crate)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerificationBusyError(pub &'static str);
+
+impl std::fmt::Display for VerificationBusyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for VerificationBusyError {}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SlotPolicy {
     Wait(std::time::Duration),
@@ -332,9 +344,7 @@ impl ProcessManager {
             .await
         {
             Ok(outcome) => outcome,
-            Err(error)
-                if !explicit && error.to_string().contains("checkout verification is busy") =>
-            {
+            Err(error) if !explicit && error.is::<VerificationBusyError>() => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -485,7 +495,7 @@ pub(super) async fn acquire_slot(
         SlotPolicy::TryNow => slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("{busy_message}")),
+            .map_err(|_| anyhow::Error::new(VerificationBusyError(busy_message))),
         SlotPolicy::Wait(wait) => {
             if let Ok(permit) = slots.clone().try_acquire_owned() {
                 return Ok(permit);
@@ -498,9 +508,11 @@ pub(super) async fn acquire_slot(
                         !shutting_down.load(AtomicOrdering::Acquire),
                         "daemon is stopping"
                     );
-                    permit.map_err(|_| anyhow::anyhow!("{busy_message}"))
+                    permit.map_err(|_| anyhow::Error::new(VerificationBusyError(busy_message)))
                 }
-                () = tokio::time::sleep(wait) => anyhow::bail!("{busy_message}"),
+                () = tokio::time::sleep(wait) => {
+                    Err(anyhow::Error::new(VerificationBusyError(busy_message)))
+                }
             }
         }
     }

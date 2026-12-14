@@ -214,11 +214,40 @@ fn scoped_log_resolution_failure_explains_both_recovery_paths() {
 
 #[test]
 fn log_service_filter_matches_exact_service_and_build_suffix() {
-    assert!(matches_service_filter(None, "app:web"));
-    assert!(matches_service_filter(Some("app:web"), "app:web"));
-    assert!(matches_service_filter(Some("app:web"), "app:web:build"));
-    assert!(!matches_service_filter(Some("app:web"), "app:web:worker"));
-    assert!(!matches_service_filter(Some("app:web"), "app:api"));
+    let entry = |service: &str, service_name: Option<&str>| locald_core::ipc::LogEntry {
+        timestamp: 0,
+        service: service.to_owned(),
+        instance_id: None,
+        service_name: service_name.map(str::to_owned),
+        service_domain: None,
+        stream: locald_core::ipc::LogStream::Stdout,
+        message: String::new(),
+    };
+    assert!(matches_service_filter(None, &entry("app:web", Some("web"))));
+    assert!(matches_service_filter(
+        Some("app:web"),
+        &entry("app:web", Some("web"))
+    ));
+    assert!(matches_service_filter(
+        Some("web"),
+        &entry("app:web", Some("web"))
+    ));
+    assert!(matches_service_filter(
+        Some("app:web"),
+        &entry("app:web:build", Some("web:build"))
+    ));
+    assert!(matches_service_filter(
+        Some("web"),
+        &entry("app:web:build", Some("web:build"))
+    ));
+    assert!(!matches_service_filter(
+        Some("app:web"),
+        &entry("app:web:worker", Some("web:worker"))
+    ));
+    assert!(!matches_service_filter(
+        Some("app:web"),
+        &entry("app:api", Some("api"))
+    ));
 }
 
 #[tokio::test]
@@ -311,4 +340,38 @@ async fn ipc_reader_accepts_a_request_larger_than_one_read_buffer() {
     writer.await.expect("writer joins");
 
     assert_eq!(decoded, request);
+}
+
+#[test]
+fn classify_ipc_error_maps_domain_errors_to_typed_codes() {
+    use super::dispatch::classify_ipc_error;
+    use crate::manager::{
+        AmbiguousSelectorError, ExternallyManagedServiceError, ServiceNotFoundError,
+        VerificationBusyError,
+    };
+    use locald_core::IpcErrorCode;
+
+    let not_found = anyhow::Error::new(ServiceNotFoundError).context("Service web not found");
+    assert_eq!(
+        classify_ipc_error(&not_found).code,
+        IpcErrorCode::ServiceNotFound
+    );
+
+    let ambiguous: anyhow::Error = AmbiguousSelectorError("ambiguous".to_owned()).into();
+    assert_eq!(
+        classify_ipc_error(&ambiguous).code,
+        IpcErrorCode::AmbiguousSelector
+    );
+
+    let external: anyhow::Error = ExternallyManagedServiceError("external".to_owned()).into();
+    assert_eq!(
+        classify_ipc_error(&external).code,
+        IpcErrorCode::ExternallyManaged
+    );
+
+    let busy: anyhow::Error = VerificationBusyError("busy").into();
+    assert_eq!(classify_ipc_error(&busy).code, IpcErrorCode::Busy);
+
+    let generic = anyhow::anyhow!("unexpected failure");
+    assert_eq!(classify_ipc_error(&generic).code, IpcErrorCode::Internal);
 }

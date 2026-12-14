@@ -13,7 +13,6 @@ use super::project::{
     daemon_startup_is_pending, manual_follow_renewal_should_continue, nearest_project_root,
     prepare_up_ensure, project_stop_json_actions, resolve_ambient_project_target,
     resolve_logs_context, resolve_project_locator, resolve_project_stop_target,
-    resolve_service_name_from_config,
 };
 #[cfg(target_os = "macos")]
 use super::tray::parse_launch_agent_daemon_path;
@@ -136,32 +135,6 @@ fn ambient_project_stop_targets_the_nearest_project_root() {
 }
 
 #[test]
-fn service_name_resolution_remains_best_effort() {
-    let directory = tempfile::tempdir().expect("create service config directory");
-    let config_path = directory.path().join("locald.toml");
-
-    assert_eq!(resolve_service_name_from_config("web", &config_path), "web");
-    std::fs::write(&config_path, "not valid toml = [").expect("write malformed service config");
-    assert_eq!(resolve_service_name_from_config("web", &config_path), "web");
-    std::fs::write(
-        &config_path,
-        r#"
-[project]
-name = "example"
-"#,
-    )
-    .expect("write valid service config");
-    assert_eq!(
-        resolve_service_name_from_config("web", &config_path),
-        "example:web"
-    );
-    assert_eq!(
-        resolve_service_name_from_config("other:web", &config_path),
-        "other:web"
-    );
-}
-
-#[test]
 fn qualified_log_service_names_preserve_global_access() {
     let directory = tempfile::tempdir().expect("create log-scope project");
     let project_root = directory.path().join("example");
@@ -182,7 +155,7 @@ fn qualified_log_service_names_preserve_global_access() {
 
     let (local_service, local_scope) =
         resolve_logs_context(Some("web"), &nested).expect("resolve project logs");
-    assert_eq!(local_service.as_deref(), Some("example:web"));
+    assert_eq!(local_service.as_deref(), Some("web"));
     assert_eq!(
         local_scope.as_deref(),
         Some(expected_project_path.as_path())
@@ -235,7 +208,7 @@ fn manual_follow_renewal_survives_transient_daemon_unavailability() {
         })
     )));
     assert!(!manual_follow_renewal_should_continue(&Ok(
-        IpcResponse::Error("demand rejected".to_owned())
+        IpcResponse::Error(locald_core::IpcError::internal("demand rejected"))
     )));
 }
 

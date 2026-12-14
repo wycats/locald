@@ -53,7 +53,7 @@ pub fn expect_ok_response(
 ) -> CliResult<()> {
     match response {
         IpcResponse::Ok => Ok(()),
-        IpcResponse::Error(message) => Err(on_error(message)),
+        IpcResponse::Error(error) => Err(on_error(error.to_string())),
         other => Err(unexpected_response(other)),
     }
 }
@@ -78,7 +78,7 @@ pub fn send_expect<T>(
     extract: impl FnOnce(IpcResponse) -> CliResult<T>,
 ) -> CliResult<T> {
     match send_request(request)? {
-        IpcResponse::Error(message) => Err(format_ipc_error(error_context, &message)),
+        IpcResponse::Error(error) => Err(format_ipc_error(error_context, &error.to_string())),
         other => extract(other),
     }
 }
@@ -231,8 +231,11 @@ pub fn stream_logs(
                 stream_style,
                 entry.message
             );
-        } else if let Ok(IpcResponse::Error(message)) = serde_json::from_str(&line) {
-            return Err(DaemonError::RequestFailed { message }.into());
+        } else if let Ok(IpcResponse::Error(error)) = serde_json::from_str(&line) {
+            return Err(DaemonError::RequestFailed {
+                message: error.to_string(),
+            }
+            .into());
         }
     }
     Ok(())
@@ -498,9 +501,10 @@ mod tests {
         expect_ok_response(IpcResponse::Ok, crate::error::CliError::message)
             .expect("Ok response succeeds");
 
-        let with_context = expect_ok_response(IpcResponse::Error("boom".to_owned()), |msg| {
-            format_ipc_error(Some("Failed to pause project"), &msg)
-        })
+        let with_context = expect_ok_response(
+            IpcResponse::Error(locald_core::IpcError::internal("boom")),
+            |msg| format_ipc_error(Some("Failed to pause project"), &msg),
+        )
         .expect_err("Error response fails");
         assert!(
             with_context
@@ -508,9 +512,10 @@ mod tests {
                 .contains("Failed to pause project: boom")
         );
 
-        let raw = expect_ok_response(IpcResponse::Error("boom".to_owned()), |msg| {
-            format_ipc_error(None, &msg)
-        })
+        let raw = expect_ok_response(
+            IpcResponse::Error(locald_core::IpcError::internal("boom")),
+            |msg| format_ipc_error(None, &msg),
+        )
         .expect_err("Error response fails");
         assert_eq!(raw.to_string(), "boom");
 

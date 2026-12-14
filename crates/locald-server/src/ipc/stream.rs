@@ -112,7 +112,7 @@ pub(super) async fn handle_run_container(
         }
         Err(error) => {
             error!("RunContainer failed: {:?}", error);
-            IpcResponse::Error(format!("{error:#}"))
+            IpcResponse::Error(dispatch::classify_ipc_error(&error))
         }
     };
     write_ndjson_line(stream, &response).await
@@ -130,7 +130,11 @@ pub(super) async fn handle_logs(
             Ok(instance_id) => Some(instance_id),
             Err(error) => {
                 let message = project_logs_resolution_error(&project_path, &error);
-                write_ndjson_line(stream, &IpcResponse::Error(message)).await?;
+                write_ndjson_line(
+                    stream,
+                    &IpcResponse::Error(locald_core::IpcError::internal(message)),
+                )
+                .await?;
                 return Ok(());
             }
         },
@@ -142,7 +146,11 @@ pub(super) async fn handle_logs(
             .reject_published_service_logs(project_instance_id, service_name)
             .await
     {
-        write_ndjson_line(stream, &IpcResponse::Error(format!("{error:#}"))).await?;
+        write_ndjson_line(
+            stream,
+            &IpcResponse::Error(dispatch::classify_ipc_error(&error)),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -154,7 +162,7 @@ pub(super) async fn handle_logs(
     let recent = manager.get_recent_logs_for_instance(project_instance_id);
 
     for entry in recent {
-        if !matches_service_filter(service.as_deref(), &entry.service) {
+        if !matches_service_filter(service.as_deref(), &entry) {
             continue;
         }
         write_ndjson_line(stream, &entry).await?;
@@ -167,7 +175,7 @@ pub(super) async fn handle_logs(
     loop {
         match subscription.recv().await {
             Ok(entry) => {
-                if !matches_service_filter(service.as_deref(), &entry.service) {
+                if !matches_service_filter(service.as_deref(), &entry) {
                     continue;
                 }
                 if write_ndjson_line(stream, &entry).await.is_err() {
@@ -192,7 +200,7 @@ pub(super) async fn handle_ensure_project_stream(
         match auth::validate_and_authenticate_ensure_request(stream, &demand, launch_path) {
             Ok(launch_path) => launch_path,
             Err(error) => {
-                write_ndjson_line(stream, &IpcResponse::Error(format!("{error:#}"))).await?;
+                write_ndjson_line(stream, &dispatch::unauthorized_error(&error)).await?;
                 return Ok(());
             }
         };
@@ -215,11 +223,18 @@ pub(super) async fn handle_ensure_project_stream(
     write_ndjson_line(stream, &response).await
 }
 
-pub(super) fn matches_service_filter(filter: Option<&str>, entry_service: &str) -> bool {
+pub(super) fn matches_service_filter(filter: Option<&str>, entry: &LogEntry) -> bool {
     filter.is_none_or(|expected| {
-        entry_service == expected
-            || entry_service
+        entry.service == expected
+            || entry
+                .service
                 .strip_prefix(expected)
+                .is_some_and(|suffix| suffix == ":build")
+            || entry.service_name.as_deref() == Some(expected)
+            || entry
+                .service_name
+                .as_deref()
+                .and_then(|name| name.strip_prefix(expected))
                 .is_some_and(|suffix| suffix == ":build")
     })
 }

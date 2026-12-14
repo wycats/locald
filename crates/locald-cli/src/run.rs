@@ -1,36 +1,29 @@
 use crate::client;
+use crate::handlers::project::{nearest_project_root, resolve_project_locator};
 use anyhow::{Context, Result};
-use locald_core::{IpcRequest, IpcResponse, LocaldConfig};
+use locald_core::{IpcErrorCode, IpcRequest, IpcResponse};
 use std::process::Command;
 
 pub fn run_task(service_name: &str, command: &[String]) -> Result<()> {
-    // Resolve full name if needed
-    let full_name = {
-        let config_path = std::env::current_dir()?.join("locald.toml");
-        if config_path.exists() {
-            std::fs::read_to_string(&config_path).map_or_else(
-                |_| service_name.to_string(),
-                |content| {
-                    if let Ok(config) = toml::from_str::<LocaldConfig>(&content) {
-                        format!("{}:{}", config.project.name, service_name)
-                    } else {
-                        service_name.to_string()
-                    }
-                },
-            )
-        } else {
-            service_name.to_string()
-        }
+    let project_path = if service_name.contains(':') {
+        None
+    } else {
+        let current_dir = std::env::current_dir()?;
+        nearest_project_root(&current_dir)
+            .map(|root| resolve_project_locator(&root))
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("{err}"))?
     };
 
     // Fetch environment
     let env = match client::send_request(&IpcRequest::GetServiceEnv {
-        name: full_name.clone(),
+        name: service_name.to_owned(),
+        project_path,
     })? {
         IpcResponse::ServiceEnv(env) => env,
-        IpcResponse::Error(msg) => {
+        IpcResponse::Error(err) => {
             // Check if it's a "Service not found" error and hint about `try`
-            if msg.contains("not found") {
+            if err.code == IpcErrorCode::ServiceNotFound {
                 eprintln!("Error: Service '{service_name}' not found.");
                 eprintln!("Hint: If you meant to run an ad-hoc command, use `locald try` instead.");
                 eprintln!(
@@ -38,7 +31,7 @@ pub fn run_task(service_name: &str, command: &[String]) -> Result<()> {
                     command.join(" ")
                 );
             }
-            anyhow::bail!("Failed to get environment for {full_name}: {msg}")
+            anyhow::bail!("Failed to get environment for {service_name}: {err}")
         }
         r => anyhow::bail!("Unexpected response: {r:?}"),
     };
