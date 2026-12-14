@@ -91,6 +91,7 @@ pub mod health;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod helper_client;
+pub(crate) mod host_capabilities;
 #[doc(hidden)]
 pub mod ipc;
 pub(crate) mod lifecycle_transaction;

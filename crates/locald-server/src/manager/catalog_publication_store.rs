@@ -13,8 +13,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use tokio::sync::{Mutex, MutexGuard};
-#[cfg(not(target_os = "macos"))]
-use tracing::info;
 
 #[cfg(test)]
 use super::test_hooks::{HookPoint, TestHooks};
@@ -27,75 +25,6 @@ pub trait HostSetWriter: Send + Sync + 'static {
 #[derive(Debug, thiserror::Error)]
 #[error("complete hosts synchronization failed")]
 pub(super) struct CompleteHostSetSyncFailure;
-
-struct DefaultHostSetWriter;
-
-#[async_trait::async_trait]
-impl HostSetWriter for DefaultHostSetWriter {
-    async fn replace_complete(&self, hosts: HostSet) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            return crate::helper_client::sync_hosts(hosts.as_strings()).await;
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let shim_path = match locald_utils::shim::find_privileged()? {
-                Some(path) => path,
-                None => {
-                    anyhow::bail!(
-                        "locald-shim is not installed or not setuid root. Run `sudo locald admin setup` to configure it."
-                    );
-                }
-            };
-
-            info!("Auto-syncing hosts using {}", shim_path.display());
-
-            let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let mut command = locald_utils::shim::tokio_command(&shim_path);
-                command
-                    .arg("admin")
-                    .arg("sync-hosts")
-                    .args(hosts.iter())
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                let child = locald_utils::process_spawn::ProcessSpawnBarrier::global()
-                    .spawn_tokio_command(&mut command)?;
-                child.wait_with_output().await
-            })
-            .await??;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stderr = stderr.trim();
-                if stderr.is_empty() {
-                    anyhow::bail!("Failed to sync hosts");
-                }
-                anyhow::bail!("Failed to sync hosts: {}", stderr);
-            }
-
-            return Ok(());
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = hosts;
-            anyhow::bail!(
-                "standard-mode hosts publication is unsupported on this platform; use explicit sandbox mode"
-            );
-        }
-    }
-}
-
-struct SandboxHostSetWriter;
-
-#[async_trait::async_trait]
-impl HostSetWriter for SandboxHostSetWriter {
-    async fn replace_complete(&self, _hosts: HostSet) -> Result<()> {
-        Ok(())
-    }
-}
 
 impl fmt::Debug for dyn HostSetWriter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -245,7 +174,7 @@ impl PublicationStore {
             catalog_publication_recovery_required: Arc::new(AtomicBool::new(false)),
             catalog_publication_in_flight: Arc::new(AtomicBool::new(false)),
             hosts_sync_guard: ConcurrencyGuard::new(),
-            host_set_writer: Arc::new(DefaultHostSetWriter),
+            host_set_writer: crate::host_capabilities::standard_host_set_writer(),
             lifecycle_journal: LifecycleJournal::at(availability_data_dir),
             catalog_publication_journal,
         };
@@ -286,7 +215,7 @@ impl PublicationStore {
     }
 
     pub(super) fn use_sandbox_host_set_writer(&mut self) {
-        self.host_set_writer = Arc::new(SandboxHostSetWriter);
+        self.host_set_writer = crate::host_capabilities::sandbox_host_set_writer();
     }
 
     #[must_use]

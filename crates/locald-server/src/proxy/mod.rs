@@ -147,13 +147,7 @@ impl ProxyManager {
 
     async fn bind_std_listener(port: u16) -> anyhow::Result<std::net::TcpListener> {
         let listener = if port != 0 && port < 1024 {
-            // Privileged port: request from platform helper.
-            // macOS: XPC to com.locald.helper. Linux: locald-shim via SCM_RIGHTS.
-            #[cfg(target_os = "macos")]
-            let l = crate::helper_client::bind_privileged_port(port).await?;
-            #[cfg(not(target_os = "macos"))]
-            let l = crate::shim_client::bind_privileged_port(port).await?;
-            l
+            crate::host_capabilities::bind_privileged_port(port).await?
         } else {
             let addr = SocketAddr::from(([0, 0, 0, 0], port));
             TcpListener::bind(addr).await?.into_std()?

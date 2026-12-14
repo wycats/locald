@@ -2,7 +2,7 @@ use anyhow::Result;
 use sysinfo::Pid;
 use xshell::{Shell, cmd};
 
-use crate::{check, docs, util};
+use crate::{docs, util};
 
 pub fn install_assets(sh: &Shell) -> Result<()> {
     println!("Verifying install assets...");
@@ -307,64 +307,6 @@ pub fn oci(sh: &Shell) -> Result<()> {
     Ok(())
 }
 
-pub fn phase33(sh: &Shell) -> Result<()> {
-    println!("Verifying Phase 33 (Draft Mode & History)...");
-
-    // Build locald
-    println!("Building locald...");
-    cmd!(sh, "cargo build -p locald-cli").run()?;
-    let locald = sh.current_dir().join("target/debug/locald");
-
-    // Stop daemon
-    println!("Stopping any existing daemon...");
-    let _ = cmd!(sh, "{locald} stop").quiet().run();
-    let pids = util::process::find_pids_matching(|p| {
-        util::process::cmd_any_contains(p, "locald") && util::process::cmd_any_eq(p, "server")
-    });
-    let _ = util::process::kill_pids(&pids, util::process::KillStrategy::TermThenKill);
-    std::thread::sleep(std::time::Duration::from_secs(1));
-
-    // Enable sandbox mode
-    let _env_guard = sh.push_env("LOCALD_SANDBOX_ACTIVE", "1");
-
-    // Clean up
-    let _ = sh.remove_path("examples/adhoc-test/locald.toml");
-    let home = std::env::var("HOME").unwrap();
-    let history_path = format!("{}/.local/share/locald/history", home);
-    let _ = sh.remove_path(&history_path);
-
-    // 1. Test 'locald try'
-    println!("Testing 'locald try' & Auto-start...");
-    let example_dir = "examples/adhoc-test";
-    let _guard = sh.push_dir(example_dir);
-    cmd!(sh, "{locald} try echo 'Draft Mode Test'").run()?;
-
-    // Verify daemon
-    let running = util::process::find_pids_matching(|p| {
-        util::process::cmd_any_contains(p, "locald") && util::process::cmd_any_eq(p, "server")
-    });
-    if running.is_empty() {
-        return Err(anyhow::anyhow!("Error: Daemon failed to auto-start."));
-    }
-
-    // 2. Test History
-    println!("Testing History...");
-    let history = sh.read_file(&history_path)?;
-    let last_cmd = history.lines().last().unwrap_or("");
-    if last_cmd != "echo Draft Mode Test" {
-        return Err(anyhow::anyhow!(
-            "Error: History mismatch. Expected 'echo Draft Mode Test', got '{}'",
-            last_cmd
-        ));
-    }
-
-    // 3. Test 'locald add last'
-    println!("Testing 'locald add last'...");
-    cmd!(sh, "{locald} add last --name 'draft-service'").run()?;
-
-    Ok(())
-}
-
 pub fn docs(sh: &Shell) -> Result<()> {
     docs::verify_docs(sh)
 }
@@ -380,76 +322,4 @@ pub fn docs_samples(sh: &Shell) -> Result<()> {
 
     println!("OK: documentation samples verified");
     Ok(())
-}
-
-pub fn phase(sh: &Shell) -> Result<()> {
-    println!("Verifying Phase...");
-    check::run(sh, check::CheckOptions::all(false))?;
-
-    println!("Running Phase 99 checks...");
-    cmd!(sh, "cargo test -p locald-utils").run()?;
-    cmd!(sh, "cargo test -p locald-e2e --test cgroup_cleanup").run()?;
-
-    Ok(())
-}
-
-pub fn exec(sh: &Shell) -> Result<()> {
-    println!("Verifying Exec Controller...");
-    cmd!(sh, "cargo build -p locald-cli").run()?;
-
-    // Kill existing
-    let pids = util::process::find_pids_matching(|p| util::process::cmd_any_contains(p, "locald"));
-    let _ = util::process::kill_pids(&pids, util::process::KillStrategy::TermThenKill);
-    std::thread::sleep(std::time::Duration::from_secs(1));
-
-    let server_bin = "./target/debug/locald";
-    let server_log = "/tmp/locald-server.log";
-    let server_log_file = std::fs::File::create(server_log)?;
-
-    println!("Starting locald server...");
-    let mut child = std::process::Command::new(server_bin)
-        .arg("server")
-        .arg("start")
-        .env("RUST_LOG", "info")
-        .stdout(server_log_file.try_clone()?)
-        .stderr(server_log_file)
-        .spawn()?;
-
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
-    println!("Adding exec service...");
-    let cmd_str = "while true; do echo 'Hello from ExecController'; sleep 1; done";
-    let res = (|| -> Result<()> {
-        cmd!(
-            sh,
-            "{server_bin} service add exec --name test-exec -- {cmd_str}"
-        )
-        .run()?;
-
-        std::thread::sleep(std::time::Duration::from_secs(5));
-
-        println!("Listing services...");
-        cmd!(sh, "{server_bin} status").run()?;
-
-        println!("Checking service logs...");
-        let logs = cmd!(sh, "{server_bin} logs test-exec").read()?;
-        println!("{}", logs);
-
-        if logs.contains("Hello from ExecController") {
-            println!("SUCCESS: Logs received from ExecController");
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "FAILURE: Logs NOT received from ExecController"
-            ))
-        }
-    })();
-
-    // Cleanup
-    let _ = child.kill();
-    let _ = child.wait();
-    let pids = util::process::find_pids_matching(|p| util::process::cmd_any_contains(p, "locald"));
-    let _ = util::process::kill_pids(&pids, util::process::KillStrategy::TermThenKill);
-
-    res
 }
