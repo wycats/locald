@@ -9,6 +9,7 @@ import {
   sendIpcRequest,
   unwrapIpcResponse,
 } from "../src/ipc-client.js";
+import { stopProject } from "../src/plumbing.js";
 
 test("sendIpcRequest round-trips JSON over a Unix socket", async () => {
   const dir = mkdtempSync(join(tmpdir(), "locald-vscode-ipc-"));
@@ -84,4 +85,29 @@ test("unwrapIpcResponse throws daemon Error variant message", () => {
     () => unwrapIpcResponse({ Error: "project not found" }, "ProjectStatus"),
     /project not found/,
   );
+});
+
+test("stopProject sends the PauseProject IPC variant", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "locald-vscode-pause-"));
+  const socketPath = join(dir, "locald.sock");
+  let received = "";
+  const server = createServer((socket) => {
+    socket.on("data", (chunk) => {
+      received += chunk.toString("utf8");
+    });
+    socket.on("end", () => {
+      socket.end(JSON.stringify("Ok"));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  try {
+    await stopProject("/tmp/app", { socketPath });
+    assert.deepEqual(JSON.parse(received), {
+      PauseProject: { project_path: "/tmp/app" },
+    });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

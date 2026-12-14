@@ -52,6 +52,9 @@ impl ConfigLoader {
     }
 
     fn global_config_path() -> PathBuf {
+        if locald_core::storage::is_sandbox_active() {
+            return locald_core::storage::config_dir().join("config.toml");
+        }
         // Use BaseDirs::config_dir() + "locald/config.toml" to match the CLI's global_config module.
         directories::BaseDirs::new().map_or_else(
             || PathBuf::from("locald-config.toml"),
