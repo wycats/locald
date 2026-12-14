@@ -82,12 +82,24 @@ async fn completed_lifecycle_migration_defers_presence_verification() {
         .recover_and_migrate_lifecycle_state()
         .await
         .expect("recover shared lifecycle authority");
-    assert!(manager.ensure_project_verified(instance_id).await.is_err());
+    // Recovery itself defers filesystem inspection; the instance stays pending
+    // and retains its catalog record until per-project verification runs.
     assert!(manager.project_verification_pending(instance_id));
+    let before_verify = manager.publication.registry().lock().await.instances[&instance_id].clone();
+    assert_eq!(before_verify, catalog_base.instances[&instance_id]);
+    assert!(before_verify.current_path.is_some());
+
+    // Once per-project verification runs on the missing checkout, it transitions
+    // the catalog record to Missing cleanly rather than staying stuck in Verifying.
+    manager
+        .ensure_project_verified(instance_id)
+        .await
+        .expect("missing checkout verification transitions instance to Missing");
+    assert!(!manager.project_verification_pending(instance_id));
 
     let in_memory = manager.publication.registry().lock().await.instances[&instance_id].clone();
-    assert_eq!(in_memory, catalog_base.instances[&instance_id]);
-    assert!(in_memory.current_path.is_some());
+    assert_eq!(in_memory.presence, CatalogPresence::Missing);
+    assert!(in_memory.current_path.is_none());
     let durable = Registry::load_from_paths_for_lifecycle_recovery(
         locald_core::CatalogPaths::for_data_dir(directory.path()),
         false,
@@ -95,9 +107,10 @@ async fn completed_lifecycle_migration_defers_presence_verification() {
     .await
     .expect("reload presence-reconciled catalog");
     assert_eq!(
-        durable.instances[&instance_id],
-        catalog_base.instances[&instance_id]
+        durable.instances[&instance_id].presence,
+        CatalogPresence::Missing
     );
+    assert!(durable.instances[&instance_id].current_path.is_none());
     assert!(
         manager
             .publication
@@ -116,6 +129,91 @@ async fn completed_lifecycle_migration_defers_presence_verification() {
             .expect("inspect cleared presence catalog journal")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn startup_restoration_auto_forgets_missing_non_always_on_checkouts_and_retains_always_on() {
+    let (directory, mut manager, catalog_base, _catalog_target, _previous_hosts, _candidate_hosts) =
+        catalog_publication_fixture().await;
+    let instance_id = *catalog_base
+        .instances
+        .keys()
+        .next()
+        .expect("publication fixture instance");
+    let project_path = catalog_base.instances[&instance_id].last_known_path.clone();
+    let mut availability = AvailabilityStore::load(manager.availability.data_dir(), instance_id)
+        .await
+        .expect("load availability");
+    availability
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::Initialize),
+        )
+        .await
+        .expect("initialize non-always-on availability");
+    std::fs::remove_dir(&project_path).expect("delete checkout");
+    manager.set_host_syncer(MockHostSetWriter::noop());
+
+    manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover lifecycle state");
+    manager.restore_policy_owned_projects().await;
+
+    assert!(
+        !manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&instance_id),
+        "missing non-Always-On checkout should be auto-forgotten on startup"
+    );
+
+    // Now verify an Always-On missing checkout is retained as Missing.
+    let (_dir2, mut always_on_manager, always_on_base, _, _, _) =
+        catalog_publication_fixture().await;
+    let always_on_id = *always_on_base
+        .instances
+        .keys()
+        .next()
+        .expect("always-on fixture instance");
+    let always_on_path = always_on_base.instances[&always_on_id]
+        .last_known_path
+        .clone();
+    let mut always_on_avail =
+        AvailabilityStore::load(always_on_manager.availability.data_dir(), always_on_id)
+            .await
+            .expect("load always-on availability");
+    always_on_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::SetAlwaysOn(true)),
+        )
+        .await
+        .expect("enable always-on");
+    std::fs::remove_dir(&always_on_path).expect("delete always-on checkout");
+    always_on_manager.set_host_syncer(MockHostSetWriter::noop());
+
+    always_on_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover always-on lifecycle state");
+    always_on_manager.restore_policy_owned_projects().await;
+
+    let retained = always_on_manager
+        .publication
+        .registry()
+        .lock()
+        .await
+        .instances
+        .get(&always_on_id)
+        .cloned()
+        .expect("missing Always-On checkout must be retained");
+    assert_eq!(retained.presence, CatalogPresence::Missing);
+    assert!(retained.current_path.is_none());
+    let _ = directory;
 }
 
 #[tokio::test]

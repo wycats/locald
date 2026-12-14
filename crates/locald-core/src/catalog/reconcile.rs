@@ -1001,6 +1001,27 @@ impl ProjectCatalog {
         Ok(())
     }
 
+    /// Mark one catalogued project instance as `Missing` when its checkout is
+    /// confirmed absent from disk, releasing its `current_path` claim while
+    /// preserving its `last_known_path`, identity, and domain ownership.
+    pub fn mark_instance_missing(
+        &mut self,
+        instance_id: ProjectInstanceId,
+    ) -> Result<bool, CatalogError> {
+        let Some(record) = self.instances.get_mut(&instance_id) else {
+            return Ok(false);
+        };
+        if record.presence == CatalogPresence::Missing && record.current_path.is_none() {
+            return Ok(false);
+        }
+        if let Some(path) = record.current_path.take() {
+            record.last_known_path = path;
+        }
+        record.presence = CatalogPresence::Missing;
+        self.validate()?;
+        Ok(true)
+    }
+
     /// Reconcile catalog presence with the filesystem without deleting records.
     pub fn reconcile_missing(&mut self) -> Result<usize, CatalogError> {
         let mut changed = 0;
