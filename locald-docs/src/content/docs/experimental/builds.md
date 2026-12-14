@@ -1,6 +1,7 @@
 ---
 title: Cloud Native Builds (Experimental)
 description: Opt-in builds using Cloud Native Buildpacks.
+feature: cnb
 ---
 
 > **Experimental**: CNB builds are experimental and available only in nightly builds. Expect changes.

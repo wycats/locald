@@ -19,6 +19,4 @@ command = "npm run dev"
 
 ## Container Execution (Experimental)
 
-Container execution and CNB builds are experimental and live in the experimental docs.
-
-- See [Experimental: Execution Modes](/experimental/execution-modes/)
+Container execution and Cloud Native Buildpacks are available in nightly builds (`--features experimental-containers,experimental-cnb`).

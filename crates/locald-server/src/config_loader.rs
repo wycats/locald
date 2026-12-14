@@ -313,6 +313,7 @@ impl ConfigLoader {
             info!("Parsing config content: {}", config_content);
             let config: LocaldConfig =
                 toml::from_str(&config_content).context("Failed to parse locald.toml")?;
+            Self::validate_channel_features(&config)?;
             Ok((config, config_path))
         } else if procfile_path.exists() {
             let procfile_content = tokio::fs::read_to_string(&procfile_path)
@@ -322,6 +323,39 @@ impl ConfigLoader {
         } else {
             anyhow::bail!("No locald.toml or Procfile found in {}", path.display());
         }
+    }
+
+    /// Reject configuration keys whose owning experimental feature is not
+    /// compiled into this binary so stable builds fail fast with clear channel
+    /// guidance instead of silently ignoring `[plugins]` or failing mid-start.
+    pub fn validate_channel_features(config: &LocaldConfig) -> Result<()> {
+        #[cfg(not(feature = "experimental-plugins"))]
+        if !config.plugins.is_empty() {
+            anyhow::bail!(
+                "`[plugins]` requires the `plugins` feature (available in nightly builds)"
+            );
+        }
+
+        for (service_name, service_config) in &config.services {
+            let ServiceConfig::Typed(typed) = service_config;
+            #[cfg(not(feature = "experimental-containers"))]
+            if matches!(typed, TypedServiceConfig::Container(_)) {
+                anyhow::bail!(
+                    "service `{service_name}`: `type = \"container\"` requires the `containers` feature (available in nightly builds)"
+                );
+            }
+            #[cfg(not(feature = "experimental-cnb"))]
+            if let TypedServiceConfig::Exec(exec) = typed
+                && exec.build.is_some()
+            {
+                anyhow::bail!(
+                    "service `{service_name}`: `build` requires the `cnb` feature (available in nightly builds)"
+                );
+            }
+            let _ = (service_name, typed);
+        }
+
+        Ok(())
     }
 
     fn read_dotenv(path: &PathBuf) -> HashMap<String, String> {
@@ -490,5 +524,76 @@ impl ConfigLoader {
             services,
             worktrees: None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod channel_feature_tests {
+    use super::*;
+
+    #[test]
+    fn channel_feature_validation_rejects_uncompiled_experimental_config_keys() {
+        let plugins_cfg: LocaldConfig = toml::from_str(
+            r#"
+[project]
+name = "demo"
+
+[plugins]
+redis = { path = "./plugins/redis.wasm" }
+"#,
+        )
+        .expect("parse plugins config");
+        #[cfg(not(feature = "experimental-plugins"))]
+        {
+            let err = ConfigLoader::validate_channel_features(&plugins_cfg)
+                .expect_err("stable build must reject [plugins]");
+            assert!(err.to_string().contains("plugins"));
+        }
+        #[cfg(feature = "experimental-plugins")]
+        ConfigLoader::validate_channel_features(&plugins_cfg)
+            .expect("nightly build accepts [plugins]");
+
+        let container_cfg: LocaldConfig = toml::from_str(
+            r#"
+[project]
+name = "demo"
+
+[services.cache]
+type = "container"
+image = "redis:7"
+"#,
+        )
+        .expect("parse container config");
+        #[cfg(not(feature = "experimental-containers"))]
+        {
+            let err = ConfigLoader::validate_channel_features(&container_cfg)
+                .expect_err("stable build must reject container services");
+            assert!(err.to_string().contains("containers"));
+        }
+        #[cfg(feature = "experimental-containers")]
+        ConfigLoader::validate_channel_features(&container_cfg)
+            .expect("nightly build accepts container services");
+
+        let cnb_cfg: LocaldConfig = toml::from_str(
+            r#"
+[project]
+name = "demo"
+
+[services.web]
+command = "npm start"
+build = { buildpacks = ["heroku/nodejs"] }
+"#,
+        )
+        .expect("parse cnb config");
+        #[cfg(not(feature = "experimental-cnb"))]
+        {
+            let err = ConfigLoader::validate_channel_features(&cnb_cfg)
+                .expect_err("stable build must reject CNB build config");
+            assert!(err.to_string().contains("cnb"));
+        }
+        #[cfg(feature = "experimental-cnb")]
+        ConfigLoader::validate_channel_features(&cnb_cfg)
+            .expect("nightly build accepts CNB build config");
     }
 }

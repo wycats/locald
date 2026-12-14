@@ -1,0 +1,23 @@
+# Canonical registry of channel-gated locald features.
+#
+# Drives documentation gating (`locald-docs`), channel validation, and feature
+# metadata. Graduating a feature from `nightly` to `stable` means updating its
+# `channel` here alongside its Cargo feature forwarding.
+
+[features.plugins]
+cargo_feature = "experimental-plugins"
+channel = "nightly"
+label = "WASM Plugins"
+summary = "Expand locald.toml configuration with WebAssembly components."
+
+[features.cnb]
+cargo_feature = "experimental-cnb"
+channel = "nightly"
+label = "Cloud Native Buildpacks"
+summary = "Build and run services using Cloud Native Buildpacks."
+
+[features.containers]
+cargo_feature = "experimental-containers"
+channel = "nightly"
+label = "OCI Containers"
+summary = "Run OCI container services and ephemeral locald container tasks."

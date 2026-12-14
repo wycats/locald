@@ -1,6 +1,7 @@
 ---
 title: Execution Modes (Experimental)
 description: Host execution is default; container execution is experimental.
+feature: containers
 ---
 
 > **Experimental**: Container execution and builds are experimental and available only in nightly builds. Expect changes.
