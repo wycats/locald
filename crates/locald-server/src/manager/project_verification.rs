@@ -51,6 +51,12 @@ pub(super) enum SlotPolicy {
     TryNow,
 }
 
+enum VerifiedLocatorAction {
+    NoChange,
+    Restore(locald_core::ProjectDiscovery),
+    MarkMissing,
+}
+
 #[derive(Debug)]
 pub(super) struct ProjectVerification {
     pending: StdMutex<HashMap<ProjectInstanceId, Arc<Mutex<()>>>>,
@@ -228,12 +234,14 @@ impl ProcessManager {
                 SlotPolicy::Wait(INSPECTION_WAIT_TIMEOUT),
             )
             .await?;
-        let restored_locator = match verification {
+        let locator_action = match verification {
             LocatorVerification::Verified => {
                 if record.current_path.is_none() {
-                    Some(self.discover_config_project(path.clone()).await?)
+                    VerifiedLocatorAction::Restore(
+                        self.discover_config_project(path.clone()).await?,
+                    )
                 } else {
-                    None
+                    VerifiedLocatorAction::NoChange
                 }
             }
             LocatorVerification::Missing => {
@@ -241,12 +249,13 @@ impl ProcessManager {
                     // Already recorded Missing in the catalog and confirmed still
                     // absent. Finish verifying its policy and previous runtime so
                     // it displays normal Missing state instead of staying pending.
-                    None
+                    VerifiedLocatorAction::NoChange
                 } else {
-                    anyhow::bail!(
-                        "checkout `{}` is missing from the filesystem; project remains unverified",
-                        path.display()
-                    );
+                    // The previously-Active checkout is gone from disk. Finish
+                    // verifying policy and previous runtime, then transition the
+                    // catalog record to Missing so it no longer stays stuck in
+                    // failed Verifying.
+                    VerifiedLocatorAction::MarkMissing
                 }
             }
             LocatorVerification::Mismatch => {
@@ -281,13 +290,29 @@ impl ProcessManager {
             "project catalog changed during verification; retry with its current identity"
         );
         self.ensure_previous_runtime_recovered(instance_id).await?;
-        if let Some(discovery) = restored_locator {
-            let catalog_base = self.publication.registry().lock().await.clone();
-            let mut catalog_target = catalog_base.clone();
-            catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
-            self.publish_catalog_transition_locked(&publication, catalog_base, catalog_target)
-                .await
-                .into_result()?;
+        match locator_action {
+            VerifiedLocatorAction::NoChange => {}
+            VerifiedLocatorAction::Restore(discovery) => {
+                let catalog_base = self.publication.registry().lock().await.clone();
+                let mut catalog_target = catalog_base.clone();
+                catalog_target.restore_project_at_verified_locator(instance_id, discovery)?;
+                self.publish_catalog_transition_locked(&publication, catalog_base, catalog_target)
+                    .await
+                    .into_result()?;
+            }
+            VerifiedLocatorAction::MarkMissing => {
+                let catalog_base = self.publication.registry().lock().await.clone();
+                let mut catalog_target = catalog_base.clone();
+                if catalog_target.mark_instance_missing(instance_id)? {
+                    self.publish_catalog_transition_locked(
+                        &publication,
+                        catalog_base,
+                        catalog_target,
+                    )
+                    .await
+                    .into_result()?;
+                }
+            }
         }
         self.publisher
             .authority()

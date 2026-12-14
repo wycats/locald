@@ -548,27 +548,23 @@ async fn startup_verifies_more_than_inspection_limit_projects_with_missing_check
         assert!(status.paused);
         assert!(status.always_on);
     }
-    for (instance_id, path, was_paused) in &missing_idle {
+    for (instance_id, path, _was_paused) in &missing_idle {
         assert!(
             !reopened.project_verification_pending(*instance_id),
             "missing project {} should clear pending once confirmed absent: {:?}",
             path.display(),
             reopened.project_verification_error(*instance_id)
         );
-        let status = reopened
-            .project_status(path)
-            .await
-            .unwrap()
-            .availability
-            .unwrap();
-        assert_eq!(status.state, ProjectLifecycleState::Missing);
-        assert_eq!(status.paused, *was_paused);
-        assert!(!status.always_on);
         assert!(
-            !status
-                .reasons
-                .iter()
-                .any(|reason| reason.code == "project_verification_pending")
+            !reopened
+                .publication
+                .registry()
+                .lock()
+                .await
+                .instances
+                .contains_key(instance_id),
+            "missing non-Always-On project {} should be auto-forgotten on startup",
+            path.display()
         );
     }
     for (instance_id, path) in [

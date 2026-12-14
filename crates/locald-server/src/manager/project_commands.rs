@@ -1025,6 +1025,14 @@ impl ProcessManager {
 
     #[allow(clippy::significant_drop_tightening)]
     pub async fn registry_clean(&self) -> Result<usize> {
+        self.registry_clean_retaining(&BTreeSet::new()).await
+    }
+
+    #[allow(clippy::significant_drop_tightening)]
+    pub(super) async fn registry_clean_retaining(
+        &self,
+        extra_retained: &BTreeSet<ProjectInstanceId>,
+    ) -> Result<usize> {
         self.ensure_accepting_lifecycle_requests()?;
         let initial_catalog = self.publication.registry().lock().await.clone();
         let initial_instance_ids = initial_catalog
@@ -1070,11 +1078,12 @@ impl ProcessManager {
         );
 
         let mut catalog_target = catalog_base.clone();
-        let mut retained_always_on = BTreeSet::new();
+        let mut retained_always_on = extra_retained.clone();
         for (instance_id, record) in &catalog_base.instances {
-            if self
-                .availability_always_on_or(*instance_id, record.pinned)
-                .await?
+            if retained_always_on.contains(instance_id)
+                || self
+                    .availability_always_on_or(*instance_id, record.pinned)
+                    .await?
             {
                 retained_always_on.insert(*instance_id);
             }

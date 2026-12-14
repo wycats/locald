@@ -377,6 +377,46 @@ impl ProcessManager {
         }))
         .await;
 
+        // Auto-forget verified-missing non-Always-On checkouts once startup
+        // verification has finished. Retain Always-On checkouts (so they stay
+        // visible under Checkout missing), any still-unverified instances, and
+        // any instance not confirmed `Missing` (e.g. an identity-mismatched
+        // replacement checkout).
+        if !self.is_shutting_down() {
+            let retained: std::collections::BTreeSet<_> = {
+                let registry = self.publication.registry().lock().await;
+                registry
+                    .instances
+                    .iter()
+                    .filter(|(instance_id, record)| {
+                        record.presence != locald_core::CatalogPresence::Missing
+                            || record.current_path.is_some()
+                            || self.project_verification_pending(**instance_id)
+                    })
+                    .map(|(instance_id, _)| *instance_id)
+                    .collect()
+            };
+            let has_missing_candidate = {
+                let registry = self.publication.registry().lock().await;
+                registry.instances.len() > retained.len()
+            };
+            if has_missing_candidate {
+                match self.registry_clean_retaining(&retained).await {
+                    Ok(0) => {}
+                    Ok(removed) => {
+                        info!(
+                            "Auto-forgot {removed} missing non-Always-On project checkout(s) on startup"
+                        );
+                    }
+                    Err(error) => {
+                        warn!(
+                            "Failed to auto-forget missing non-Always-On checkouts on startup: {error:#}"
+                        );
+                    }
+                }
+            }
+        }
+
         let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         if !self.is_shutting_down() {
             self.persist_state().await;
