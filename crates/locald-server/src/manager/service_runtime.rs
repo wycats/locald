@@ -252,10 +252,7 @@ impl ProcessManager {
                     key.clone(),
                     Self::service_display_name(key, service),
                     service.instance_id,
-                    service.config.clone(),
                     service.path.clone(),
-                    service.health_status,
-                    service.health_source,
                     service.runtime_state.clone(),
                     service.controller_generation,
                 ));
@@ -267,19 +264,8 @@ impl ProcessManager {
         // fresh observation cannot be replaced by a later start/stop while it
         // waits behind a different project's disk publication.
         let mut required_guards = Vec::new();
-        for (
-            service_key,
-            name,
-            instance_id,
-            config,
-            path,
-            health_status,
-            health_source,
-            runtime,
-            generation,
-        ) in services_data
-        {
-            let (pid, process_identity, port, status, container_id) = match runtime {
+        for (service_key, name, instance_id, path, runtime, generation) in services_data {
+            let (pid, process_identity, status, container_id) = match runtime {
                 ServiceRuntime::Controller(c) => {
                     let required = required_instance == Some(instance_id);
                     let (guard, observation) = if required {
@@ -320,39 +306,25 @@ impl ProcessManager {
                             .flatten()
                     });
                     let process_identity = pid.and_then(|_| guard.process_identity());
-                    let ownership = (
-                        pid,
-                        process_identity,
-                        state.port,
-                        state.status,
-                        container_id,
-                    );
+                    let ownership = (pid, process_identity, state.status, container_id);
                     if required {
                         required_guards.push(guard);
                     }
                     ownership
                 }
-                ServiceRuntime::None => (
-                    None,
-                    None,
-                    None,
-                    locald_core::state::ServiceState::Stopped,
-                    None,
-                ),
+                ServiceRuntime::None => {
+                    (None, None, locald_core::state::ServiceState::Stopped, None)
+                }
             };
 
             let snapshot = PersistedServiceState {
                 service_key: Some(service_key.clone()),
                 name,
-                config,
                 path,
                 pid,
                 process_identity,
                 container_id,
-                port,
                 status,
-                health_status,
-                health_source,
             };
             self.services
                 .record_recovery_snapshot(service_key, generation, snapshot.clone());
@@ -1835,9 +1807,7 @@ impl ProcessManager {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use locald_core::config::{LocaldConfig, ProjectConfig};
     use proptest::prelude::*;
-    use std::collections::HashMap;
 
     fn test_instance_id(n: u128) -> ProjectInstanceId {
         format!("00000000-0000-0000-0000-{n:012x}")
@@ -1910,25 +1880,11 @@ mod tests {
             let snapshot = PersistedServiceState {
                 service_key: Some(key.clone()),
                 name: "app:web".to_owned(),
-                config: LocaldConfig {
-                    project: ProjectConfig {
-                        name: "app".to_owned(),
-                        domain: None,
-                        constellation: None,
-                        workspace: None,
-                    },
-                    plugins: HashMap::new(),
-                    worktrees: None,
-                    services: HashMap::new(),
-                },
                 path: dir.path().to_path_buf(),
                 pid,
                 process_identity: None,
                 container_id: None,
-                port: None,
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             };
             table.record_recovery_snapshot(key.clone(), prev, snapshot);
             let cached = table.cached_recovery_snapshot(&key, prev);
@@ -1938,7 +1894,6 @@ mod tests {
             prop_assert_eq!(cached.name, "app:web");
             prop_assert_eq!(cached.pid, pid);
             prop_assert_eq!(cached.status, ServiceState::Running);
-            prop_assert_eq!(cached.health_status, HealthStatus::Healthy);
             prop_assert!(table.cached_recovery_snapshot(&key, prev + 1).is_none());
         }
 

@@ -564,9 +564,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
     }
     #[tokio::test]
     async fn unrelated_app_recovers_with_unresolved_process_ownership_saved_and_unsaved() {
-        use locald_core::state::{
-            HealthSource, HealthStatus, PersistedServiceState, ServerState, ServiceState,
-        };
+        use locald_core::state::{PersistedServiceState, ServerState, ServiceState};
         use std::os::unix::process::CommandExt;
         use std::time::Duration;
 
@@ -613,15 +611,11 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), http.server.Simpl
             let retained = PersistedServiceState {
                 service_key: Some(locald_core::ServiceKey::new(blocked, "web")),
                 name: "unverified-owner:web".to_owned(),
-                config: locald_core::config::LocaldConfig::default(),
                 path: paths[0].clone(),
                 pid: Some(unowned.0.id()),
                 process_identity: None,
                 container_id: None,
-                port: None,
                 status: ServiceState::Running,
-                health_status: HealthStatus::Unknown,
-                health_source: HealthSource::None,
             };
             pm.services
                 .state_manager()

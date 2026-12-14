@@ -2046,18 +2046,11 @@ async fn service_stop_ignores_runtime_snapshot_that_has_not_materialized() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "legacy-service-stop:web".to_owned(),
-                config: test_config_with_domain(
-                    "legacy-service-stop",
-                    "legacy-service-stop.localhost",
-                ),
                 path: project_path.clone(),
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -2142,15 +2135,11 @@ async fn stale_runtime_reconciliation_does_not_retarget_ambiguous_reused_path() 
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "legacy-moved:web".to_owned(),
-                config: test_config_with_domain("legacy-moved", "legacy-moved.localhost"),
                 path: canonical_old,
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -2185,18 +2174,11 @@ async fn stale_runtime_reconciliation_preserves_unconfirmed_process_evidence() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "unconfirmed-cleanup:web".to_owned(),
-                config: test_config_with_domain(
-                    "unconfirmed-cleanup",
-                    "unconfirmed-cleanup.localhost",
-                ),
                 path: project_path,
                 pid: Some(current_pid),
                 process_identity: None,
                 container_id: Some("host-unconfirmed".to_owned()),
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -2240,15 +2222,11 @@ async fn stale_runtime_reconciliation_never_signals_a_live_unverified_pid() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "unverified-live:web".to_owned(),
-                config: test_config_with_domain("unverified-live", "unverified-live.localhost"),
                 path: project_path,
                 pid: Some(stale_pid),
                 process_identity: None,
                 container_id: Some("host-unverified-live".to_owned()),
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -2303,15 +2281,11 @@ async fn stale_runtime_reconciliation_clears_confirmed_process_evidence() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "confirmed-cleanup:web".to_owned(),
-                config: test_config_with_domain("confirmed-cleanup", "confirmed-cleanup.localhost"),
                 path: project_path,
                 pid: Some(stale_pid),
                 process_identity: Some(process_identity),
                 container_id: Some("host-confirmed".to_owned()),
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -3694,7 +3668,7 @@ async fn portless_worker_requires_owned_process_identity() {
         .load()
         .await
         .expect("load persisted worker readiness failure");
-    assert_eq!(persisted.services[0].health_source, HealthSource::Explicit);
+    assert_eq!(persisted.services.len(), 1);
 }
 
 #[test]

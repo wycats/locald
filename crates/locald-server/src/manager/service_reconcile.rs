@@ -856,15 +856,11 @@ impl ProcessManager {
                 let snapshot = PersistedServiceState {
                     service_key: Some(key.clone()),
                     name: name.to_owned(),
-                    config: config.clone(),
                     path: path.to_path_buf(),
                     pid,
                     process_identity: pid.and_then(|_| c.process_identity()),
                     container_id: c.get_metadata("container_id"),
-                    port: state.port,
                     status: state.status,
-                    health_status: HealthStatus::Starting,
-                    health_source: HealthSource::None,
                 };
                 self.services.record_recovery_snapshot(
                     key.clone(),

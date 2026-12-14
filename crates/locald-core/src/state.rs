@@ -12,7 +12,6 @@
 //! assert!(status != next);
 //! assert_eq!(HealthStatus::Unknown.to_string(), "unknown");
 //! ```
-use crate::config::LocaldConfig;
 use crate::service::ServiceKey;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -139,23 +138,24 @@ pub struct PersistedProcessIdentity {
     pub executable: Option<PathBuf>,
 }
 
+/// Minimal durable ownership record for one locald-owned service runtime.
+///
+/// Recovery only needs resource ownership evidence (service identity, locator,
+/// process birth/group identity, container ID, and running status) — never a
+/// serialized copy of `locald.toml` or transient health/port snapshots. Older
+/// `state.json` files that still contain `config`, `port`, `health_status`, or
+/// `health_source` remain cleanly decodable because serde ignores unknown fields.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PersistedServiceState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_key: Option<ServiceKey>,
     pub name: String,
-    pub config: LocaldConfig,
     pub path: PathBuf,
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_identity: Option<PersistedProcessIdentity>,
     pub container_id: Option<String>,
-    pub port: Option<u16>,
     pub status: ServiceState,
-    #[serde(default)]
-    pub health_status: HealthStatus,
-    #[serde(default)]
-    pub health_source: HealthSource,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -171,15 +171,11 @@ mod tests {
         PersistedServiceState {
             service_key: None,
             name: "example:web".to_owned(),
-            config: LocaldConfig::default(),
             path: PathBuf::from("/tmp/example"),
             pid: Some(42),
             process_identity,
             container_id: None,
-            port: Some(3000),
             status: ServiceState::Running,
-            health_status: HealthStatus::Healthy,
-            health_source: HealthSource::Tcp,
         }
     }
 
@@ -243,7 +239,7 @@ mod tests {
     fn legacy_seconds_only_process_identity_decodes_without_cleanup_authority() {
         let value = serde_json::json!({
             "name": "example:web",
-            "config": LocaldConfig::default(),
+            "config": crate::config::LocaldConfig::default(),
             "path": "/tmp/example",
             "pid": 42,
             "process_identity": {
@@ -267,5 +263,25 @@ mod tests {
         assert!(identity.birth.is_none());
         assert_eq!(identity.process_group_id, 42);
         assert_eq!(identity.executable, Some(PathBuf::from("/bin/example")));
+    }
+
+    #[test]
+    fn persisted_service_state_serializes_only_ownership_ledger_fields() {
+        let value = serde_json::to_value(service_state(None)).expect("serialize ownership ledger");
+        let object = value
+            .as_object()
+            .expect("ownership ledger is a JSON object");
+        assert!(!object.contains_key("config"));
+        assert!(!object.contains_key("port"));
+        assert!(!object.contains_key("health_status"));
+        assert!(!object.contains_key("health_source"));
+        assert_eq!(
+            object.get("name").and_then(serde_json::Value::as_str),
+            Some("example:web")
+        );
+        assert_eq!(
+            object.get("pid").and_then(serde_json::Value::as_u64),
+            Some(42)
+        );
     }
 }

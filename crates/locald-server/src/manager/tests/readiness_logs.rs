@@ -844,7 +844,7 @@ async fn portful_controller_liveness_does_not_bypass_the_exact_readiness_deadlin
         .await
         .expect("load persisted readiness failure");
     assert_eq!(persisted.services.len(), 1);
-    assert_eq!(persisted.services[0].health_status, HealthStatus::Unhealthy);
+    assert_eq!(persisted.services[0].name, "readiness:web");
 }
 
 #[tokio::test(start_paused = true)]

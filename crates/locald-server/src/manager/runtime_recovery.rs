@@ -710,8 +710,7 @@ impl ProcessManager {
 mod tests {
     use super::*;
     use crate::state::StateManager;
-    use locald_core::config::LocaldConfig;
-    use locald_core::state::{HealthSource, HealthStatus, ServerState, ServiceState};
+    use locald_core::state::{ServerState, ServiceState};
     use locald_core::{AvailabilityStore, ProjectDiscovery};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
@@ -752,15 +751,11 @@ mod tests {
         PersistedServiceState {
             service_key: Some(ServiceKey::new(instance, "web")),
             name: format!("{instance}:web"),
-            config: LocaldConfig::default(),
             path,
             pid,
             process_identity: None,
             container_id: None,
-            port: None,
             status: ServiceState::Running,
-            health_status: HealthStatus::Unknown,
-            health_source: HealthSource::None,
         }
     }
 
