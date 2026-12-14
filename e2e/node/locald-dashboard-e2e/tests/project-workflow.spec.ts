@@ -822,7 +822,7 @@ test.describe("a failed project", () => {
     await detailsToggle(page).click();
     await expect(detailsToggle(page)).toHaveAttribute("aria-expanded", "true");
     const activity = pane(page).locator("#project-details");
-    await expect(activity).toContainText("Keep this project available");
+    await expect(activity).toContainText("Always On");
     // Both disclosures take their own space in the page.
     const services = pane(page).getByRole("region", { name: "Project services" });
     await expectClear(failureDetails(page), services, logs(page), activity);
@@ -929,7 +929,7 @@ test.describe("a failed project", () => {
 });
 
 test.describe("keeping a project available", () => {
-  const setting = (page: Page) => pane(page).getByRole("switch", { name: "Keep this project available", exact: true });
+  const setting = (page: Page) => pane(page).getByRole("switch", { name: "Always On", exact: true });
   const details = (page: Page) => pane(page).locator("#project-details");
   async function show(page: Page, availability: Record<string, unknown> | null) {
     const response = await page.request.post("/__fixture/availability", { data: { path: plan.path, availability } });

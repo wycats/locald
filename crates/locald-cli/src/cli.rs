@@ -100,7 +100,7 @@ pub enum Commands {
     },
     /// Try a daemon-managed web command without writing locald.toml.
     ///
-    /// Returns after readiness. Keep available defaults On, including across
+    /// Returns after readiness. Always On defaults to On, including across
     /// daemon restarts, until you explicitly pause with `locald stop`.
     /// Pass one quoted shell command to preserve expansions such as '$PORT'.
     Try {

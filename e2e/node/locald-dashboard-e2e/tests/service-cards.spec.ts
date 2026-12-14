@@ -235,8 +235,8 @@ for (const width of [945, 390]) {
     await expect(page.getByRole("navigation", { name: "Projects" })).not.toContainText("failed readiness");
     await expect(page.getByRole("navigation", { name: "Projects" })).not.toContainText("No such file or directory");
     // Keep-running policy is a mark of its own, independent of the group a project is in.
-    await expect(failing.getByLabel("Keep available: On")).toBeVisible();
-    await expect(header(page, 0).getByLabel("Keep available: On")).toHaveCount(0);
+    await expect(failing.getByLabel("Always On: On")).toBeVisible();
+    await expect(header(page, 0).getByLabel("Always On: On")).toHaveCount(0);
   });
 }
 
