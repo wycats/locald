@@ -6,6 +6,17 @@ use locald_core::config::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+pub fn import_procfile(project_dir: &std::path::Path) -> Result<Option<LocaldConfig>> {
+    let procfile_path = project_dir.join("Procfile");
+    if !procfile_path.is_file() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&procfile_path)
+        .with_context(|| format!("Failed to read {}", procfile_path.display()))?;
+    let config = locald_server::config_loader::ConfigLoader::parse_procfile(&content, project_dir);
+    Ok(Some(config))
+}
+
 pub fn run() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let config_path = cwd.join("locald.toml");
@@ -16,6 +27,25 @@ pub fn run() -> Result<()> {
             .with_prompt("Do you want to overwrite it?")
             .interact()?
         {
+            return Ok(());
+        }
+    }
+
+    if let Some(imported) = import_procfile(&cwd)? {
+        let count = imported.services.len();
+        println!("Found a Procfile with {count} service(s).");
+        if Confirm::new()
+            .with_prompt("Import services from Procfile into locald.toml?")
+            .default(true)
+            .interact()?
+        {
+            let toml_string = toml::to_string_pretty(&imported)?;
+            std::fs::write(&config_path, toml_string)?;
+            println!(
+                "Imported {} service(s) from Procfile into {}",
+                count,
+                config_path.display()
+            );
             return Ok(());
         }
     }
@@ -124,4 +154,32 @@ pub fn run() -> Result<()> {
     println!("Run `locald up` to launch your project.");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_procfile_returns_none_when_absent_and_parses_services_when_present() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let project_dir = dir.path().join("my-app");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+        assert!(import_procfile(&project_dir).expect("absent").is_none());
+
+        std::fs::write(
+            project_dir.join("Procfile"),
+            "web: npm run dev\nworker: npm run worker\n",
+        )
+        .expect("write Procfile");
+        let imported = import_procfile(&project_dir)
+            .expect("import Procfile")
+            .expect("some config");
+        assert_eq!(imported.project.name, "my-app");
+        assert!(imported.services.contains_key("web"));
+        assert!(imported.services.contains_key("worker"));
+        let encoded = toml::to_string_pretty(&imported).expect("serialize imported locald.toml");
+        assert!(encoded.contains("npm run dev"));
+        assert!(encoded.contains("npm run worker"));
+    }
 }

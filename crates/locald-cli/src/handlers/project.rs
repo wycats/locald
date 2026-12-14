@@ -216,12 +216,15 @@ pub(super) fn handle_up(
     let current_dir = std::env::current_dir()?;
     let target_path = resolve_ambient_project_target(path, &current_dir);
 
-    let config_exists = target_path.join("locald.toml").exists();
+    let config_exists =
+        target_path.join("locald.toml").is_file() || target_path.join("Procfile").is_file();
 
     // If no path was explicitly provided and no config exists, we are done.
     if path.is_none() && !config_exists {
         println!("{} Daemon is running.", style::CHECK);
-        println!("No locald.toml found in current directory. Run `locald init` to create one.");
+        println!(
+            "No locald.toml or Procfile found in current directory. Run `locald init` to create one."
+        );
         report_update(&update_rx);
         return Ok(());
     }
@@ -749,7 +752,9 @@ pub(super) fn prepare_up_ensure(
 
 pub fn nearest_project_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
     path.ancestors()
-        .find(|ancestor| ancestor.join("locald.toml").is_file())
+        .find(|ancestor| {
+            ancestor.join("locald.toml").is_file() || ancestor.join("Procfile").is_file()
+        })
         .map(std::path::Path::to_path_buf)
 }
 
@@ -768,7 +773,7 @@ pub(super) fn resolve_project_stop_target(
 ) -> CliResult<std::path::PathBuf> {
     nearest_project_root(current_dir).ok_or_else(|| {
         CliError::message(
-            "No locald.toml found in current directory or its parents. Please specify a service name.",
+            "No locald.toml or Procfile found in current directory or its parents. Please specify a service name.",
         )
     })
 }
