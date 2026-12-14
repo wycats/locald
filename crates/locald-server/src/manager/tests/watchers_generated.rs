@@ -2177,7 +2177,6 @@ RUNTIME_CONFIG = "${services.api.worker.generated.runtime.path}"
         .find(|service| service.name == "generated-file-project:api.worker")
         .expect("stopped generated-file service is persisted");
     assert_eq!(persisted_service.status, ServiceState::Stopped);
-    assert_eq!(persisted_service.health_status, HealthStatus::Unknown);
     let event = tokio::time::timeout(TEST_STARTUP_BOUNDARY_TIMEOUT, events.recv())
         .await
         .expect("stopped generated-file projection is broadcast")

@@ -1953,15 +1953,11 @@ async fn explicit_legacy_stop_retires_pending_restore_evidence() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "legacy-stop:web".to_owned(),
-                config: test_config_with_domain("legacy-stop", "legacy-stop.localhost"),
                 path: project_path.clone(),
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -2059,15 +2055,11 @@ command = "unused-by-test-factory"
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "legacy-recreated:web".to_owned(),
-                config: test_config_with_domain("legacy-recreated", "legacy-recreated.localhost"),
                 path: canonical_worktree,
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await

@@ -902,18 +902,11 @@ async fn fake_clock_restart_never_restores_expired_demand_or_cooldown() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "expired-demand-restore:web".to_owned(),
-                config: test_config_with_domain(
-                    "expired-demand-restore",
-                    "expired-demand-restore.localhost",
-                ),
                 path: project_path.clone(),
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -4343,15 +4336,11 @@ async fn availability_convergence_restore_retires_paused_runtime_snapshot() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "restore-paused:web".to_owned(),
-                config: test_config_with_domain("restore-paused", "restore-paused.localhost"),
                 path: project_path.clone(),
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -4742,15 +4731,11 @@ async fn stale_runtime_reconciliation_does_not_restore_without_availability_poli
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "legacy-restore:web".to_owned(),
-                config: test_config_with_domain("legacy-restore", "legacy-restore.localhost"),
                 path: project_path,
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
@@ -4968,15 +4953,11 @@ async fn removed_project_is_not_restored_from_stale_running_evidence() {
             services: vec![PersistedServiceState {
                 service_key: None,
                 name: "removed-restore:web".to_owned(),
-                config: test_config_with_domain("removed-restore", "removed-restore.localhost"),
                 path: project_path.clone(),
                 pid: None,
                 process_identity: None,
                 container_id: None,
-                port: Some(3000),
                 status: ServiceState::Running,
-                health_status: HealthStatus::Healthy,
-                health_source: HealthSource::None,
             }],
         })
         .await
