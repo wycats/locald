@@ -6,10 +6,10 @@ use super::{
     HealthFence, HealthProbePermit, LEASE_TTL, LeaseGrant, LeaseHandle, ListenerIdentity,
     LiveLease, ObservedEndpointHealth, OperationCancellationController, OperationPermit,
     PublicationOutcome, PublicationProjection, PublicationRegistry, PublicationRegistryError,
-    PublicationState, PublishedRouteSelection, PublisherPrincipal, REBIND_ATTEMPT_TTL, RENEW_AFTER,
-    ReadinessWaitFence, RebindAttempt, RebindAttemptHandle, RebindFence, RebindPhase,
-    RebindRequest, RetainedListenerCapability, SemanticOrigin, ServiceKey, SlotState,
-    TerminalAttemptFailure, TrafficScope, TrafficScopeKind, WAIT_READY_TTL,
+    PublicationState, PublisherPrincipal, REBIND_ATTEMPT_TTL, RENEW_AFTER, ReadinessWaitFence,
+    RebindAttempt, RebindAttemptHandle, RebindFence, RebindPhase, RebindRequest,
+    RetainedListenerCapability, SemanticOrigin, ServiceKey, SlotState, TerminalAttemptFailure,
+    TrafficScope, TrafficScopeKind, WAIT_READY_TTL,
 };
 
 impl PublicationRegistry {
@@ -197,7 +197,7 @@ impl PublicationRegistry {
         handle: &LeaseHandle,
         principal: &PublisherPrincipal,
     ) -> PublicationOutcome<LeaseGrant> {
-        let (now, effects) = match self.begin_transition() {
+        let (now, mut effects) = match self.begin_transition() {
             Ok(value) => value,
             Err(outcome) => return outcome,
         };
@@ -224,6 +224,7 @@ impl PublicationRegistry {
         lease.renewal_revision = renewal_revision;
         lease.renew_at = renew_at;
         lease.deadline = deadline;
+        effects.notify_waiters = true;
         PublicationOutcome::ok(Self::lease_grant(lease, now), effects)
     }
 
@@ -333,26 +334,10 @@ impl PublicationRegistry {
             }
             wait_remaining
         };
-        let projection = PublicationProjection {
-            state: if slot.missing {
-                PublicationState::InstanceMissing
-            } else if pause_observed {
-                PublicationState::RoutePaused
-            } else {
-                match lease.health {
-                    ObservedEndpointHealth::Checking => PublicationState::CheckingEndpoint,
-                    ObservedEndpointHealth::Unhealthy => PublicationState::EndpointUnhealthy,
-                    ObservedEndpointHealth::Healthy
-                        if lease.traffic_scope.kind == TrafficScopeKind::Routable =>
-                    {
-                        PublicationState::Ready
-                    }
-                    ObservedEndpointHealth::Healthy => PublicationState::CheckingEndpoint,
-                }
-            },
-            origin: slot.declaration.0.origin.clone(),
-            health_policy: slot.declaration.0.health_policy.clone(),
-        };
+        let mut projection = Self::slot_projection(false, slot);
+        if !slot.missing && pause_observed {
+            projection.state = PublicationState::RoutePaused;
+        }
         PublicationOutcome::ok((projection, wait_remaining), effects)
     }
 
@@ -461,53 +446,16 @@ impl PublicationRegistry {
         PublicationOutcome::ok(true, effects)
     }
 
+    #[cfg(test)]
     pub(in crate::publication) fn select_route(
         &mut self,
         key: &ServiceKey,
-    ) -> PublicationOutcome<Option<PublishedRouteSelection>> {
-        let (now, mut effects) = match self.begin_transition_except(key) {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        if self
-            .verification_pending_instances
-            .contains(&key.instance())
-        {
-            return PublicationOutcome::ok(None, effects);
-        }
-        let Some(slot) = self.slots.get_mut(key) else {
-            return PublicationOutcome::ok(None, effects);
-        };
-        let SlotState::Live(lease) = &mut slot.state else {
-            return PublicationOutcome::ok(None, effects);
-        };
-        if lease.deadline <= now {
-            Self::retire_slot_state(key, slot, &mut effects);
-            return PublicationOutcome::ok(None, effects);
-        }
-        if slot.paused
-            || slot.missing
-            || lease.health != ObservedEndpointHealth::Healthy
-            || lease.traffic_scope.kind != TrafficScopeKind::Routable
-            || lease.traffic_scope.observer.is_cancelled()
-            || lease.acknowledged_origin != slot.declaration.0.origin
-        {
-            return PublicationOutcome::ok(None, effects);
-        }
-        let Some(port) = lease.capability.loopback_port() else {
-            return PublicationOutcome::ok(None, effects);
-        };
-        PublicationOutcome::ok(
-            Some(PublishedRouteSelection {
-                port,
-                binding_revision: lease.binding_revision,
-                traffic_scope_revision: lease.traffic_scope.revision,
-                semantic_origin: lease.acknowledged_origin.clone(),
-                cancellation: lease.traffic_scope.observer.clone(),
-                capability_guard: lease.capability.clone_guard(),
-            }),
+    ) -> PublicationOutcome<Option<super::PublishedRouteSelection>> {
+        let PublicationOutcome { result, effects } = self.evaluate_endpoint(key, true);
+        PublicationOutcome {
+            result: result.map(|decision| decision.and_then(|decision| decision.route)),
             effects,
-        )
+        }
     }
 
     pub(in crate::publication) fn begin_rebind(

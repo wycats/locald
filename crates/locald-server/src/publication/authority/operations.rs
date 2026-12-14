@@ -308,7 +308,6 @@ impl PublisherAuthority {
         )
         .map_err(|error| Self::internal(error.to_string()))?;
         drop(registry);
-        self.notify_change();
         Ok(result)
     }
 
@@ -335,7 +334,6 @@ impl PublisherAuthority {
         )
         .map_err(|error| Self::internal(error.to_string()))?;
         drop(registry);
-        self.notify_change();
         Ok(result)
     }
 
@@ -621,7 +619,6 @@ impl PublisherAuthority {
             .ok_or_else(|| Self::error(&PublicationRegistryError::LeaseLost))?;
         self.outcome(registry.release(&handle, principal))?;
         drop(registry);
-        self.notify_change();
         Ok(protocol::ReleaseResult::released())
     }
 
@@ -655,19 +652,14 @@ impl PublisherAuthority {
         let mut registry = self.inner.registry.lock().await;
         self.ensure_active()?;
         let _wake_barrier = self.enter_registry_transition()?;
-        let Some(projection) = self.outcome(registry.snapshot(key))? else {
+        let Some(decision) = self.outcome(registry.evaluate_endpoint(key, include_route))? else {
             return Ok(None);
         };
-        let route = if include_route && projection.state == PublicationState::Ready {
-            self.outcome(registry.select_route(key))?
-                .map(|route| self.public_route(route))
-        } else {
-            None
-        };
+        let route = decision.route.map(|route| self.public_route(route));
         Ok(Some((
-            projection.state,
-            projection.origin,
-            projection.health_policy,
+            decision.projection.state,
+            decision.projection.origin,
+            decision.projection.health_policy,
             route,
         )))
     }

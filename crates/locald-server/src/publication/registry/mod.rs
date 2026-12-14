@@ -4,14 +4,14 @@ mod leases;
 use super::types::{
     ACQUISITION_ATTEMPT_TTL, AcquisitionAttemptHandle, AttemptState, AuthorityToken,
     BeginAcquisitionAttempt, BeginCandidatePreparation, BeginRebind, BeginRebindCandidate,
-    CandidatePreparationFence, DaemonEpoch, DeclarationAuthority, HealthFence, HealthProbePermit,
-    LEASE_TTL, LeaseGrant, LeaseHandle, LeaseSchedule, ListenerIdentity, ObservedEndpointHealth,
-    OperationCancellationController, OperationPermit, PREPARATION_TTL, PublicationClockError,
-    PublicationEffects, PublicationInstant, PublicationOutcome, PublicationProjection,
-    PublicationRegistryError, PublishedRouteSelection, PublisherPreparationDeadline,
-    PublisherPrincipal, REBIND_ATTEMPT_TTL, RENEW_AFTER, ReadinessWaitFence, RebindAttemptHandle,
-    RebindFence, RetainedListenerCapability, SharedPublicationClock, TerminalAttemptFailure,
-    TrafficScope, TrafficScopeKind, WAIT_READY_TTL,
+    CandidatePreparationFence, DaemonEpoch, DeclarationAuthority, EndpointDecision, HealthFence,
+    HealthProbePermit, LEASE_TTL, LeaseGrant, LeaseHandle, LeaseSchedule, ListenerIdentity,
+    ObservedEndpointHealth, OperationCancellationController, OperationPermit, PREPARATION_TTL,
+    PublicationClockError, PublicationEffects, PublicationInstant, PublicationOutcome,
+    PublicationProjection, PublicationRegistryError, PublishedRouteSelection,
+    PublisherPreparationDeadline, PublisherPrincipal, REBIND_ATTEMPT_TTL, RENEW_AFTER,
+    ReadinessWaitFence, RebindAttemptHandle, RebindFence, RetainedListenerCapability,
+    SharedPublicationClock, TerminalAttemptFailure, TrafficScope, TrafficScopeKind, WAIT_READY_TTL,
 };
 use locald_core::ipc::PublicationState;
 use locald_core::{ProjectInstanceId, PublishedServiceDeclaration, SemanticOrigin, ServiceKey};
@@ -202,12 +202,12 @@ impl PublicationRegistry {
         self.slots.len()
     }
 
-    pub(super) fn projection(&self, key: &ServiceKey) -> Option<PublicationProjection> {
-        self.slots.get(key).map(|slot| PublicationProjection {
-            state: if self
-                .verification_pending_instances
-                .contains(&key.instance())
-            {
+    pub(super) fn slot_projection(
+        verification_pending: bool,
+        slot: &PublicationSlot,
+    ) -> PublicationProjection {
+        PublicationProjection {
+            state: if verification_pending {
                 PublicationState::WaitingForPublisher
             } else if slot.missing {
                 PublicationState::InstanceMissing
@@ -232,7 +232,110 @@ impl PublicationRegistry {
             },
             origin: slot.declaration.0.origin.clone(),
             health_policy: slot.declaration.0.health_policy.clone(),
+        }
+    }
+
+    pub(super) fn slot_route(
+        verification_pending: bool,
+        slot: &PublicationSlot,
+    ) -> Option<PublishedRouteSelection> {
+        if verification_pending || slot.paused || slot.missing {
+            return None;
+        }
+        let SlotState::Live(lease) = &slot.state else {
+            return None;
+        };
+        if lease.health != ObservedEndpointHealth::Healthy
+            || lease.traffic_scope.kind != TrafficScopeKind::Routable
+            || lease.traffic_scope.observer.is_cancelled()
+            || lease.acknowledged_origin != slot.declaration.0.origin
+        {
+            return None;
+        }
+        let port = lease.capability.loopback_port()?;
+        Some(PublishedRouteSelection {
+            port,
+            binding_revision: lease.binding_revision,
+            traffic_scope_revision: lease.traffic_scope.revision,
+            semantic_origin: lease.acknowledged_origin.clone(),
+            cancellation: lease.traffic_scope.observer.clone(),
+            capability_guard: lease.capability.clone_guard(),
         })
+    }
+
+    pub(super) fn slot_next_deadline(slot: &PublicationSlot) -> Option<PublicationInstant> {
+        match &slot.state {
+            SlotState::Vacant => None,
+            SlotState::Attempt(attempt) => Some(attempt.deadline),
+            SlotState::Live(lease) => Some(
+                lease
+                    .rebind
+                    .as_ref()
+                    .map_or(lease.deadline, |rebind| lease.deadline.min(rebind.deadline)),
+            ),
+        }
+    }
+
+    pub(super) fn projection(&self, key: &ServiceKey) -> Option<PublicationProjection> {
+        let verification_pending = self
+            .verification_pending_instances
+            .contains(&key.instance());
+        self.slots
+            .get(key)
+            .map(|slot| Self::slot_projection(verification_pending, slot))
+    }
+
+    /// Evaluate one endpoint's public projection, optional revocable route, and
+    /// next relevant deadline against a single clock observation.
+    pub(in crate::publication) fn evaluate_endpoint(
+        &mut self,
+        key: &ServiceKey,
+        include_route: bool,
+    ) -> PublicationOutcome<Option<EndpointDecision>> {
+        let (now, mut effects) = match self.begin_transition_except(key) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let verification_pending = self
+            .verification_pending_instances
+            .contains(&key.instance());
+        let Some(slot) = self.slots.get_mut(key) else {
+            return PublicationOutcome::ok(None, effects);
+        };
+        match &slot.state {
+            SlotState::Attempt(attempt) if attempt.deadline <= now => {
+                Self::retire_slot_state(key, slot, &mut effects);
+            }
+            SlotState::Live(lease) if lease.deadline <= now => {
+                Self::retire_slot_state(key, slot, &mut effects);
+            }
+            SlotState::Live(_) => {
+                if let SlotState::Live(lease) = &mut slot.state
+                    && lease
+                        .rebind
+                        .as_ref()
+                        .is_some_and(|rebind| rebind.deadline <= now)
+                {
+                    Self::clear_rebind(lease);
+                }
+            }
+            SlotState::Vacant | SlotState::Attempt(_) => {}
+        }
+        let projection = Self::slot_projection(verification_pending, slot);
+        let route = if include_route && projection.state == PublicationState::Ready {
+            Self::slot_route(verification_pending, slot)
+        } else {
+            None
+        };
+        let next_deadline = Self::slot_next_deadline(slot);
+        PublicationOutcome::ok(
+            Some(EndpointDecision {
+                projection,
+                route,
+                next_deadline,
+            }),
+            effects,
+        )
     }
 
     pub(super) fn acquisition_handle_for_wire(
@@ -279,11 +382,11 @@ impl PublicationRegistry {
         &mut self,
         key: &ServiceKey,
     ) -> PublicationOutcome<Option<PublicationProjection>> {
-        let (_, effects) = match self.begin_transition() {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        PublicationOutcome::ok(self.projection(key), effects)
+        let PublicationOutcome { result, effects } = self.evaluate_endpoint(key, false);
+        PublicationOutcome {
+            result: result.map(|decision| decision.map(|decision| decision.projection)),
+            effects,
+        }
     }
 
     pub(super) fn set_verification_pending(
@@ -558,12 +661,14 @@ impl PublicationRegistry {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub(super) fn begin_transition<T>(
         &mut self,
     ) -> Result<(PublicationInstant, PublicationEffects), PublicationOutcome<T>> {
         self.begin_transition_inner(None)
     }
 
+    #[allow(clippy::result_large_err)]
     pub(super) fn begin_transition_except<T>(
         &mut self,
         excluded: &ServiceKey,
@@ -571,6 +676,7 @@ impl PublicationRegistry {
         self.begin_transition_inner(Some(excluded))
     }
 
+    #[allow(clippy::result_large_err)]
     pub(super) fn begin_transition_inner<T>(
         &mut self,
         excluded: Option<&ServiceKey>,
