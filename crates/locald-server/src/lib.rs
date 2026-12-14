@@ -98,6 +98,7 @@ pub(crate) mod lifecycle_transaction;
 pub mod logging;
 #[doc(hidden)]
 pub mod manager;
+#[cfg(feature = "experimental-plugins")]
 #[doc(hidden)]
 pub mod plugins;
 #[doc(hidden)]

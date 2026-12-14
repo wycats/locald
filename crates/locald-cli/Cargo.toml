@@ -36,9 +36,9 @@ channel-nightly = [
 # -----------------------------------------------------------------------------
 # Experimental feature flags
 # -----------------------------------------------------------------------------
-experimental-plugins = [] # WASM plugin system (locald plugin ...)
-experimental-cnb = [] # Cloud Native Buildpacks (locald build)
-experimental-containers = [] # OCI container execution (locald container ...)
+experimental-plugins = ["locald-server/experimental-plugins"] # WASM plugin system (locald plugin ...)
+experimental-cnb = ["dep:locald-builder", "locald-server/experimental-cnb"] # Cloud Native Buildpacks (locald build)
+experimental-containers = ["locald-server/experimental-containers"] # OCI container execution (locald container ...)
 
 [[bin]]
 name = "locald"
@@ -68,7 +68,7 @@ home = "0.5.12"
 indicatif = "0.18.3"
 libc = "0.2.177"
 listeners = "0.5"
-locald-builder = { version = "0.1.0", path = "../locald-builder" }
+locald-builder = { version = "0.1.0", path = "../locald-builder", optional = true }
 locald-core = { version = "0.1.0", path = "../locald-core" }
 locald-helper-protocol = { version = "0.1.0", path = "../locald-helper-protocol" }
 locald-hosts = { version = "0.1.0", path = "../locald-hosts" }

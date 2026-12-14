@@ -1682,14 +1682,23 @@ impl ProcessManager {
             if dir.exists() {
                 info!("Removing data directory {:?}", dir);
                 if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
-                    warn!(
-                        "Failed to remove data directory: {}. Attempting privileged cleanup...",
-                        e
-                    );
-                    // use locald_builder::ShimRuntime;
-                    locald_builder::ShimRuntime::cleanup_path(&dir)
-                        .await
-                        .context("Failed to remove data directory (privileged)")?;
+                    #[cfg(any(feature = "experimental-cnb", feature = "experimental-containers"))]
+                    {
+                        warn!(
+                            "Failed to remove data directory: {}. Attempting privileged cleanup...",
+                            e
+                        );
+                        locald_builder::ShimRuntime::cleanup_path(&dir)
+                            .await
+                            .context("Failed to remove data directory (privileged)")?;
+                    }
+                    #[cfg(not(any(
+                        feature = "experimental-cnb",
+                        feature = "experimental-containers"
+                    )))]
+                    {
+                        return Err(e).context("Failed to remove data directory");
+                    }
                 }
             }
         }
