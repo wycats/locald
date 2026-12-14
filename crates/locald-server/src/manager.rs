@@ -10,6 +10,7 @@ mod log_hub;
 mod project_commands;
 mod project_projection;
 mod project_verification;
+pub(crate) use project_verification::VerificationBusyError;
 mod publisher_runtime;
 mod runtime_recovery;
 mod service_projection;
@@ -151,6 +152,14 @@ const SERVICE_READINESS_POLL_INTERVAL: std::time::Duration = std::time::Duration
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("Service not found")]
 pub struct ServiceNotFoundError;
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct AmbiguousSelectorError(pub(crate) String);
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ExternallyManagedServiceError(pub(crate) String);
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("locald is shutting down")]
@@ -632,11 +641,12 @@ impl ProcessManager {
         let first = matches.next();
         if let Some(second) = matches.next() {
             let first = first.as_ref().expect("second match requires first match");
-            anyhow::bail!(
+            return Err(AmbiguousSelectorError(format!(
                 "service `{name}` is ambiguous across project instances {} and {}",
                 first.instance(),
                 second.instance()
-            );
+            ))
+            .into());
         }
         Ok(first)
     }

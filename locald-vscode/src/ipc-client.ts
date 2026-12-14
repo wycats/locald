@@ -120,6 +120,18 @@ export function unwrapIpcResponse<T>(
     if (typeof record.Error === "string") {
       throw new Error(record.Error);
     }
+    if (record.Error && typeof record.Error === "object") {
+      const err = record.Error as Record<string, unknown>;
+      const message =
+        typeof err.message === "string"
+          ? err.message
+          : JSON.stringify(record.Error);
+      const nextStep =
+        typeof err.next_step === "string" && err.next_step.length > 0
+          ? ` (${err.next_step})`
+          : "";
+      throw new Error(`${message}${nextStep}`);
+    }
     if (expectedVariant in record) {
       return record[expectedVariant] as T;
     }

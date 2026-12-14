@@ -15,7 +15,7 @@ use locald_core::{
     sanitize_project_name_for_dns, sanitize_service_name_for_dns,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 
 pub(super) fn format_https_domain_url(domain: &str, advertised_https_port: u16) -> String {
@@ -995,11 +995,12 @@ impl ProcessManager {
                 .resolve_selected_published_service_key(instance_id, name)
                 .await?
         {
-            anyhow::bail!(
+            return Err(super::AmbiguousSelectorError(format!(
                 "service selector `{name}` is ambiguous between managed instance {} and externally published instance {}; select the intended project instance explicitly",
                 managed_key.instance(),
                 published_key.instance()
-            );
+            ))
+            .into());
         }
         Ok(managed)
     }
@@ -1032,11 +1033,12 @@ impl ProcessManager {
             let first = first
                 .as_ref()
                 .expect("second published match requires first");
-            anyhow::bail!(
+            return Err(super::AmbiguousSelectorError(format!(
                 "published service `{name}` is ambiguous across project instances {} and {}",
                 first.instance(),
                 other.instance()
-            );
+            ))
+            .into());
         }
         Ok(first)
     }
@@ -1079,9 +1081,10 @@ impl ProcessManager {
             .await?
             .is_some()
         {
-            anyhow::bail!(
+            return Err(super::ExternallyManagedServiceError(format!(
                 "service `{name}` is externally managed; locald cannot {operation} its process, binding, route, or data. Use the service's owning workflow instead; no lifecycle state was changed"
-            );
+            ))
+            .into());
         }
         Ok(())
     }
@@ -1096,9 +1099,10 @@ impl ProcessManager {
             .await?
             .is_some()
         {
-            anyhow::bail!(
+            return Err(super::ExternallyManagedServiceError(format!(
                 "service `{name}` is externally managed; locald does not own its process logs. Inspect logs through the service's owning workflow"
-            );
+            ))
+            .into());
         }
         Ok(())
     }
@@ -1108,34 +1112,72 @@ impl ProcessManager {
         services.get(key).map(|service| service.path.clone())
     }
 
+    pub(crate) async fn resolve_project_instance_for_selector(
+        &self,
+        project_path: Option<&Path>,
+    ) -> Result<Option<ProjectInstanceId>> {
+        let Some(project_path) = project_path else {
+            return Ok(None);
+        };
+        let canonical = Self::canonicalize_path(project_path);
+        let (_, projection) = self.project_read_projection(&canonical).await;
+        match projection {
+            super::lifecycle_transactions::ProjectReadProjection::Catalogued(record) => {
+                Ok(Some(record.instance_id))
+            }
+            super::lifecycle_transactions::ProjectReadProjection::Ambiguous => {
+                Err(super::AmbiguousSelectorError(format!(
+                    "project path `{}` matches multiple project instances",
+                    canonical.display()
+                ))
+                .into())
+            }
+            super::lifecycle_transactions::ProjectReadProjection::UnresolvedLegacy
+            | super::lifecycle_transactions::ProjectReadProjection::UnregisteredPhysical => {
+                Ok(None)
+            }
+        }
+    }
+
     pub async fn get_service_env(&self, name: &str) -> Result<HashMap<String, String>> {
-        let key = self
-            .resolve_selected_service_key(None, name)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Service {name} not found"));
+        self.get_service_env_for_project(None, name).await
+    }
+
+    pub async fn get_service_env_for_project(
+        &self,
+        project_path: Option<&Path>,
+        name: &str,
+    ) -> Result<HashMap<String, String>> {
+        let instance_id = self
+            .resolve_project_instance_for_selector(project_path)
+            .await?;
+        let key = self.resolve_selected_service_key(instance_id, name).await?;
         let key = match key {
-            Ok(key) => key,
-            Err(error) => {
+            Some(key) => key,
+            None => {
                 self.reject_published_service_operation(
-                    None,
+                    instance_id,
                     name,
                     "provide a runtime environment for",
                 )
                 .await?;
-                return Err(error);
+                return Err(anyhow::Error::new(super::ServiceNotFoundError)
+                    .context(format!("Service {name} not found")));
             }
         };
         let Some((_path, _transition_guard, _runtime_projection_guard)) =
             self.lock_service_runtime_transition(&key).await
         else {
-            anyhow::bail!("Service {name} not found");
+            return Err(anyhow::Error::new(super::ServiceNotFoundError)
+                .context(format!("Service {name} not found")));
         };
 
         let (instance_id, config, service_config, path, port_result, sticky_port) = {
             let services = self.services.lock().await;
-            let service = services
-                .get(&key)
-                .ok_or_else(|| anyhow::anyhow!("Service {name} not found"))?;
+            let service = services.get(&key).ok_or_else(|| {
+                anyhow::Error::new(super::ServiceNotFoundError)
+                    .context(format!("Service {name} not found"))
+            })?;
 
             let port_result = match &service.runtime_state {
                 ServiceRuntime::Controller(c) => Err(c.clone()),

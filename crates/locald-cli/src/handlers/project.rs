@@ -100,36 +100,43 @@ pub(super) fn handle_service(command: &ServiceCommands) -> CliResult<()> {
         },
         ServiceCommands::Reset { name } => {
             utils::ensure_daemon_running()?;
-            let full_name = resolve_service_name(name)?;
+            let project_path = resolve_service_project_path(name)?;
             client::send_ok(
                 &IpcRequest::Reset {
-                    name: full_name.clone(),
+                    name: name.clone(),
+                    project_path,
                 },
-                Some(&format!("Failed to reset {full_name}")),
+                Some(&format!("Failed to reset {name}")),
             )?;
-            println!("{} Reset service {}", style::CHECK, full_name.bold());
+            println!("{} Reset service {}", style::CHECK, name.as_str().bold());
         }
         ServiceCommands::Stop { name } => {
             utils::ensure_daemon_running()?;
-            let full_name = resolve_service_name(name)?;
+            let project_path = resolve_service_project_path(name)?;
             client::send_ok(
                 &IpcRequest::Stop {
-                    name: full_name.clone(),
+                    name: name.clone(),
+                    project_path,
                 },
-                Some(&format!("Failed to stop {full_name}")),
+                Some(&format!("Failed to stop {name}")),
             )?;
-            println!("{} Stopped service {}", style::CHECK, full_name.bold());
+            println!("{} Stopped service {}", style::CHECK, name.as_str().bold());
         }
         ServiceCommands::Restart { name } => {
             utils::ensure_daemon_running()?;
-            let full_name = resolve_service_name(name)?;
+            let project_path = resolve_service_project_path(name)?;
             client::send_ok(
                 &IpcRequest::Restart {
-                    name: full_name.clone(),
+                    name: name.clone(),
+                    project_path,
                 },
-                Some(&format!("Failed to restart {full_name}")),
+                Some(&format!("Failed to restart {name}")),
             )?;
-            println!("{} Restarted service {}", style::CHECK, full_name.bold());
+            println!(
+                "{} Restarted service {}",
+                style::CHECK,
+                name.as_str().bold()
+            );
         }
     }
     Ok(())
@@ -235,8 +242,8 @@ pub(super) fn handle_up(
             Ok(IpcResponse::ProjectEnsureSuperseded(result)) => {
                 return Err(project_superseded_error(&result));
             }
-            Ok(IpcResponse::Error(message)) => {
-                return Err(project_readiness_error(message));
+            Ok(IpcResponse::Error(error)) => {
+                return Err(project_readiness_error(error.to_string()));
             }
             Ok(response) => {
                 return Err(client::unexpected_response(response));
@@ -329,24 +336,25 @@ pub(super) fn handle_stop(name: Option<&str>, json: bool) -> CliResult<()> {
         return Ok(());
     };
 
-    let service_name = resolve_service_name(name)?;
+    let project_path = resolve_service_project_path(name)?;
     utils::ensure_daemon_running()?;
     client::send_ok(
         &IpcRequest::Stop {
-            name: service_name.clone(),
+            name: name.to_owned(),
+            project_path,
         },
-        Some(&format!("Failed to stop {service_name}")),
+        Some(&format!("Failed to stop {name}")),
     )?;
     if json {
         let output = serde_json::to_string_pretty(&JsonServiceActions {
             services: vec![JsonServiceAction {
-                service: service_name,
+                service: name.to_owned(),
                 status: "stopped".to_string(),
             }],
         })?;
         println!("{output}");
     } else {
-        println!("{} Stopped service {}", style::CHECK, service_name.bold());
+        println!("{} Stopped service {}", style::CHECK, name.bold());
     }
     Ok(())
 }
@@ -373,23 +381,24 @@ pub(super) fn handle_set_always_on(path: Option<&std::path::Path>, enabled: bool
 }
 
 pub(super) fn handle_restart(name: &str, json: bool) -> CliResult<()> {
-    let full_name = resolve_service_name(name)?;
+    let project_path = resolve_service_project_path(name)?;
     client::send_ok(
         &IpcRequest::Restart {
-            name: full_name.clone(),
+            name: name.to_owned(),
+            project_path,
         },
-        Some(&format!("Failed to restart {full_name}")),
+        Some(&format!("Failed to restart {name}")),
     )?;
     if json {
         let response = JsonServiceActions {
             services: vec![JsonServiceAction {
-                service: full_name,
+                service: name.to_owned(),
                 status: "restarted".to_string(),
             }],
         };
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
-        println!("{} Restarted service {}", style::CHECK, full_name.bold());
+        println!("{} Restarted service {}", style::CHECK, name.bold());
     }
     Ok(())
 }
@@ -489,8 +498,8 @@ pub(super) fn handle_project(command: &ProjectCommands) -> CliResult<()> {
                         Ok(IpcResponse::ProjectEnsureSuperseded(result)) => {
                             return Err(project_superseded_error(&result));
                         }
-                        Ok(IpcResponse::Error(message)) => {
-                            return Err(project_readiness_error(message));
+                        Ok(IpcResponse::Error(error)) => {
+                            return Err(project_readiness_error(error.to_string()));
                         }
                         Ok(response) => return Err(client::unexpected_response(response)),
                         Err(error) => return Err(error),
@@ -715,7 +724,7 @@ pub(super) fn project_stop_json_actions(
     Ok(JsonServiceActions { services })
 }
 
-pub(super) fn resolve_project_locator(path: &std::path::Path) -> CliResult<std::path::PathBuf> {
+pub fn resolve_project_locator(path: &std::path::Path) -> CliResult<std::path::PathBuf> {
     locald_core::normalize_project_locator(path).map_err(|source| {
         CliError::message(format!(
             "Failed to resolve project path `{}`: {source}",
@@ -738,7 +747,7 @@ pub(super) fn prepare_up_ensure(
     Ok((project_path, request))
 }
 
-pub(super) fn nearest_project_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
+pub fn nearest_project_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
     path.ancestors()
         .find(|ancestor| ancestor.join("locald.toml").is_file())
         .map(std::path::Path::to_path_buf)
@@ -764,28 +773,14 @@ pub(super) fn resolve_project_stop_target(
     })
 }
 
-fn resolve_service_name(name: &str) -> CliResult<String> {
-    let current_dir = std::env::current_dir()?;
-    let config_path = nearest_project_root(&current_dir)
-        .unwrap_or(current_dir)
-        .join("locald.toml");
-    Ok(resolve_service_name_from_config(name, &config_path))
-}
-
-pub(super) fn resolve_service_name_from_config(
-    name: &str,
-    config_path: &std::path::Path,
-) -> String {
+fn resolve_service_project_path(name: &str) -> CliResult<Option<std::path::PathBuf>> {
     if name.contains(':') {
-        return name.to_owned();
+        return Ok(None);
     }
-    std::fs::read_to_string(config_path)
-        .ok()
-        .and_then(|content| toml::from_str::<LocaldConfig>(&content).ok())
-        .map_or_else(
-            || name.to_owned(),
-            |config| format!("{}:{name}", config.project.name),
-        )
+    let current_dir = std::env::current_dir()?;
+    nearest_project_root(&current_dir)
+        .map(|root| resolve_project_locator(&root))
+        .transpose()
 }
 
 pub(super) fn resolve_logs_context(
@@ -793,11 +788,7 @@ pub(super) fn resolve_logs_context(
     current_dir: &std::path::Path,
 ) -> CliResult<(Option<String>, Option<std::path::PathBuf>)> {
     let project_root = nearest_project_root(current_dir);
-    let config_path = project_root
-        .as_deref()
-        .unwrap_or(current_dir)
-        .join("locald.toml");
-    let service_name = service.map(|name| resolve_service_name_from_config(name, &config_path));
+    let service_name = service.map(str::to_owned);
     let project_path = if service.is_some_and(|name| name.contains(':')) {
         None
     } else {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use locald_core::config::LocaldConfig;
-use locald_core::ipc::{DaemonIdentity, EnsureProjectResult};
+use locald_core::ipc::{DaemonIdentity, EnsureProjectResult, IpcError, IpcErrorCode};
 use locald_core::{IpcRequest, IpcResponse};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::Sender;
@@ -13,7 +13,10 @@ use super::auth;
 use super::stream;
 use crate::ShutdownReason;
 use crate::container::ContainerManager;
-use crate::manager::ProcessManager;
+use crate::manager::{
+    AmbiguousSelectorError, ExternallyManagedServiceError, ProcessManager, ServiceNotFoundError,
+    VerificationBusyError,
+};
 
 pub(super) fn publisher_protocol_info_response(
     discovery: &PublisherTransportDiscovery,
@@ -24,6 +27,40 @@ pub(super) fn publisher_protocol_info_response(
             IpcResponse::PublishedEndpointProtocolInfo(info.clone())
         }
     }
+}
+
+pub(super) fn classify_ipc_error(error: &anyhow::Error) -> IpcError {
+    let code = if error
+        .chain()
+        .any(<dyn std::error::Error>::is::<ServiceNotFoundError>)
+    {
+        IpcErrorCode::ServiceNotFound
+    } else if error
+        .chain()
+        .any(<dyn std::error::Error>::is::<AmbiguousSelectorError>)
+    {
+        IpcErrorCode::AmbiguousSelector
+    } else if error
+        .chain()
+        .any(<dyn std::error::Error>::is::<ExternallyManagedServiceError>)
+    {
+        IpcErrorCode::ExternallyManaged
+    } else if error
+        .chain()
+        .any(<dyn std::error::Error>::is::<VerificationBusyError>)
+    {
+        IpcErrorCode::Busy
+    } else {
+        IpcErrorCode::Internal
+    };
+    IpcError::new(code, format!("{error:#}"))
+}
+
+pub(super) fn unauthorized_error(error: &anyhow::Error) -> IpcResponse {
+    IpcResponse::Error(IpcError::new(
+        IpcErrorCode::Unauthorized,
+        format!("{error:#}"),
+    ))
 }
 
 pub(super) async fn ensure_project_response(
@@ -38,10 +75,10 @@ pub(super) async fn ensure_project_response(
             .await
         {
             Ok(Some(result)) => IpcResponse::ProjectEnsureSuperseded(result),
-            Ok(None) => IpcResponse::Error(format!("{error:#}")),
-            Err(projection_error) => IpcResponse::Error(format!(
+            Ok(None) => IpcResponse::Error(classify_ipc_error(&error)),
+            Err(projection_error) => IpcResponse::Error(IpcError::internal(format!(
                 "{error:#}; failed to project the superseding lifecycle state: {projection_error:#}"
-            )),
+            ))),
         },
     }
 }
@@ -53,7 +90,7 @@ fn ok_or_error(result: Result<()>) -> IpcResponse {
 fn map_or_error<T>(result: Result<T>, map: impl FnOnce(T) -> IpcResponse) -> IpcResponse {
     match result {
         Ok(value) => map(value),
-        Err(error) => IpcResponse::Error(format!("{error:#}")),
+        Err(error) => IpcResponse::Error(classify_ipc_error(&error)),
     }
 }
 
@@ -122,7 +159,7 @@ pub(super) async fn handle_connection(
                     .await;
                 ensure_project_response(&manager, &project_path, result).await
             }
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Err(error) => unauthorized_error(&error),
         },
         IpcRequest::TryProject {
             project_path,
@@ -130,7 +167,7 @@ pub(super) async fn handle_connection(
             name,
             launch_path,
         } => match auth::authenticate_same_daemon_user_with_pid(&stream) {
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Err(error) => unauthorized_error(&error),
             Ok(_) => {
                 let manager = manager.clone();
                 // The accepted start continues even if its CLI disconnects.
@@ -147,12 +184,12 @@ pub(super) async fn handle_connection(
             project_path,
             configuration,
         } => match auth::authenticate_same_daemon_user_with_pid(&stream) {
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Err(error) => unauthorized_error(&error),
             Ok(_) => ok_or_error(manager.save_draft(project_path, &configuration).await),
         },
         IpcRequest::DiscardDraft { project_path } => {
             match auth::authenticate_same_daemon_user_with_pid(&stream) {
-                Err(error) => IpcResponse::Error(format!("{error:#}")),
+                Err(error) => unauthorized_error(&error),
                 Ok(_) => ok_or_error(manager.discard_draft(project_path).await),
             }
         }
@@ -164,13 +201,25 @@ pub(super) async fn handle_connection(
                 pid: std::process::id(),
                 executable,
             }),
-            Err(error) => {
-                IpcResponse::Error(format!("failed to resolve daemon executable: {error}"))
-            }
+            Err(error) => IpcResponse::Error(IpcError::internal(format!(
+                "failed to resolve daemon executable: {error}"
+            ))),
         },
-        IpcRequest::Stop { name } => ok_or_error(manager.stop(&name).await),
-        IpcRequest::Restart { name } => ok_or_error(manager.restart(&name).await),
-        IpcRequest::Reset { name } => ok_or_error(manager.reset(&name).await),
+        IpcRequest::Stop { name, project_path } => ok_or_error(
+            manager
+                .stop_for_project(project_path.as_deref(), &name)
+                .await,
+        ),
+        IpcRequest::Restart { name, project_path } => ok_or_error(
+            manager
+                .restart_for_project(project_path.as_deref(), &name)
+                .await,
+        ),
+        IpcRequest::Reset { name, project_path } => ok_or_error(
+            manager
+                .reset_for_project(project_path.as_deref(), &name)
+                .await,
+        ),
         IpcRequest::StopAll => ok_or_error(manager.stop_all().await),
         IpcRequest::RestartAll => ok_or_error(manager.restart_all().await),
         IpcRequest::Status => IpcResponse::Status(manager.list().await),
@@ -215,7 +264,7 @@ pub(super) async fn handle_connection(
                     .await;
                 ensure_project_response(&manager, &project_path, result).await
             }
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Err(error) => unauthorized_error(&error),
         },
         IpcRequest::EditorRenewProject {
             project_path,
@@ -227,21 +276,20 @@ pub(super) async fn handle_connection(
                     if renewed {
                         IpcResponse::Ok
                     } else {
-                        IpcResponse::Error(
-                            "the VS Code window demand is no longer live; refocus the window or explicitly resume the project"
-                                .to_owned(),
-                        )
+                        IpcResponse::Error(IpcError::internal(
+                            "the VS Code window demand is no longer live; refocus the window or explicitly resume the project",
+                        ))
                     }
                 },
             ),
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Err(error) => unauthorized_error(&error),
         },
         IpcRequest::EditorReleaseProject {
             project_path,
             editor,
         } => match auth::validate_editor_session(&stream, &editor) {
             Ok(()) => ok_or_error(manager.editor_release_project(project_path, &editor).await),
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Err(error) => unauthorized_error(&error),
         },
         IpcRequest::ResolvePublishedEndpointProject { project_locator } => {
             match auth::authenticate_same_daemon_user(&stream) {
@@ -251,13 +299,13 @@ pub(super) async fn handle_connection(
                         .await,
                     IpcResponse::PublishedEndpointProject,
                 ),
-                Err(error) => IpcResponse::Error(format!("{error:#}")),
+                Err(error) => unauthorized_error(&error),
             }
         }
         IpcRequest::GetPublishedEndpointProtocolInfo => {
             match auth::authenticate_same_daemon_user(&stream) {
                 Ok(()) => publisher_protocol_info_response(&publisher_transport),
-                Err(error) => IpcResponse::Error(format!("{error:#}")),
+                Err(error) => unauthorized_error(&error),
             }
         }
         IpcRequest::RenewProjectDemand {
@@ -272,14 +320,13 @@ pub(super) async fn handle_connection(
                     if renewed {
                         IpcResponse::Ok
                     } else {
-                        IpcResponse::Error(
-                            "the project demand is no longer live; run `locald up` again"
-                                .to_owned(),
-                        )
+                        IpcResponse::Error(IpcError::internal(
+                            "the project demand is no longer live; run `locald up` again",
+                        ))
                     }
                 },
             ),
-            Err(error) => IpcResponse::Error(format!("{error:#}")),
+            Err(error) => unauthorized_error(&error),
         },
         IpcRequest::PauseProject { project_path } => map_or_error(
             manager.project_pause_availability(&project_path).await,
@@ -289,8 +336,10 @@ pub(super) async fn handle_connection(
             project_path,
             enabled,
         } => ok_or_error(manager.project_set_always_on(&project_path, enabled).await),
-        IpcRequest::GetServiceEnv { name } => map_or_error(
-            manager.get_service_env(&name).await,
+        IpcRequest::GetServiceEnv { name, project_path } => map_or_error(
+            manager
+                .get_service_env_for_project(project_path.as_deref(), &name)
+                .await,
             IpcResponse::ServiceEnv,
         ),
     };

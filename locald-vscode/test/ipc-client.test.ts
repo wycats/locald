@@ -67,6 +67,20 @@ test("sendIpcRequest classifies missing socket as DaemonUnavailableError", async
 
 test("unwrapIpcResponse throws daemon Error variant message", () => {
   assert.throws(
+    () =>
+      unwrapIpcResponse(
+        {
+          Error: {
+            code: "service_not_found",
+            message: "Service web not found",
+            next_step: "Run locald up first",
+          },
+        },
+        "ProjectStatus",
+      ),
+    /Service web not found \(Run locald up first\)/,
+  );
+  assert.throws(
     () => unwrapIpcResponse({ Error: "project not found" }, "ProjectStatus"),
     /project not found/,
   );

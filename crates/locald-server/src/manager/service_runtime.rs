@@ -1122,6 +1122,13 @@ impl ProcessManager {
         self.stop_selected_service(None, name).await
     }
 
+    pub async fn stop_for_project(&self, project_path: Option<&Path>, name: &str) -> Result<()> {
+        let instance_id = self
+            .resolve_project_instance_for_selector(project_path)
+            .await?;
+        self.stop_selected_service(instance_id, name).await
+    }
+
     pub(crate) async fn stop_instance_service(
         &self,
         instance_id: ProjectInstanceId,
@@ -1452,6 +1459,13 @@ impl ProcessManager {
         self.restart_selected_service(None, name).await
     }
 
+    pub async fn restart_for_project(&self, project_path: Option<&Path>, name: &str) -> Result<()> {
+        let instance_id = self
+            .resolve_project_instance_for_selector(project_path)
+            .await?;
+        self.restart_selected_service(instance_id, name).await
+    }
+
     pub(crate) async fn restart_instance_service(
         &self,
         instance_id: ProjectInstanceId,
@@ -1612,6 +1626,13 @@ impl ProcessManager {
         self.reset_selected_service(None, name).await
     }
 
+    pub async fn reset_for_project(&self, project_path: Option<&Path>, name: &str) -> Result<()> {
+        let instance_id = self
+            .resolve_project_instance_for_selector(project_path)
+            .await?;
+        self.reset_selected_service(instance_id, name).await
+    }
+
     pub(crate) async fn reset_instance_service(
         &self,
         instance_id: ProjectInstanceId,
@@ -1631,7 +1652,8 @@ impl ProcessManager {
             .lock_selected_service_transition(instance_id, name, "reset")
             .await?
         else {
-            anyhow::bail!("Service {name} not found");
+            return Err(anyhow::Error::new(ServiceNotFoundError)
+                .context(format!("Service {name} not found")));
         };
         let key = &selected.key;
         let instance_id = selected.instance_id;
