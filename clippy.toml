@@ -8,4 +8,5 @@ disallowed-methods = [
   { path = "std::fs::write", reason = "BLOCKING I/O: Use tokio::fs::write" },
   { path = "std::thread::sleep", reason = "BLOCKING: Use tokio::time::sleep" },
   { path = "std::process::Command::new", reason = "BLOCKING: Use tokio::process::Command (async) or a dedicated wrapper" },
+  { path = "directories::ProjectDirs::from", reason = "SANDBOX ISOLATION: Use locald_core::storage::{data_dir, config_dir, standard_data_dir} so macOS sandboxes honor XDG_DATA_HOME / XDG_CONFIG_HOME" },
 ]

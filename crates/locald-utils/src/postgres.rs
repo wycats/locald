@@ -167,12 +167,7 @@ impl PostgresRunner {
         }
 
         // Define installation directory
-        let install_dir = absolute_path(
-            &directories::ProjectDirs::from("com", "locald", "locald").map_or_else(
-                || PathBuf::from(".locald/postgres-dist"),
-                |d| d.data_dir().join("postgres-dist"),
-            ),
-        )?;
+        let install_dir = absolute_path(&locald_core::storage::data_dir().join("postgres-dist"))?;
 
         let setup = PostgresSetup::new(
             self.version.clone(),

@@ -27,8 +27,7 @@ pub(super) enum ReportCaller {
 
 /// Collect the canonical structured macOS installation-readiness report.
 pub fn collect_report(verbose: bool) -> Result<DoctorReport> {
-    if std::env::var_os("LOCALD_SANDBOX_ACTIVE").is_some()
-        || crate::global_config::load().server.is_sandbox()
+    if locald_core::storage::is_sandbox_active() || crate::global_config::load().server.is_sandbox()
     {
         return Ok(sandbox_report());
     }

@@ -114,7 +114,7 @@ fn write_daemon_starting(
 }
 
 pub fn ensure_daemon_running() -> CliResult<()> {
-    let sandbox_active = std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok();
+    let sandbox_active = locald_core::storage::is_sandbox_active();
     // Try to ping first
     match crate::client::probe(&IpcRequest::Ping) {
         Ok(_) => return Ok(()),
@@ -419,7 +419,7 @@ pub fn check_installation() -> CliResult<()> {
     #[cfg(target_os = "macos")]
     {
         // Skip setup verification in sandbox mode (used for testing)
-        if std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok() {
+        if locald_core::storage::is_sandbox_active() {
             return Ok(());
         }
 
@@ -464,7 +464,7 @@ pub fn check_installation() -> CliResult<()> {
     #[cfg(target_os = "linux")]
     {
         // Skip shim verification in sandbox mode (used for testing)
-        if std::env::var("LOCALD_SANDBOX_ACTIVE").is_ok() {
+        if locald_core::storage::is_sandbox_active() {
             return Ok(());
         }
 

@@ -117,10 +117,7 @@ use tokio::sync::Mutex;
 pub struct PostgresFactory;
 
 fn data_root() -> PathBuf {
-    directories::ProjectDirs::from("com", "locald", "locald").map_or_else(
-        || PathBuf::from(".locald"),
-        |directories| directories.data_dir().to_owned(),
-    )
+    locald_core::storage::data_dir()
 }
 
 fn data_dir_for_root(root: &std::path::Path, key: &ServiceKey) -> PathBuf {
