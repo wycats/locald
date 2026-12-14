@@ -38,7 +38,7 @@ const service = (name: string, extra: Partial<ServiceStatus> = {}): ServiceStatu
 	connection_url: null,
 	domain: null,
 	health_status: 'Healthy',
-	health_source: 'tcp',
+	health_source: 'Tcp',
 	path: '/work/shop',
 	workspace: null,
 	constellation: null,

@@ -23,7 +23,7 @@ const service = (
 	connection_url: null,
 	domain: null,
 	health_status: 'Healthy',
-	health_source: 'tcp',
+	health_source: 'Tcp',
 	path,
 	workspace: null,
 	constellation: null,

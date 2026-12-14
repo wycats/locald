@@ -206,6 +206,9 @@ fn run_rust(sh: &Shell, full: bool, tripwire: bool, pre_push: bool) -> Result<()
     println!("Running rustfmt...");
     cmd!(sh, "cargo fmt --all -- --check").run()?;
 
+    println!("Checking generated TypeScript wire types...");
+    crate::wire_types::run(sh, true)?;
+
     let target_root = cargo_target_dir(sh)?;
     let _bindgen_env = prepare_macos_bindgen_env(sh);
     let _embedded_env = prepare_embedded_binaries(sh, &target_root)?;

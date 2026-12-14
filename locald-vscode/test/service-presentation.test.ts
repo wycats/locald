@@ -19,8 +19,10 @@ function service(overrides: Partial<ServiceStatus> = {}): ServiceStatus {
     port: 3000,
     status: "running",
     health_status: "Healthy",
+    health_source: "None",
     domain: "example.localhost",
     service_type: "exec",
+    warnings: [],
     ...overrides,
   };
 }
