@@ -92,7 +92,7 @@ export function serviceTooltipLines(service: ServiceStatus): string[] {
 
 export function openedServiceMessage(service: {
   url?: string | null;
-  publication?: PublicationStatus;
+  publication?: PublicationStatus | null;
 }): string {
   const url =
     service.publication?.origin ?? service.url ?? "the service origin";

@@ -42,8 +42,8 @@ describe('service identity and destinations', () => {
 		expect(serviceIsReady(service())).toBe(true);
 		for (const overrides of [
 			{ status: 'stopped' as const },
-			{ health_status: 'Unhealthy' },
-			{ health_status: 'Unknown' }
+			{ health_status: 'Unhealthy' as const },
+			{ health_status: 'Unknown' as const }
 		]) {
 			const unavailable = service(overrides);
 			expect(serviceIsReady(unavailable)).toBe(false);
@@ -115,12 +115,16 @@ describe('service condition', () => {
 		]);
 		expect(read({ health_status: 'Unhealthy' })).toEqual(['problem', 'Unhealthy']);
 		// Servers and fixtures differ in the case of the health they report.
-		expect(read({ health_status: 'healthy' })).toEqual(['ready', 'Running']);
-		expect(read({ health_status: 'unhealthy' })).toEqual(['problem', 'Unhealthy']);
+		expect(read({ health_status: 'healthy' as unknown as ServiceStatus['health_status'] })).toEqual(
+			['ready', 'Running']
+		);
+		expect(
+			read({ health_status: 'unhealthy' as unknown as ServiceStatus['health_status'] })
+		).toEqual(['problem', 'Unhealthy']);
 	});
 
 	it('treats a stopped service as a problem only when its own start failed', () => {
-		for (const health_status of ['Unknown', 'Starting', 'Healthy']) {
+		for (const health_status of ['Unknown', 'Starting', 'Healthy'] as const) {
 			expect(read({ status: 'stopped', pid: null, health_status })).toEqual(['idle', 'Stopped']);
 		}
 		expect(read({ status: 'stopped', pid: null, health_status: 'Unhealthy' })).toEqual([
@@ -137,7 +141,10 @@ describe('service condition', () => {
 	});
 
 	it('reads an app-managed service from its publication, not its derived health', () => {
-		const published = (state?: PublicationState, health_status = 'Unknown') =>
+		const published = (
+			state?: PublicationState,
+			health_status: ServiceStatus['health_status'] = 'Unknown'
+		) =>
 			service({
 				service_type: 'published',
 				status: 'externally_managed',

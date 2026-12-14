@@ -95,7 +95,7 @@ export const projects = derived(services, ($services) => {
 		if (service.workspace && service.constellation) {
 			groupName = `${service.workspace}/${service.constellation}`;
 		} else {
-			groupName = service.workspace || service.constellation;
+			groupName = service.workspace ?? service.constellation ?? null;
 		}
 
 		if (!groupName) {
@@ -107,7 +107,7 @@ export const projects = derived(services, ($services) => {
 		const groupKey = service.path ?? service.instance_id ?? groupName;
 		const group = groups.get(groupKey) ?? {
 			name: groupName,
-			path: service.path,
+			path: service.path ?? null,
 			services: []
 		};
 		group.services.push(service);

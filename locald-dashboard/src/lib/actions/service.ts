@@ -4,58 +4,61 @@ import { toasts } from '$lib/stores/toasts';
 
 export async function startServiceWithFeedback(
 	name: string,
-	instanceId: string | null
+	instanceId: string | null | undefined
 ): Promise<boolean> {
-	pendingActions.start(name, instanceId, 'start');
+	const id = instanceId ?? null;
+	pendingActions.start(name, id, 'start');
 	try {
-		await startService(name, instanceId);
+		await startService(name, id);
 		toasts.success(`Started ${name}`);
 		return true;
 	} catch (e) {
 		toasts.error(`Failed to start ${name}: ${e instanceof Error ? e.message : String(e)}`);
 		return false;
 	} finally {
-		pendingActions.finish(name, instanceId, 'start');
+		pendingActions.finish(name, id, 'start');
 	}
 }
 
 export async function stopServiceWithFeedback(
 	name: string,
-	instanceId: string | null
+	instanceId: string | null | undefined
 ): Promise<boolean> {
-	pendingActions.start(name, instanceId, 'stop');
+	const id = instanceId ?? null;
+	pendingActions.start(name, id, 'stop');
 	try {
-		await stopService(name, instanceId);
+		await stopService(name, id);
 		toasts.success(`Stopped ${name}`);
 		return true;
 	} catch (e) {
 		toasts.error(`Failed to stop ${name}: ${e instanceof Error ? e.message : String(e)}`);
 		return false;
 	} finally {
-		pendingActions.finish(name, instanceId, 'stop');
+		pendingActions.finish(name, id, 'stop');
 	}
 }
 
 export async function restartServiceWithFeedback(
 	name: string,
-	instanceId: string | null
+	instanceId: string | null | undefined
 ): Promise<boolean> {
-	pendingActions.start(name, instanceId, 'restart');
+	const id = instanceId ?? null;
+	pendingActions.start(name, id, 'restart');
 	try {
-		await restartService(name, instanceId);
+		await restartService(name, id);
 		toasts.success(`Restarted ${name}`);
 		return true;
 	} catch (e) {
 		toasts.error(`Failed to restart ${name}: ${e instanceof Error ? e.message : String(e)}`);
 		return false;
 	} finally {
-		pendingActions.finish(name, instanceId, 'restart');
+		pendingActions.finish(name, id, 'restart');
 	}
 }
 
 export async function resetServiceWithFeedback(
 	name: string,
-	instanceId: string | null
+	instanceId: string | null | undefined
 ): Promise<boolean> {
 	if (
 		!confirm(
@@ -65,15 +68,16 @@ export async function resetServiceWithFeedback(
 		return false;
 	}
 
-	pendingActions.start(name, instanceId, 'reset');
+	const id = instanceId ?? null;
+	pendingActions.start(name, id, 'reset');
 	try {
-		await resetService(name, instanceId);
+		await resetService(name, id);
 		toasts.success(`Reset ${name}`);
 		return true;
 	} catch (e) {
 		toasts.error(`Failed to reset ${name}: ${e instanceof Error ? e.message : String(e)}`);
 		return false;
 	} finally {
-		pendingActions.finish(name, instanceId, 'reset');
+		pendingActions.finish(name, id, 'reset');
 	}
 }

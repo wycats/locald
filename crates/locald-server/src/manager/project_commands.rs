@@ -3,7 +3,7 @@ use super::availability_runtime::{
     AvailabilityStartSuperseded,
 };
 use super::lifecycle_transactions::{CataloguedLifecycleTarget, ProjectReadProjection};
-use super::project_projection::demand_kind_code;
+use super::project_projection::{AvailabilityReasonInput, build_availability_reasons};
 use super::service_projection::format_https_domain_url;
 use super::{
     PROXY_READINESS_TIMEOUT, ProcessManager, SERVICE_READINESS_TIMEOUT,
@@ -14,18 +14,18 @@ use crate::lifecycle_transaction::{
 };
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
+#[cfg(test)]
+use locald_core::EnsureDemandResult;
 use locald_core::ipc::{
     BootEvent, EnsureProjectResult, EnsureProjectState, EnsureProjectSuperseded,
     EnsuredServiceStatus,
 };
 use locald_core::state::{HealthStatus, ServiceState};
 use locald_core::{
-    AgentConversationKey, AvailabilityBatch, AvailabilityBatchOperation, AvailabilityReason,
+    AgentConversationKey, AvailabilityBatch, AvailabilityBatchOperation, CatalogPresence,
     ConvergenceDecision, DemandKey, DemandKind, DomainName, DomainTarget, ProjectAvailability,
     ProjectInstanceId, ProjectLifecycleState, RenewDemandResult, availability_path,
 };
-#[cfg(test)]
-use locald_core::{CatalogPresence, EnsureDemandResult};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -598,63 +598,21 @@ impl ProcessManager {
             .map(|demand| {
                 (
                     demand.kind(),
-                    demand.safe_label().to_owned(),
+                    demand.safe_label(),
                     pause_through_generation.is_none_or(|pause| demand.generation() > pause),
                 )
             })
             .collect::<Vec<_>>();
-        let has_effective_demand = live_demands.iter().any(|(_, _, effective)| *effective);
-        let mut reasons = Vec::new();
-        if paused {
-            reasons.push(AvailabilityReason {
-                code: "paused".to_owned(),
-                message: "The project is paused through its current activity; resume it to start a new activity generation.".to_owned(),
-            });
-        }
-        if availability.last_convergence_error().is_some() {
-            reasons.push(AvailabilityReason {
-                code: "convergence_failed".to_owned(),
-                message: AvailabilityRuntime::convergence_failure_reason(
-                    availability.desired_up_at(now),
-                )
-                .to_owned(),
-            });
-        }
-        if matches!(state, ProjectLifecycleState::CoolingDown) {
-            reasons.push(AvailabilityReason {
-                code: "cooling_down".to_owned(),
-                message: "The last demand ended; locald is preserving the runtime briefly."
-                    .to_owned(),
-            });
-        }
-        if !availability.desired_up_at(now)
-            && !paused
-            && !availability.always_on()
-            && !has_effective_demand
-        {
-            reasons.push(AvailabilityReason {
-                code: "no_live_demand".to_owned(),
-                message:
-                    "No live demand currently requires this project; resume it when you need it."
-                        .to_owned(),
-            });
-        }
-        if availability.always_on() {
-            reasons.push(AvailabilityReason {
-                code: "always_on".to_owned(),
-                message: "Always On policy is enabled.".to_owned(),
-            });
-        }
-        for (kind, safe_label, effective) in live_demands {
-            reasons.push(AvailabilityReason {
-                code: format!("demand_{}", demand_kind_code(kind)),
-                message: if effective {
-                    format!("{safe_label} demand is active.")
-                } else {
-                    format!("{safe_label} demand remains live behind the last pause.")
-                },
-            });
-        }
+        let reasons = build_availability_reasons(&AvailabilityReasonInput {
+            presence: CatalogPresence::Active,
+            state,
+            desired: availability.desired_up_at(now),
+            paused,
+            always_on: availability.always_on(),
+            has_convergence_error: availability.last_convergence_error().is_some(),
+            suppressed_count: 0,
+            live_demands: &live_demands,
+        });
 
         AvailabilityStartSuperseded {
             instance_id,

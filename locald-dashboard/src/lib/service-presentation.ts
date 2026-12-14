@@ -9,7 +9,7 @@ export function managedServices(services: ServiceStatus[]): ServiceStatus[] {
 }
 
 export function serviceDestination(service: ServiceStatus): string | null {
-	return service.publication?.origin ?? service.open_url ?? service.url;
+	return service.publication?.origin ?? service.open_url ?? service.url ?? null;
 }
 
 /**

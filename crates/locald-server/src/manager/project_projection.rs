@@ -14,6 +14,100 @@ use locald_core::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+pub(super) struct AvailabilityReasonInput<'a> {
+    pub(super) presence: CatalogPresence,
+    pub(super) state: ProjectLifecycleState,
+    pub(super) desired: bool,
+    pub(super) paused: bool,
+    pub(super) always_on: bool,
+    pub(super) has_convergence_error: bool,
+    pub(super) suppressed_count: usize,
+    pub(super) live_demands: &'a [(DemandKind, &'a str, bool)],
+}
+
+pub(super) fn build_availability_reasons(
+    input: &AvailabilityReasonInput<'_>,
+) -> Vec<AvailabilityReason> {
+    let has_effective_demand = input
+        .live_demands
+        .iter()
+        .any(|(_, _, effective)| *effective);
+    let mut reasons = Vec::new();
+    if input.presence == CatalogPresence::Missing {
+        reasons.push(AvailabilityReason {
+            code: "missing".to_owned(),
+            message: "The catalogued project worktree is missing.".to_owned(),
+        });
+    }
+    if input.paused {
+        reasons.push(AvailabilityReason {
+            code: "paused".to_owned(),
+            message: "The project is paused through its current activity; resume it to start a new activity generation.".to_owned(),
+        });
+    }
+    if input.has_convergence_error {
+        reasons.push(AvailabilityReason {
+            code: "convergence_failed".to_owned(),
+            message: AvailabilityRuntime::convergence_failure_reason(input.desired).to_owned(),
+        });
+    }
+    if input.suppressed_count > 0 {
+        reasons.push(AvailabilityReason {
+            code: "service_override".to_owned(),
+            message: format!(
+                "{} service-level stop override{} active.",
+                input.suppressed_count,
+                if input.suppressed_count == 1 {
+                    " is"
+                } else {
+                    "s are"
+                }
+            ),
+        });
+    }
+    if matches!(input.state, ProjectLifecycleState::CoolingDown) {
+        reasons.push(AvailabilityReason {
+            code: "cooling_down".to_owned(),
+            message: "The last demand ended; locald is preserving the runtime briefly.".to_owned(),
+        });
+    }
+    if matches!(input.state, ProjectLifecycleState::Degraded) && !input.desired {
+        reasons.push(AvailabilityReason {
+            code: "runtime_above_desired_state".to_owned(),
+            message: "The runtime is still up while locald converges it toward stopped.".to_owned(),
+        });
+    }
+    if !input.desired
+        && !input.paused
+        && !input.always_on
+        && !has_effective_demand
+        && input.presence == CatalogPresence::Active
+    {
+        reasons.push(AvailabilityReason {
+            code: "no_live_demand".to_owned(),
+            message: "No live demand currently requires this project; resume it when you need it."
+                .to_owned(),
+        });
+    }
+    if input.always_on {
+        reasons.push(AvailabilityReason {
+            code: "always_on".to_owned(),
+            message: "Always On policy is enabled.".to_owned(),
+        });
+    }
+    for (kind, safe_label, effective) in input.live_demands {
+        reasons.push(AvailabilityReason {
+            code: format!("demand_{}", demand_kind_code(*kind)),
+            message: if *effective {
+                format!("{safe_label} demand is active.")
+            } else {
+                format!("{safe_label} demand remains live behind the last pause.")
+            },
+        });
+    }
+    reasons
+}
+
 pub(super) const fn demand_kind_code(kind: DemandKind) -> &'static str {
     match kind {
         DemandKind::ManualCli => "manual_cli",
@@ -154,85 +248,20 @@ impl ProcessManager {
             ProjectLifecycleState::Stopped
         };
 
-        let mut reasons = Vec::new();
-        if presence == CatalogPresence::Missing {
-            reasons.push(AvailabilityReason {
-                code: "missing".to_owned(),
-                message: "The catalogued project worktree is missing.".to_owned(),
-            });
-        }
-        if paused {
-            reasons.push(AvailabilityReason {
-                code: "paused".to_owned(),
-                message: "The project is paused through its current activity; resume it to start a new activity generation.".to_owned(),
-            });
-        }
-        if last_error.is_some() {
-            reasons.push(AvailabilityReason {
-                code: "convergence_failed".to_owned(),
-                message: AvailabilityRuntime::convergence_failure_reason(desired).to_owned(),
-            });
-        }
-        if !suppressed.is_empty() {
-            reasons.push(AvailabilityReason {
-                code: "service_override".to_owned(),
-                message: format!(
-                    "{} service-level stop override{} active.",
-                    suppressed.len(),
-                    if suppressed.len() == 1 {
-                        " is"
-                    } else {
-                        "s are"
-                    }
-                ),
-            });
-        }
-        if matches!(state, ProjectLifecycleState::CoolingDown) {
-            reasons.push(AvailabilityReason {
-                code: "cooling_down".to_owned(),
-                message: "The last demand ended; locald is preserving the runtime briefly."
-                    .to_owned(),
-            });
-        }
-        if matches!(state, ProjectLifecycleState::Degraded) && !desired {
-            reasons.push(AvailabilityReason {
-                code: "runtime_above_desired_state".to_owned(),
-                message: "The runtime is still up while locald converges it toward stopped."
-                    .to_owned(),
-            });
-        }
-        if !desired
-            && !paused
-            && !availability.always_on()
-            && !has_effective_demand
-            && presence == CatalogPresence::Active
-        {
-            reasons.push(AvailabilityReason {
-                code: "no_live_demand".to_owned(),
-                message:
-                    "No live demand currently requires this project; resume it when you need it."
-                        .to_owned(),
-            });
-        }
-        if availability.always_on() {
-            reasons.push(AvailabilityReason {
-                code: "always_on".to_owned(),
-                message: "Always On policy is enabled.".to_owned(),
-            });
-        }
-        for (demand, effective) in &live_demands {
-            reasons.push(AvailabilityReason {
-                code: format!("demand_{}", demand_kind_code(demand.kind)),
-                message: if *effective {
-                    format!("{} demand is active.", demand.safe_label)
-                } else {
-                    format!(
-                        "{} demand remains live behind the last pause.",
-                        demand.safe_label
-                    )
-                },
-            });
-        }
+        let demand_reason_rows = live_demands
+            .iter()
+            .map(|(demand, effective)| (demand.kind, demand.safe_label.as_str(), *effective))
+            .collect::<Vec<_>>();
+        let reasons = build_availability_reasons(&AvailabilityReasonInput {
+            presence,
+            state,
+            desired,
+            paused,
+            always_on: availability.always_on(),
+            has_convergence_error: last_error.is_some(),
+            suppressed_count: suppressed.len(),
+            live_demands: &demand_reason_rows,
+        });
 
         let final_demand_expiry = if desired
             && !paused

@@ -186,7 +186,7 @@ function registerCommands(
         const picked = await vscode.window.showQuickPick(
           webServices.map((service) => ({
             label: service.name.split(":").pop() ?? service.name,
-            description: service.url,
+            description: service.url ?? undefined,
             detail: service.publication?.explanation,
           })),
           { placeHolder: "Open web service" },

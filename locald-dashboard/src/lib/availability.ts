@@ -267,7 +267,7 @@ const DAY_MILLIS = 86_400_000;
 
 /** A reported time worth naming: still ahead, and soon enough that a clock time identifies it. */
 function upcomingClockTime(
-	timestamp: SystemTimestamp | undefined,
+	timestamp: SystemTimestamp | null | undefined,
 	reading: StatusReading
 ): string | null {
 	if (!timestamp || !reading.current) return null;

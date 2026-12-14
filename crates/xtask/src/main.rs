@@ -21,6 +21,7 @@ mod package_macos;
 mod sandbox;
 mod util;
 mod verify;
+mod wire_types;
 
 #[derive(Parser)]
 #[command(name = "xtask")]
@@ -105,6 +106,12 @@ enum Commands {
     },
     /// Run coverage
     Coverage,
+    /// Generate or verify TypeScript wire types from `locald-core` schemas
+    WireTypes {
+        /// Verify committed TypeScript wire types match `locald-core` without rewriting
+        #[arg(long)]
+        check: bool,
+    },
     /// Assemble and pack locald-agent.app for signed macOS releases
     AgentBundle {
         #[command(subcommand)]
@@ -314,6 +321,7 @@ fn main() -> Result<()> {
             DevCommands::Install => dev::install(&sh)?,
         },
         Commands::Coverage => coverage::run(&sh)?,
+        Commands::WireTypes { check } => wire_types::run(&sh, check)?,
         Commands::AgentBundle { command } => match command {
             AgentBundleCommands::Assemble {
                 binary,

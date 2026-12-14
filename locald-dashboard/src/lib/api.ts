@@ -9,35 +9,47 @@ export async function getServices(): Promise<ServiceStatus[]> {
 	return res.json();
 }
 
-function serviceApiPath(name: string, instanceId: string | null): string {
+function serviceApiPath(name: string, instanceId: string | null | undefined): string {
 	if (!instanceId) {
 		throw new Error(`Missing project instance ID for service ${name}`);
 	}
 	return `/api/instances/${encodeURIComponent(instanceId)}/services/${encodeURIComponent(name)}`;
 }
 
-export async function startService(name: string, instanceId: string | null): Promise<void> {
+export async function startService(
+	name: string,
+	instanceId: string | null | undefined
+): Promise<void> {
 	const res = await fetch(`${serviceApiPath(name, instanceId)}/start`, { method: 'POST' });
 	if (!res.ok) {
 		throw new Error(`Failed to start service ${name}`);
 	}
 }
 
-export async function stopService(name: string, instanceId: string | null): Promise<void> {
+export async function stopService(
+	name: string,
+	instanceId: string | null | undefined
+): Promise<void> {
 	const res = await fetch(`${serviceApiPath(name, instanceId)}/stop`, { method: 'POST' });
 	if (!res.ok) {
 		throw new Error(`Failed to stop service ${name}`);
 	}
 }
 
-export async function restartService(name: string, instanceId: string | null): Promise<void> {
+export async function restartService(
+	name: string,
+	instanceId: string | null | undefined
+): Promise<void> {
 	const res = await fetch(`${serviceApiPath(name, instanceId)}/restart`, { method: 'POST' });
 	if (!res.ok) {
 		throw new Error(`Failed to restart service ${name}`);
 	}
 }
 
-export async function resetService(name: string, instanceId: string | null): Promise<void> {
+export async function resetService(
+	name: string,
+	instanceId: string | null | undefined
+): Promise<void> {
 	const res = await fetch(`${serviceApiPath(name, instanceId)}/reset`, { method: 'POST' });
 	if (!res.ok) {
 		throw new Error(`Failed to reset service ${name}`);
@@ -58,55 +70,17 @@ export async function restartAllServices(): Promise<void> {
 	}
 }
 
-export interface ProjectListEntry {
-	draft?: {
-		configuration: string;
-		terminal: string | null;
-		terminal_outcome?: 'succeeded' | 'failed';
-	};
-	project_path: string;
-	project_name: string | null;
-	is_running: boolean;
-	section: 'Active' | 'AlwaysOn' | 'Recent';
-	availability?: ProjectAvailabilityStatus;
-}
-
-export type DemandKind =
-	| 'manual_cli'
-	| 'vs_code_window'
-	| 'agent_conversation'
-	| 'stopped_page_resume';
-
-export type ProjectLifecycleState =
-	| 'verifying'
-	| 'starting'
-	| 'ready'
-	| 'degraded'
-	| 'failed'
-	| 'cooling_down'
-	| 'paused'
-	| 'stopped'
-	| 'missing';
-
-export interface SystemTimestamp {
-	secs_since_epoch: number;
-	nanos_since_epoch: number;
-}
-
-export interface ProjectAvailabilityStatus {
-	desired: boolean;
-	state: ProjectLifecycleState;
-	always_on: boolean;
-	paused: boolean;
-	reasons: Array<{ code: string; message: string }>;
-	demands: Array<{
-		kind: DemandKind;
-		safe_label: string;
-		expires_at?: SystemTimestamp;
-	}>;
-	next_transition_at?: SystemTimestamp;
-	last_error?: string;
-}
+export type {
+	DemandKind,
+	DraftInfo,
+	DraftTerminalOutcome,
+	ProjectAvailabilityStatus,
+	ProjectLifecycleState,
+	ProjectListEntry,
+	ProjectSection,
+	SystemTime as SystemTimestamp
+} from './generated/wire-types';
+import type { ProjectListEntry } from './generated/wire-types';
 
 export async function getProjects(): Promise<ProjectListEntry[]> {
 	const res = await fetch('/api/projects');

@@ -1,50 +1,20 @@
-export type ServiceType = 'exec' | 'postgres' | 'worker' | 'container' | 'site' | 'published';
+import type {
+	LogEntry,
+	PublicationState,
+	PublicationStatus,
+	ServiceState,
+	ServiceStatus,
+	ServiceType
+} from './generated/wire-types';
 
-export type PublicationState =
-	| 'waiting_for_publisher'
-	| 'checking_endpoint'
-	| 'endpoint_unhealthy'
-	| 'ready'
-	| 'route_paused'
-	| 'instance_missing';
-
-export interface PublicationStatus {
-	state: PublicationState;
-	origin: string;
-	explanation: string;
-	next_step?: string;
-}
-
-export interface ServiceStatus {
-	name: string;
-	instance_id: string | null;
-	service_name: string | null;
-	service_type: ServiceType;
-	pid: number | null;
-	port: number | null;
-	status: 'running' | 'stopped' | 'building' | 'externally_managed';
-	url: string | null;
-	open_url?: string | null;
-	connection_url: string | null;
-	domain: string | null;
-	health_status: string;
-	health_source: string;
-	path: string | null;
-	workspace: string | null;
-	constellation: string | null;
-	warnings: string[];
-	publication?: PublicationStatus;
-}
-
-export interface LogEntry {
-	timestamp: number;
-	service: string;
-	instance_id?: string | null;
-	service_name?: string | null;
-	service_domain?: string | null;
-	stream: string;
-	message: string;
-}
+export type {
+	LogEntry,
+	PublicationState,
+	PublicationStatus,
+	ServiceState,
+	ServiceStatus,
+	ServiceType
+};
 
 export interface ServiceInspectResponse {
 	name: string;

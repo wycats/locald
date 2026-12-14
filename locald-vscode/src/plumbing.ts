@@ -12,68 +12,17 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 const LIFECYCLE_COMMAND_TIMEOUT_MS = 0;
 const MAX_CAPTURED_LOG_CHARACTERS = 1_000_000;
 
-export interface ServiceStatus {
-  name: string;
-  url: string | null;
-  port: number | null;
-  status: string;
-  health_status: string;
-  domain: string | null;
-  service_type: string;
-  publication?: PublicationStatus;
-}
-
-export interface PublicationStatus {
-  state:
-    | "waiting_for_publisher"
-    | "checking_endpoint"
-    | "endpoint_unhealthy"
-    | "ready"
-    | "route_paused"
-    | "instance_missing";
-  origin: string;
-  explanation: string;
-  next_step?: string;
-}
-
-export interface ProjectStatusInfo {
-  project_path: string;
-  project_name: string | null;
-  services: string[];
-  service_details: ServiceStatus[];
-  is_running: boolean;
-  availability?: {
-    desired: boolean;
-    state: string;
-    always_on: boolean;
-    paused: boolean;
-    reasons: unknown[];
-    demands: Array<{
-      kind: string;
-      safe_label: string;
-      expires_at?: unknown;
-    }>;
-    next_transition_at?: unknown;
-    last_error?: string;
-  };
-}
-
-export interface EnsuredServiceStatus {
-  name: string;
-  service_type: string;
-  status: string;
-  health_status: string;
-  url?: string;
-  publication?: PublicationStatus;
-}
-
-export interface EnsureProjectResult {
-  project_path: string;
-  project_name?: string;
-  state: "ready";
-  services: EnsuredServiceStatus[];
-  urls: string[];
-}
+export type {
+  EnsureProjectResult,
+  EnsuredServiceStatus,
+  ProjectStatusInfo,
+  PublicationStatus,
+  ServiceStatus,
+} from "./generated/wire-types";
+import type {
+  EnsureProjectResult,
+  ProjectStatusInfo,
+} from "./generated/wire-types";
 
 export type LocaldBinarySource =
   | "LOCALD_BINARY"
