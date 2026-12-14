@@ -89,6 +89,9 @@ fn get_crash_dir() -> PathBuf {
     }
 
     // Fallback to global
+    if locald_core::storage::is_sandbox_active() {
+        return locald_core::storage::data_dir().join("crashes");
+    }
     if let Some(base) = directories::BaseDirs::new() {
         return base.data_local_dir().join("locald").join("crashes");
     }

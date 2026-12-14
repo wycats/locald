@@ -21,6 +21,9 @@ pub struct UpdateState {
 }
 
 pub fn state_file_path() -> Option<PathBuf> {
+    if locald_core::storage::is_sandbox_active() {
+        return Some(locald_core::storage::data_dir().join("update-state.json"));
+    }
     BaseDirs::new().map(|base| base.data_local_dir().join(STATE_FILE))
 }
 
@@ -145,5 +148,14 @@ mod tests {
         let decoded: UpdateState =
             serde_json::from_str(&payload).expect("deserialize update state");
         assert_eq!(state, decoded);
+    }
+
+    #[test]
+    fn state_file_path_returns_update_state_filename() {
+        let path = state_file_path().expect("resolve update-state path");
+        assert_eq!(
+            path.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("update-state.json")
+        );
     }
 }

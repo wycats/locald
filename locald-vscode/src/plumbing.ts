@@ -259,17 +259,18 @@ export async function status(projectPath: string): Promise<ProjectStatusInfo> {
   return unwrapIpcResponse<ProjectStatusInfo>(response, "ProjectStatus");
 }
 
-export async function listProjects(): Promise<ProjectStatusInfo[]> {
-  const output = await run(["project", "list", "--json"]);
-  return parseJsonOutput<ProjectStatusInfo[]>(output);
-}
-
-export async function stopProject(projectPath: string): Promise<void> {
+export async function stopProject(
+  projectPath: string,
+  options: { socketPath?: string } = {},
+): Promise<void> {
   const response = await sendIpcRequest<unknown>(
     {
-      ProjectPauseAvailability: { project_path: projectPath },
+      PauseProject: { project_path: projectPath },
     },
-    { timeoutMs: LIFECYCLE_COMMAND_TIMEOUT_MS },
+    {
+      socketPath: options.socketPath,
+      timeoutMs: LIFECYCLE_COMMAND_TIMEOUT_MS,
+    },
   );
   unwrapIpcResponse<void>(response, "Ok");
 }

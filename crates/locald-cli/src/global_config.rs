@@ -3,6 +3,9 @@ use locald_core::config::GlobalConfig;
 use std::path::PathBuf;
 
 pub fn global_config_path() -> Option<PathBuf> {
+    if locald_core::storage::is_sandbox_active() {
+        return Some(locald_core::storage::config_dir().join("config.toml"));
+    }
     BaseDirs::new().map(|base| base.config_dir().join("locald/config.toml"))
 }
 
