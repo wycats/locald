@@ -696,6 +696,14 @@ pub(super) struct PublishedRouteSelection {
     pub(super) capability_guard: Arc<dyn Send + Sync>,
 }
 
+/// Complete endpoint evaluation produced against one registry clock observation.
+pub(super) struct EndpointDecision {
+    pub(super) projection: PublicationProjection,
+    pub(super) route: Option<PublishedRouteSelection>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) next_deadline: Option<PublicationInstant>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PublicationEffects {
     pub(super) projection_changed: BTreeSet<ServiceKey>,
@@ -703,11 +711,16 @@ pub(super) struct PublicationEffects {
     pub(super) retired_capabilities: Vec<RetainedListenerCapability>,
     pub(super) retired_preparations: BTreeSet<AuthorityToken>,
     pub(super) timed_out_preparations: BTreeSet<AuthorityToken>,
+    /// Set when a registry transition completed without changing a public
+    /// projection (e.g. lease renewal or attempt start) so waiters and the
+    /// deadline driver still wake up.
+    pub(super) notify_waiters: bool,
 }
 
 impl PublicationEffects {
     pub(super) fn has_changes(&self) -> bool {
-        !self.projection_changed.is_empty()
+        self.notify_waiters
+            || !self.projection_changed.is_empty()
             || !self.probe_required.is_empty()
             || !self.retired_capabilities.is_empty()
             || !self.retired_preparations.is_empty()
@@ -715,6 +728,7 @@ impl PublicationEffects {
     }
 
     pub(super) fn merge(&mut self, mut other: Self) {
+        self.notify_waiters |= other.notify_waiters;
         self.projection_changed
             .append(&mut other.projection_changed);
         self.probe_required.append(&mut other.probe_required);

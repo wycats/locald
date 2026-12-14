@@ -464,6 +464,53 @@ fn continuous_health_promotes_with_exact_scope_and_withdraws_on_failure() {
 }
 
 #[test]
+fn evaluate_endpoint_returns_consistent_projection_route_and_deadline_on_one_clock_read() {
+    let (mut registry, clock, key) = registry(
+        Duration::from_secs(10),
+        declaration(instance(101), 1, "evaluated.localhost"),
+    );
+    let owner = principal(1);
+    let drops = Arc::new(AtomicUsize::new(0));
+    publish_on_listener(&mut registry, &key, &owner, macos_listener(1), &drops);
+    let permit = registry
+        .begin_health_probe(&key)
+        .result
+        .expect("begin probe")
+        .expect("probe permit");
+    assert!(
+        registry
+            .commit_health_result(&permit, true)
+            .result
+            .expect("commit healthy")
+    );
+
+    let ready = registry
+        .evaluate_endpoint(&key, true)
+        .result
+        .expect("evaluate ready endpoint")
+        .expect("declared slot");
+    assert_eq!(ready.projection.state, PublicationState::Ready);
+    assert!(ready.route.is_some());
+    assert!(ready.next_deadline.is_some());
+
+    // Advance past lease expiry; a single evaluation retires the lease and
+    // returns both WaitingForPublisher and no route with projection_changed.
+    clock.advance(LEASE_TTL + Duration::from_secs(1));
+    let expired = registry.evaluate_endpoint(&key, true);
+    let decision = expired
+        .result
+        .expect("evaluate expired endpoint")
+        .expect("declared slot");
+    assert_eq!(
+        decision.projection.state,
+        PublicationState::WaitingForPublisher
+    );
+    assert!(decision.route.is_none());
+    assert!(decision.next_deadline.is_none());
+    assert!(expired.effects.projection_changed.contains(&key));
+}
+
+#[test]
 fn alias_transfer_accepts_inflight_initial_health_and_continues_monitoring() {
     let declaration = declaration(instance(98), 1, "initial-alias.localhost");
     let (mut registry, _clock, key) = registry(Duration::ZERO, declaration.clone());
