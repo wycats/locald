@@ -15,6 +15,13 @@ export function formatLog(
 		// would corrupt interleaved output from multiple services.
 		// eslint-disable-next-line no-control-regex
 		message = message.replace(/\x1b\[[\d;]*[A-HJKSTf]/g, '');
+		// Suppress blank/control-only lines (e.g. PTY redraws) in interleaved
+		// views so they don't flood the stream with empty timestamped prefixes.
+		// eslint-disable-next-line no-control-regex
+		const visible = message.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').trim();
+		if (visible.length === 0) {
+			return '';
+		}
 	}
 
 	if (options.hasFilter && !options.isMultiServiceFilter) {

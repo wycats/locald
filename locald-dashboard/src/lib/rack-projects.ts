@@ -19,9 +19,14 @@ export type EverydayRackEntry =
 
 /** Current condition determines placement; Always On remains a separate policy. */
 export function currentSection(project: ProjectGroup): EverydaySection {
-	const state = project.entry?.availability?.state;
+	const availability = project.entry?.availability;
+	const state = availability?.state;
 	if (state === 'missing') return 'Missing';
-	if (state === 'failed' || (state === 'degraded' && project.entry?.availability?.desired))
+	if (
+		state === 'failed' ||
+		(state === 'degraded' && availability?.desired) ||
+		(state === 'verifying' && Boolean(availability?.last_error))
+	)
 		return 'Attention';
 	if (state === 'paused' || state === 'stopped') return 'Stopped';
 	if (

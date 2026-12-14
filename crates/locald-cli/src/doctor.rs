@@ -370,34 +370,63 @@ fn render_human_plain(
         }
     );
 
-    println!("{} Optional integrations:", style::PACKAGE);
-    for integration in integrations {
-        let status_label = match integration.status {
-            IntegrationStatus::Available => "available".green(),
-            IntegrationStatus::Unavailable => "unavailable".yellow(),
-            IntegrationStatus::Unknown => "unknown".yellow(),
-        };
-        println!("- {} (optional): {status_label}", integration.name);
-        if let Some(dependency) = integration.dependency {
-            println!("  - Dependency: {dependency}");
-        }
-        println!("  - Impact: {}", integration.impact);
-        if let Some(if_needed) = integration.if_needed {
-            println!("  - If you need this: {if_needed}");
-        }
-        if let Some(checked) = integration.checked.as_deref() {
-            println!("  - Checked: {checked}");
+    if !integrations.is_empty() {
+        println!("{} Optional integrations:", style::PACKAGE);
+        for integration in integrations {
+            let status_label = match integration.status {
+                IntegrationStatus::Available => "available".green(),
+                IntegrationStatus::Unavailable => "unavailable".yellow(),
+                IntegrationStatus::Unknown => "unknown".yellow(),
+            };
+            println!("- {} (optional): {status_label}", integration.name);
+            if let Some(dependency) = integration.dependency {
+                println!("  - Dependency: {dependency}");
+            }
+            println!("  - Impact: {}", integration.impact);
+            if let Some(if_needed) = integration.if_needed {
+                println!("  - If you need this: {if_needed}");
+            }
+            if let Some(checked) = integration.checked.as_deref() {
+                println!("  - Checked: {checked}");
+            }
         }
     }
 
-    if report.problems.is_empty() {
-        println!("{} All critical checks passed (core).", style::CHECK);
+    let failing: Vec<_> = report
+        .problems
+        .iter()
+        .filter(|problem| problem.status != Status::Pass)
+        .collect();
+    let passed_count = report.problems.len().saturating_sub(failing.len());
+
+    if failing.is_empty() {
+        if passed_count > 0 {
+            println!("{} Ready ({passed_count} checks passed).", style::CHECK);
+        } else {
+            println!("{} All critical checks passed (core).", style::CHECK);
+        }
+        if verbose {
+            for problem in &report.problems {
+                println!(
+                    "- [{}] {} ({})",
+                    "PASS".green(),
+                    problem.summary,
+                    problem.id.as_str().dim()
+                );
+                if let Some(details) = &problem.details {
+                    println!("  {details}");
+                }
+                for item in &problem.evidence {
+                    println!("  {}: {}", item.key.as_str().dim(), item.value);
+                }
+            }
+        }
         render_optional_rollup_plain(optional_rollup);
         return;
     }
 
     println!("{} Problems:", style::WARN);
-    for problem in &report.problems {
+    for problem in &failing {
         let sev = match problem.severity {
             Severity::Critical => "critical".red(),
             Severity::Warning => "warning".yellow(),
@@ -498,17 +527,45 @@ fn render_human_cliclack(
         }
     ));
 
-    render_optional_integrations_cliclack(integrations, verbose);
+    if !integrations.is_empty() {
+        render_optional_integrations_cliclack(integrations, verbose);
+    }
 
-    if report.problems.is_empty() {
-        let _ = cliclack::log::success("All critical checks passed (core).");
+    let failing: Vec<_> = report
+        .problems
+        .iter()
+        .filter(|problem| problem.status != Status::Pass)
+        .collect();
+    let passed_count = report.problems.len().saturating_sub(failing.len());
+
+    if failing.is_empty() {
+        let summary = if passed_count > 0 {
+            format!("Ready ({passed_count} checks passed).")
+        } else {
+            "All critical checks passed (core).".to_owned()
+        };
+        let _ = cliclack::log::success(summary);
+        if verbose {
+            let width = tty_wrap_width();
+            for problem in &report.problems {
+                let headline = format!("[PASS] {}", problem.summary);
+                let _ = cliclack::log::info(wrap_for_tty(&headline, width).join("\n"));
+                let _ = cliclack::log::remark(format!("check: {}", problem.id));
+                if let Some(details) = &problem.details {
+                    tty_remark_wrapped(details);
+                }
+                for item in &problem.evidence {
+                    tty_remark_wrapped(format!("{}: {}", item.key, item.value));
+                }
+            }
+        }
         // Make the last line summarize what won't work, even when core is OK.
         render_optional_rollup_cliclack(optional_rollup);
         return;
     }
 
     let _ = cliclack::log::warning("Problems:");
-    for problem in &report.problems {
+    for problem in &failing {
         // Avoid ANSI styling inside wrapped lines: `textwrap` doesn't account for
         // escape sequences when measuring width.
         let sev = match problem.severity {
@@ -720,6 +777,24 @@ mod tests {
             extras.get(&vec!["locald trust".to_string()]),
             Some(&vec!["first extra".to_string(), "second extra".to_string()])
         );
+    }
+
+    #[test]
+    fn failing_checks_exclude_passing_problems() {
+        let report = sample_report(
+            vec![
+                problem_with_remediation(Status::Pass, "ok-1", &[]),
+                problem_with_remediation(Status::Pass, "ok-2", &[]),
+            ],
+            vec![],
+        );
+        let failing_count = report
+            .problems
+            .iter()
+            .filter(|problem| problem.status != Status::Pass)
+            .count();
+        assert_eq!(failing_count, 0);
+        assert_eq!(report.problems.len(), 2);
     }
 
     #[test]
