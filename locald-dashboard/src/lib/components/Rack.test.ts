@@ -247,7 +247,7 @@ describe('sidebar rows', () => {
 		expect(serviceRow(body, external).marks).toEqual([mark('app', 'idle')]);
 	});
 
-	it('pins a project that is kept available, naming the setting as its page does', () => {
+	it('pins a project with Always On enabled, naming the setting as its page does', () => {
 		const kept = (always_on: boolean) => {
 			projectList.set([
 				{
@@ -264,10 +264,10 @@ describe('sidebar rows', () => {
 			]);
 			return rowContent(render(Rack, { props: { selectedProject: path } }).body, 'project', path);
 		};
-		expect(kept(true)).toContain('aria-label="Keep available: On"');
-		expect(kept(true)).toContain('title="Keep available: On"');
-		expect(kept(true)).not.toMatch(/Always On|Keep running/);
-		expect(kept(false)).not.toContain('Keep available');
+		expect(kept(true)).toContain('aria-label="Always On: On"');
+		expect(kept(true)).toContain('title="Always On: On"');
+		expect(kept(true)).not.toMatch(/Keep available|Keep running|Pinned/);
+		expect(kept(false)).not.toContain('Always On');
 	});
 
 	it('hides redundant Running badge on healthy Ready projects and styles failed verification as an issue', () => {

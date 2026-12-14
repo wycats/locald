@@ -36,10 +36,7 @@ pub fn run_managed(args: &[String], name: &str) -> Result<()> {
                 .availability
                 .as_ref()
                 .is_some_and(|state| state.always_on);
-            println!(
-                "\nKeep this project available: {}",
-                if on { "On" } else { "Off" }
-            );
+            println!("\nAlways On: {}", if on { "On" } else { "Off" });
             if on {
                 println!("Runs until you pause it; resumes when locald starts again.");
             }

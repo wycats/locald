@@ -147,7 +147,7 @@ describe('project verification', () => {
 		expect(text(html)).toContain('Checking this project');
 		expect(text(html)).toContain('Checking the checkout and previous processes.');
 		expect(text(html)).toContain('Pause');
-		expect(text(html)).not.toContain('Keep available Off');
+		expect(text(html)).not.toContain('Always On Off');
 		expect(text(html)).not.toContain('locald up');
 		expect(text(html)).not.toContain('Resume project');
 	});
@@ -187,15 +187,15 @@ describe('project header', () => {
 	it('states the setting beside the status, in the setting’s own words', () => {
 		expect(facts(header(availability({ always_on: true })))).toEqual({
 			Status: 'Ready',
-			'Keep available': 'On'
+			'Always On': 'On'
 		});
 		expect(facts(header(availability({ always_on: false })))).toEqual({
 			Status: 'Ready',
-			'Keep available': 'Off'
+			'Always On': 'Off'
 		});
 		expect(
 			facts(header(availability({ state: 'failed', always_on: true, last_error: 'Port in use.' })))
-		).toEqual({ Status: 'Failed', 'Keep available': 'On' });
+		).toEqual({ Status: 'Failed', 'Always On': 'On' });
 	});
 
 	it('states no setting when the choice is not known', () => {
@@ -216,7 +216,9 @@ describe('project header', () => {
 		]) {
 			services.set([web]);
 			projectList.set([{ ...attached, availability: shown }]);
-			expect(text(view())).not.toMatch(/Always On|Automatic|Keep running|policy|Activity/);
+			expect(text(view())).not.toMatch(
+				/Keep available|Automatic|Keep running|Pinned|policy|Activity/
+			);
 		}
 	});
 });

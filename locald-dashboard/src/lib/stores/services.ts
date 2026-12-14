@@ -83,26 +83,15 @@ function createServicesStore() {
 
 export const services = createServicesStore();
 
-// Derived store for grouping by project/workspace
+// Derived store for grouping services by project
 export const projects = derived(services, ($services) => {
 	const groups = new Map<
 		string,
 		{ name: string; path: string | null; services: ServiceStatus[] }
 	>();
 	for (const service of $services) {
-		let groupName: string | null = null;
-
-		if (service.workspace && service.constellation) {
-			groupName = `${service.workspace}/${service.constellation}`;
-		} else {
-			groupName = service.workspace ?? service.constellation ?? null;
-		}
-
-		if (!groupName) {
-			// Assuming format "project:service"
-			const parts = service.name.split(':');
-			groupName = parts.length > 1 ? parts[0] : 'default';
-		}
+		const parts = service.name.split(':');
+		const groupName = parts.length > 1 ? parts[0] : 'default';
 
 		const groupKey = service.path ?? service.instance_id ?? groupName;
 		const group = groups.get(groupKey) ?? {

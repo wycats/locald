@@ -96,11 +96,11 @@ export function transitionLabel(
 }
 
 /** The one setting that decides whether locald may stop a project's servers by itself. */
-export const KEEP_AVAILABLE_LABEL = 'Keep this project available';
+export const KEEP_AVAILABLE_LABEL = 'Always On';
 /** The same setting where there is room for only a few words beside its state. */
-export const KEEP_AVAILABLE_SUMMARY = 'Keep available';
+export const KEEP_AVAILABLE_SUMMARY = 'Always On';
 export const KEEP_AVAILABLE_DESCRIPTION =
-	'Keep its servers running even when your editor and browser are closed. You can still stop them with Pause.';
+	'Keep this project running even when your editor and browser are closed. You can still stop it with Pause.';
 
 export interface KeepAvailable {
 	/** The stored choice. `null` when it is not known, which is never presented as Off. */
