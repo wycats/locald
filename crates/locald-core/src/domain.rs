@@ -442,6 +442,15 @@ const PLATFORM_DOMAINS: &[(&str, PlatformDomain)] = &[
     ("dev.docs.local", PlatformDomain::DocsDev),
 ];
 
+/// Retired platform `.local` aliases that may still appear in existing
+/// `catalog.json` files written before PR #221. They are stripped on catalog
+/// load so upgrading never fails validation while keeping them out of active
+/// routing and `/etc/hosts`.
+const RETIRED_PLATFORM_DOMAINS: &[(&str, PlatformDomain)] = &[
+    ("locald.local", PlatformDomain::Dashboard),
+    ("dev.locald.local", PlatformDomain::DashboardDev),
+];
+
 impl DomainIndex {
     /// Return the owner for a normalized or normalizable concrete hostname.
     ///
@@ -705,6 +714,21 @@ impl DomainIndex {
                 .entry(DomainName((*name).to_owned()))
                 .or_insert(DomainTarget::Platform { surface: *surface });
         }
+    }
+
+    /// Remove retired `.local` platform fallback claims left in pre-upgrade
+    /// `catalog.json` files without disturbing any user service claim.
+    pub fn strip_retired_platform_domains(&mut self) -> bool {
+        let mut removed = false;
+        for (name, surface) in RETIRED_PLATFORM_DOMAINS {
+            let domain = DomainName((*name).to_owned());
+            let expected = DomainTarget::Platform { surface: *surface };
+            if self.claims.get(&domain) == Some(&expected) {
+                self.claims.remove(&domain);
+                removed = true;
+            }
+        }
+        removed
     }
 
     /// Check platform fallbacks, owners, and canonical service origins.
@@ -1521,5 +1545,35 @@ mod tests {
 
         assert!(old.resolve("app.localhost").is_none());
         assert!(handle.snapshot().resolve("app.localhost").is_some());
+    }
+
+    #[test]
+    fn strip_retired_platform_domains_removes_legacy_local_aliases_and_validates() {
+        let mut index = DomainIndex::default();
+        index.claims.insert(
+            DomainName("locald.local".to_owned()),
+            DomainTarget::Platform {
+                surface: PlatformDomain::Dashboard,
+            },
+        );
+        index.claims.insert(
+            DomainName("dev.locald.local".to_owned()),
+            DomainTarget::Platform {
+                surface: PlatformDomain::DashboardDev,
+            },
+        );
+        assert!(matches!(
+            index.validate(),
+            Err(DomainError::UnexpectedPlatformDomain { .. })
+        ));
+
+        assert!(index.strip_retired_platform_domains());
+        assert!(!index.strip_retired_platform_domains());
+        index
+            .validate()
+            .expect("index validates after stripping retired platform .local aliases");
+        assert!(index.resolve("locald.local").is_none());
+        assert!(index.resolve("dev.locald.local").is_none());
+        assert!(index.resolve("locald.localhost").is_some());
     }
 }

@@ -368,6 +368,7 @@ impl ProjectCatalog {
                 reason: source.to_string(),
             })?;
         catalog.storage_path = path.to_path_buf();
+        catalog.domain_index.strip_retired_platform_domains();
         catalog.validate()?;
         Ok(catalog)
     }
