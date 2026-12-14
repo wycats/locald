@@ -1165,9 +1165,7 @@ impl ProcessManager {
                     .context(format!("Service {name} not found")));
             }
         };
-        let Some((_path, _transition_guard, _runtime_projection_guard)) =
-            self.lock_service_runtime_transition(&key).await
-        else {
+        let Some(_locator_guard) = self.lock_service_runtime_transition(&key).await else {
             return Err(anyhow::Error::new(super::ServiceNotFoundError)
                 .context(format!("Service {name} not found")));
         };

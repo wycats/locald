@@ -228,14 +228,17 @@ impl ProcessManager {
         if let Some(instance_id) = expected_instance {
             self.ensure_project_verified(instance_id).await?;
         }
-        let (path, transition_lock) = self.transition_lock_for_path(&path).await;
-        let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
-        if reject_forgotten && self.watch_cleanup.is_path_forgotten(&path).await {
+        let transition = self.acquire_locator_transition(&path).await;
+        if reject_forgotten
+            && self
+                .watch_cleanup
+                .is_path_forgotten(transition.path())
+                .await
+        {
             return Ok(());
         }
         self.apply_config_locked(
-            path,
+            transition.path_buf(),
             event_tx,
             verbose,
             expected_instance.map(ConfigIdentityExpectation::Existing),
