@@ -11,6 +11,12 @@ default = ["ui"]
 # pnpm if necessary) and embed them into the server binary.
 ui = ["dep:include_dir"]
 
+# Experimental daemon surfaces — quarantined out of stable builds so stable
+# binaries neither compile nor execute wasmtime, CNB, or OCI runtimes.
+experimental-plugins = ["dep:wasmtime", "dep:wasmtime-wasi"]
+experimental-cnb = ["dep:locald-builder", "dep:locald-oci"]
+experimental-containers = ["dep:locald-builder", "dep:locald-oci"]
+
 [dependencies]
 anyhow = "1.0.100"
 async-stream = "0.3.6"
@@ -27,14 +33,14 @@ hyper-util = { version = "0.1.18", features = ["full"] }
 ignore = "0.4.25"
 jsonc-parser = { version = "0.33.0", features = ["serde"] }
 libc = "0.2.178"
-locald-builder = { version = "0.1.0", path = "../locald-builder" }
+locald-builder = { version = "0.1.0", path = "../locald-builder", optional = true }
 locald-core = { version = "0.1.0", path = "../locald-core" }
 locald-helper-protocol = { version = "0.1.0", path = "../locald-helper-protocol" }
 locald-hosts = { version = "0.1.0", path = "../locald-hosts" }
 locald-publisher-client = { version = "0.1.0", path = "../locald-publisher-client" }
 locald-publisher-protocol = { version = "0.1.0", path = "../locald-publisher-protocol" }
 locald-utils = { version = "0.1.0", path = "../locald-utils" }
-locald-oci = { version = "0.1.0", path = "../locald-oci" }
+locald-oci = { version = "0.1.0", path = "../locald-oci", optional = true }
 mime_guess = "2.0.5"
 nix = { version = "0.30.1", features = [
   "poll",
@@ -74,8 +80,8 @@ percent-encoding = "2.3.1"
 serde = { version = "1.0.228", features = ["derive"] }
 sha2 = "0.10.9"
 thiserror = "2.0.17"
-wasmtime = { version = "24.0.0", features = ["component-model"] }
-wasmtime-wasi = "24.0.0"
+wasmtime = { version = "24.0.0", features = ["component-model"], optional = true }
+wasmtime-wasi = { version = "24.0.0", optional = true }
 
 [dev-dependencies]
 proptest = "1.6.0"

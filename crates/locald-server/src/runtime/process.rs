@@ -1,10 +1,16 @@
 use anyhow::{Context, Result};
-use locald_builder::{
-    BuilderImage, BundleSource, ContainerImage, Lifecycle, LocalLayoutBundleSource, ShimRuntime,
-};
+#[cfg(feature = "experimental-containers")]
+use locald_builder::ContainerImage;
+#[cfg(any(feature = "experimental-cnb", feature = "experimental-containers"))]
+use locald_builder::ShimRuntime;
+#[cfg(feature = "experimental-cnb")]
+use locald_builder::{BuilderImage, BundleSource, Lifecycle, LocalLayoutBundleSource};
 use locald_core::ipc::{LogEntry, LogStream};
 use locald_core::state::{PersistedProcessBirth, PersistedProcessIdentity};
-use locald_oci::{oci_layout, runtime_spec};
+#[cfg(feature = "experimental-cnb")]
+use locald_oci::oci_layout;
+#[cfg(any(feature = "experimental-cnb", feature = "experimental-containers"))]
+use locald_oci::runtime_spec;
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, getpgrp};
@@ -662,6 +668,7 @@ impl ProcessRuntime {
         Ok((child, pair.master, writer, container_id, rx, pty_tx))
     }
 
+    #[cfg(any(feature = "experimental-cnb", feature = "experimental-containers"))]
     fn spawn_bundle_process(name: String, bundle_dir: &Path) -> Result<ProcessHandle> {
         let container_id = format!("locald-{}", uuid::Uuid::new_v4());
         let shim_path = ShimRuntime::find_shim()?;
@@ -677,6 +684,13 @@ impl ProcessRuntime {
         cmd.arg(&container_id);
 
         Self::spawn_pty_command(name, cmd, container_id)
+    }
+
+    #[cfg(not(any(feature = "experimental-cnb", feature = "experimental-containers")))]
+    fn spawn_bundle_process(_name: String, _bundle_dir: &Path) -> Result<ProcessHandle> {
+        anyhow::bail!(
+            "container bundle execution requires a build with `experimental-cnb` or `experimental-containers` enabled"
+        )
     }
 
     pub fn start_host_process(
@@ -711,6 +725,7 @@ impl ProcessRuntime {
         Self::spawn_pty_command(name, cmd, container_id)
     }
 
+    #[cfg(feature = "experimental-cnb")]
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_cnb_container(
         &self,
@@ -898,6 +913,24 @@ impl ProcessRuntime {
         Ok(bundle_dir)
     }
 
+    #[cfg(not(feature = "experimental-cnb"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cnb_container(
+        &self,
+        _name: String,
+        _path: &Path,
+        _command: Option<&String>,
+        _env: &HashMap<String, String>,
+        _port: Option<u16>,
+        _verbose: bool,
+        _log_callback: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
+        _cgroup_path: Option<&str>,
+    ) -> std::future::Ready<Result<PathBuf>> {
+        std::future::ready(Err(anyhow::anyhow!(
+            "CNB buildpack services require a build with the `experimental-cnb` feature enabled"
+        )))
+    }
+
     pub fn start_container_process(
         &self,
         name: String,
@@ -906,6 +939,7 @@ impl ProcessRuntime {
         Self::spawn_bundle_process(name, bundle_dir)
     }
 
+    #[cfg(feature = "experimental-containers")]
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_container(
         &self,
@@ -981,6 +1015,23 @@ impl ProcessRuntime {
         tokio::fs::write(&config_path, json_str).await?;
 
         Ok(bundle_dir)
+    }
+
+    #[cfg(not(feature = "experimental-containers"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_container(
+        &self,
+        _name: String,
+        _image: String,
+        _command: Option<String>,
+        _env: &HashMap<String, String>,
+        _port: Option<u16>,
+        _path: &Path,
+        _cgroup_path: Option<&str>,
+    ) -> std::future::Ready<Result<PathBuf>> {
+        std::future::ready(Err(anyhow::anyhow!(
+            "OCI container services require a build with the `experimental-containers` feature enabled"
+        )))
     }
 }
 

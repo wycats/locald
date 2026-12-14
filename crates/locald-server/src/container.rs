@@ -1,19 +1,27 @@
 use anyhow::Result;
+#[cfg(feature = "experimental-containers")]
 use locald_core::config::{
     CommonServiceConfig, ContainerServiceConfig, ServiceConfig, TypedServiceConfig,
 };
+#[cfg(feature = "experimental-containers")]
 use locald_oci::oci_layout::{get_image_config, pull_image_to_layout, unpack_image_from_layout};
+#[cfg(feature = "experimental-containers")]
 use locald_oci::runtime::run;
+#[cfg(feature = "experimental-containers")]
 use locald_oci::runtime_spec::generate_from_service;
+#[cfg(feature = "experimental-containers")]
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Notify;
+#[cfg(feature = "experimental-containers")]
 use tracing::info;
 
 #[derive(Debug)]
 pub struct ContainerManager {
+    #[cfg(feature = "experimental-containers")]
     layout_dir: PathBuf,
+    #[cfg(feature = "experimental-containers")]
     bundles_dir: PathBuf,
     runs: Mutex<RunState>,
     runs_changed: Notify,
@@ -26,6 +34,7 @@ struct RunState {
     unconfirmed: usize,
 }
 
+#[cfg_attr(not(any(feature = "experimental-containers", test)), allow(dead_code))]
 struct RunPermit<'a> {
     manager: &'a ContainerManager,
     // Preparation cannot leave a running container. Once execution begins,
@@ -34,6 +43,7 @@ struct RunPermit<'a> {
 }
 
 impl RunPermit<'_> {
+    #[cfg_attr(not(any(feature = "experimental-containers", test)), allow(dead_code))]
     async fn execute(&mut self, execution: impl Future<Output = Result<()>>) -> Result<()> {
         self.execution_unconfirmed = true;
         execution.await?;
@@ -57,8 +67,12 @@ impl Drop for RunPermit<'_> {
 impl ContainerManager {
     #[must_use]
     pub fn new(data_dir: &std::path::Path) -> Self {
+        #[cfg(not(feature = "experimental-containers"))]
+        let _ = data_dir;
         Self {
+            #[cfg(feature = "experimental-containers")]
             layout_dir: data_dir.join("oci-layout"),
+            #[cfg(feature = "experimental-containers")]
             bundles_dir: data_dir.join("bundles"),
             runs: Mutex::new(RunState::default()),
             runs_changed: Notify::new(),
@@ -76,6 +90,7 @@ impl ContainerManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg_attr(not(any(feature = "experimental-containers", test)), allow(dead_code))]
     fn admit_run(&self) -> Result<RunPermit<'_>> {
         let mut runs = self.run_state();
         anyhow::ensure!(
@@ -136,6 +151,7 @@ impl ContainerManager {
         }
     }
 
+    #[cfg(feature = "experimental-containers")]
     pub async fn run(
         &self,
         image: &str,
@@ -216,6 +232,20 @@ impl ContainerManager {
         }
 
         Ok(())
+    }
+
+    #[cfg(not(feature = "experimental-containers"))]
+    pub fn run(
+        &self,
+        _image: &str,
+        _command: Option<Vec<String>>,
+        _interactive: bool,
+        _detached: bool,
+        _log_tx: Option<tokio::sync::mpsc::Sender<(String, bool)>>,
+    ) -> std::future::Ready<Result<()>> {
+        std::future::ready(Err(anyhow::anyhow!(
+            "ad hoc container execution requires a build with the `experimental-containers` feature enabled"
+        )))
     }
 }
 
@@ -338,5 +368,17 @@ mod tests {
         drop(permit);
         assert_eq!(manager.active_count(), 1);
         assert!(manager.shutdown().await.is_err());
+    }
+
+    #[cfg(not(feature = "experimental-containers"))]
+    #[tokio::test]
+    async fn stable_build_rejects_ad_hoc_container_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ContainerManager::new(dir.path());
+        let error = manager
+            .run("alpine:latest", None, false, false, None)
+            .await
+            .expect_err("stable build must quarantine ad hoc container runs");
+        assert!(error.to_string().contains("experimental-containers"));
     }
 }

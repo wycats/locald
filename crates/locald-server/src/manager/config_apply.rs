@@ -7,6 +7,7 @@ use super::test_hooks::{HookPoint, TestCounter};
 use super::{CataloguedLifecycleTarget, ProcessManager, SERVICE_READINESS_TIMEOUT};
 use crate::config_loader::ConfigLoader;
 use crate::generated_files::PreparedGeneratedFileSet;
+#[cfg(feature = "experimental-plugins")]
 use crate::plugins;
 use crate::port_allocator::PortGuard;
 use crate::publication::PublisherCandidateAcquisitionPreparation;
@@ -289,32 +290,38 @@ impl ProcessManager {
         if publisher_cold_admission.is_some() {
             self.test_hooks.inc(TestCounter::PublisherPrevalidationWork);
         }
+        #[allow(unused_mut)]
         let (mut config, dot_env_vars) = self
             .publisher
             .await_cold_admission(publisher_cold_admission, self.load_managed_config(&path))
             .await??;
 
-        // Apply plugins to configuration
-        // Plugin discovery and application failures are logged but do not fail startup
-        // The returned guards keep plugin-allocated ports reserved until services bind
-        self.publisher
-            .ensure_cold_admission_current(publisher_cold_admission)?;
-        let mut plugin_port_guards =
-            match plugins::apply_plugins_to_config(&mut config, &path, &self.port_allocator) {
-                Ok(guards) => guards,
-                Err(e) => {
-                    warn!("Plugin processing failed: {}", e);
-                    Vec::new()
-                }
-            };
-        self.publisher
-            .ensure_cold_admission_current(publisher_cold_admission)?;
-
-        // Release plugin guard listeners so services can bind to their allocated ports.
-        // Guards still track ports as pending until they drop at end of scope.
-        for guard in &mut plugin_port_guards {
-            guard.release_listener();
-        }
+        #[cfg(feature = "experimental-plugins")]
+        let plugin_port_guards = {
+            // Apply plugins to configuration
+            // Plugin discovery and application failures are logged but do not fail startup
+            // The returned guards keep plugin-allocated ports reserved until services bind
+            self.publisher
+                .ensure_cold_admission_current(publisher_cold_admission)?;
+            let mut guards =
+                match plugins::apply_plugins_to_config(&mut config, &path, &self.port_allocator) {
+                    Ok(guards) => guards,
+                    Err(e) => {
+                        warn!("Plugin processing failed: {}", e);
+                        Vec::new()
+                    }
+                };
+            self.publisher
+                .ensure_cold_admission_current(publisher_cold_admission)?;
+            // Release plugin guard listeners so services can bind to their allocated ports.
+            // Guards still track ports as pending until they drop at end of scope.
+            for guard in &mut guards {
+                guard.release_listener();
+            }
+            guards
+        };
+        #[cfg(not(feature = "experimental-plugins"))]
+        let plugin_port_guards: Vec<crate::port_allocator::PortGuard> = Vec::new();
         let preserve_configuration_projection = preserve_projection_for_config
             .is_some_and(|admitted_config| admitted_config == &config);
 
