@@ -75,4 +75,16 @@ describe('log formatting', () => {
 		expect(formatLogBoundary('Recent history')).toContain('Recent history');
 		expect(formatLogBoundary('Live')).toContain('Live');
 	});
+
+	it('suppresses blank and ANSI-only redraw lines in interleaved log views', () => {
+		const blank = { ...entry('daily:web', 'id', 'daily.localhost'), message: '   \r' };
+		const ansiOnly = {
+			...entry('daily:web', 'id', 'daily.localhost'),
+			message: '\x1b[2K\x1b[1G\x1b[0m'
+		};
+		expect(formatLog(blank, { hasFilter: false, isMultiServiceFilter: false })).toBe('');
+		expect(formatLog(ansiOnly, { hasFilter: true, isMultiServiceFilter: true })).toBe('');
+		// Single-service view still preserves explicit blank lines.
+		expect(formatLog(blank, { hasFilter: true, isMultiServiceFilter: false })).toBe('   \r\r\n');
+	});
 });

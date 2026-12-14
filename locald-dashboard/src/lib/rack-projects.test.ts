@@ -50,6 +50,10 @@ describe('everyday project conditions', () => {
 	}
 	it('separates current condition from policy and missing-checkout housekeeping', () => {
 		expect(currentSection(group('ready', true))).toBe('Running');
+		expect(currentSection(group('verifying', true))).toBe('Running');
+		const failedVerification = group('verifying', false, false);
+		failedVerification.entry!.availability!.last_error = 'checkout is missing';
+		expect(currentSection(failedVerification)).toBe('Attention');
 		expect(currentSection(group('failed', true))).toBe('Attention');
 		expect(currentSection(group('paused', true))).toBe('Stopped');
 		expect(currentSection(group('missing', true))).toBe('Missing');
