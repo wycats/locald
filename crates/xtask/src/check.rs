@@ -28,6 +28,7 @@ pub struct ResolvedLanes {
 }
 
 impl CheckOptions {
+    #[cfg(test)]
     pub const fn all(full: bool) -> Self {
         Self {
             full,
