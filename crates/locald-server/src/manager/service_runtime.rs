@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, OwnedRwLockReadGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tracing::{error, info, warn};
 
 enum ReadinessStepOutcome {
@@ -46,9 +46,8 @@ struct SelectedServiceTransition {
     key: ServiceKey,
     instance_id: ProjectInstanceId,
     path: PathBuf,
-    // Drop in reverse acquisition order (runtime_projection -> transition -> availability).
-    _runtime_projection_guard: OwnedRwLockReadGuard<()>,
-    _transition_guard: OwnedMutexGuard<()>,
+    // Drop in reverse acquisition order (locator(runtime_projection -> transition) -> availability).
+    _locator_guard: super::instance_coordinator::LocatorTransitionGuard,
     _availability_guard: OwnedMutexGuard<()>,
 }
 
@@ -1152,20 +1151,18 @@ impl ProcessManager {
             let instance_id = key.instance();
             let coordinator = self.availability.coordinator(instance_id).await;
             let availability_guard = coordinator.runtime.clone().lock_owned().await;
-            let Some((path, transition_guard, runtime_projection_guard)) =
-                self.lock_service_runtime_transition(&key).await
-            else {
+            let Some(locator_guard) = self.lock_service_runtime_transition(&key).await else {
                 return Ok(None);
             };
             if self.get_service_path_by_key(&key).await.is_none() {
                 continue;
             }
+            let path = locator_guard.path_buf();
             return Ok(Some(SelectedServiceTransition {
                 key,
                 instance_id,
                 path,
-                _runtime_projection_guard: runtime_projection_guard,
-                _transition_guard: transition_guard,
+                _locator_guard: locator_guard,
                 _availability_guard: availability_guard,
             }));
         }
@@ -1386,17 +1383,18 @@ impl ProcessManager {
             .availability_instance_for_path(project_path)
             .await
             .map(|(instance_id, _)| instance_id);
-        let coordinator = match instance_id {
-            Some(instance_id) => Some(self.availability.coordinator(instance_id).await),
-            None => None,
+        let (project_path, _instance_guard, _locator_guard) = match instance_id {
+            Some(instance_id) => {
+                let guard = self
+                    .acquire_instance_transition(instance_id, project_path, || async { Ok(()) })
+                    .await?;
+                (guard.path_buf(), Some(guard), None)
+            }
+            None => {
+                let guard = self.acquire_locator_transition(project_path).await;
+                (guard.path_buf(), None, Some(guard))
+            }
         };
-        let _availability_guard = match coordinator.as_ref() {
-            Some(coordinator) => Some(coordinator.runtime.lock().await),
-            None => None,
-        };
-        let (project_path, transition_lock) = self.transition_lock_for_path(project_path).await;
-        let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
         if self.is_shutting_down() {
             return Ok(());
         }
@@ -1544,13 +1542,13 @@ impl ProcessManager {
         instance_id: ProjectInstanceId,
         project_path: PathBuf,
     ) -> Result<()> {
-        let coordinator = self.availability.coordinator(instance_id).await;
-        let _availability_guard = coordinator.runtime.lock().await;
-        self.ensure_accepting_lifecycle_requests()?;
-        self.availability_authorizes_start(instance_id).await?;
-        let (project_path, transition_lock) = self.transition_lock_for_path(&project_path).await;
-        let _transition_guard = transition_lock.lock().await;
-        let _runtime_projection_guard = self.runtime_projection_lock.read().await;
+        let transition = self
+            .acquire_instance_transition(instance_id, &project_path, || async {
+                self.ensure_accepting_lifecycle_requests()?;
+                self.availability_authorizes_start(instance_id).await
+            })
+            .await?;
+        let project_path = transition.path_buf();
         anyhow::ensure!(
             self.path_matches_instance(&project_path, instance_id).await,
             "project instance {instance_id} changed path during restart"

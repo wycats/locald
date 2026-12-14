@@ -6216,3 +6216,34 @@ async fn load_managed_availability_fails_closed_while_pending_initial() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn distinct_instances_acquire_transition_guards_concurrently() {
+    let dir = tempdir().expect("create temporary directory");
+    let path_a = dir.path().join("project-a");
+    let path_b = dir.path().join("project-b");
+    let (manager, id_a, _availability_data_dir) =
+        availability_manager(dir.path(), &path_a, "project-a").await;
+    std::fs::create_dir_all(&path_b).expect("create project-b");
+    let id_b: ProjectInstanceId = "00000000-0000-4000-8000-000000000042"
+        .parse()
+        .expect("parse distinct instance id");
+
+    let guard_a = manager
+        .acquire_instance_transition(id_a, &path_a, || async { Ok(()) })
+        .await
+        .expect("acquire instance A transition");
+    assert_eq!(guard_a.instance_id(), id_a);
+
+    // A second independent project instance acquires its transition guard
+    // without blocking on instance A.
+    let guard_b = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        manager.acquire_instance_transition(id_b, &path_b, || async { Ok(()) }),
+    )
+    .await
+    .expect("instance B must not block on instance A")
+    .expect("acquire instance B transition");
+    assert_eq!(guard_b.instance_id(), id_b);
+    assert_ne!(guard_a.path(), guard_b.path());
+}

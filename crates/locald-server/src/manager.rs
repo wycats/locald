@@ -5,6 +5,7 @@ mod availability_runtime;
 mod catalog_publication_store;
 mod config_apply;
 mod drafts;
+mod instance_coordinator;
 mod lifecycle_transactions;
 mod log_hub;
 mod project_commands;
@@ -990,23 +991,16 @@ impl ProcessManager {
     async fn lock_service_runtime_transition(
         &self,
         key: &ServiceKey,
-    ) -> Option<(
-        PathBuf,
-        OwnedMutexGuard<()>,
-        tokio::sync::OwnedRwLockReadGuard<()>,
-    )> {
+    ) -> Option<instance_coordinator::LocatorTransitionGuard> {
         loop {
             let path = self.get_service_path_by_key(key).await?;
-            let (canonical, transition_lock) = self.transition_lock_for_path(&path).await;
-            let transition_guard = transition_lock.lock_owned().await;
-            let runtime_projection_guard = self.runtime_projection_lock.clone().read_owned().await;
+            let guard = self.acquire_locator_transition(&path).await;
             match self.get_service_path_by_key(key).await {
-                Some(current_path) if Self::canonicalize_path(&current_path) == canonical => {
-                    return Some((canonical, transition_guard, runtime_projection_guard));
+                Some(current_path) if Self::canonicalize_path(&current_path) == guard.path() => {
+                    return Some(guard);
                 }
                 Some(_) => {
-                    drop(runtime_projection_guard);
-                    drop(transition_guard);
+                    drop(guard);
                 }
                 None => return None,
             }
