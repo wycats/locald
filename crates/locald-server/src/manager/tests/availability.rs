@@ -6162,3 +6162,57 @@ async fn successful_explicit_runtime_operations_clear_stale_convergence_failure(
         ProjectLifecycleState::Ready
     );
 }
+
+#[tokio::test]
+async fn load_managed_availability_fails_closed_while_pending_initial() {
+    let dir = tempdir().expect("create temporary directory");
+    let project_path = dir.path().join("pending-initial-load");
+    let (manager, instance_id, availability_data_dir) =
+        availability_manager(dir.path(), &project_path, "pending-initial-load").await;
+
+    // Without an availability file or pending_initial marker -> LegacyUnmanaged -> Ok(None).
+    assert!(
+        manager
+            .load_managed_availability_locked(instance_id)
+            .await
+            .expect("legacy unmanaged returns None")
+            .is_none()
+    );
+
+    // Marking the instance PendingInitial fails closed.
+    manager
+        .availability
+        .pending_initial()
+        .lock()
+        .expect("pending_initial mutex")
+        .insert(instance_id);
+    let error = manager
+        .load_managed_availability_locked(instance_id)
+        .await
+        .expect_err("pending initial must fail closed");
+    assert!(
+        error
+            .to_string()
+            .contains("awaiting its initial availability publication")
+    );
+    manager
+        .availability
+        .pending_initial()
+        .lock()
+        .expect("pending_initial mutex")
+        .remove(&instance_id);
+
+    // Once an availability record is published -> Managed -> Ok(Some(_)).
+    manager
+        .project_set_always_on(&project_path, false)
+        .await
+        .expect("publish initial availability record");
+    assert!(availability_path(&availability_data_dir, instance_id).exists());
+    assert!(
+        manager
+            .load_managed_availability_locked(instance_id)
+            .await
+            .expect("managed instance loads availability")
+            .is_some()
+    );
+}

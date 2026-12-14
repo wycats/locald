@@ -1,8 +1,7 @@
 use super::availability_runtime::{
-    AvailabilityManagementState, AvailabilityRetryMode, AvailabilityRuntime,
-    AvailabilityStartSuperseded,
+    AvailabilityRetryMode, AvailabilityRuntime, AvailabilityStartSuperseded,
 };
-use super::lifecycle_transactions::{CataloguedLifecycleTarget, ProjectReadProjection};
+use super::lifecycle_transactions::ProjectReadProjection;
 use super::project_projection::{AvailabilityReasonInput, build_availability_reasons};
 use super::service_projection::format_https_domain_url;
 use super::{
@@ -209,31 +208,6 @@ impl ProcessManager {
         .await
     }
 
-    /// Return `true` when `target.catalog_target` differs from
-    /// `target.catalog_base` only by `last_seen` on `target.instance_id`.
-    ///
-    /// Steady-state availability transitions (`ensure_project`, `start`,
-    /// `project_set_always_on`) do not need a journaled catalog + hosts
-    /// transaction merely to bump `last_seen`.
-    fn catalog_unchanged_except_last_seen(target: &CataloguedLifecycleTarget) -> bool {
-        if target.catalog_base == target.catalog_target {
-            return true;
-        }
-        let Some(base_last_seen) = target
-            .catalog_base
-            .instances
-            .get(&target.instance_id)
-            .map(|record| record.last_seen)
-        else {
-            return false;
-        };
-        let mut normalized = target.catalog_target.clone();
-        if let Some(record) = normalized.instances.get_mut(&target.instance_id) {
-            record.last_seen = base_last_seen;
-        }
-        normalized == target.catalog_base
-    }
-
     pub(super) async fn ensure_project_for_start(
         &self,
         project_path: PathBuf,
@@ -345,33 +319,9 @@ impl ProcessManager {
             EnsureProjectIntent::KeepAvailable => AvailabilityBatchOperation::SetAlwaysOn(true),
             EnsureProjectIntent::Demand(demand) => AvailabilityBatchOperation::EnsureDemand(demand),
         });
-        let availability_managed = matches!(
-            self.availability_management_state(instance_id).await?,
-            AvailabilityManagementState::Managed
-        );
-        let durability_error = if Self::catalog_unchanged_except_last_seen(&target)
-            && availability_managed
-        {
-            let mut availability = self.availability.load(instance_id).await?;
-            let was_paused = availability.snapshot().await?.is_paused();
-            let (_, durability_error) = AvailabilityRuntime::capture_availability_publication(
-                availability.apply_batch(&batch).await,
-            )?;
-            self.publish_publisher_pause_transition(instance_id, was_paused, false)
-                .await?;
-            durability_error
-        } else {
-            // Discovery reactivates a catalogued instance in the target
-            // image, or initial availability has not been published yet.
-            // Publish both through one replayable transaction before
-            // runtime convergence.
-            let transaction = self
-                .prepare_project_lifecycle_transaction(target, &batch)
-                .await?;
-            self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
-                .await?;
-            None
-        };
+        let durability_error = self
+            .commit_project_lifecycle_change_locked(&publication_guard, target, &batch, |_| false)
+            .await?;
         anyhow::ensure!(
             self.active_path_for_instance(instance_id).await.is_some(),
             "project instance {instance_id} is no longer active"
@@ -1041,38 +991,14 @@ impl ProcessManager {
             let effective_at = self.availability.now();
             let batch = AvailabilityBatch::new(effective_at)
                 .with_operation(AvailabilityBatchOperation::SetAlwaysOn(enabled));
-            let availability_managed = matches!(
-                self.availability_management_state(instance_id).await?,
-                AvailabilityManagementState::Managed
-            );
-            let durability_error =
-                if Self::catalog_unchanged_except_last_seen(&target) && availability_managed {
-                    let mut availability = self.availability.load(instance_id).await?;
-                    let was_paused = availability.snapshot().await?.is_paused();
-                    let (applied, durability_error) =
-                        AvailabilityRuntime::capture_availability_publication(
-                            availability.apply_batch(&batch).await,
-                        )?;
-                    let is_paused = applied.as_ref().map_or(!enabled && was_paused, |result| {
-                        result
-                            .target()
-                            .availability()
-                            .is_some_and(ProjectAvailability::is_paused)
-                    });
-                    self.publish_publisher_pause_transition(instance_id, was_paused, is_paused)
-                        .await?;
-                    durability_error
-                } else {
-                    let transaction = self
-                        .prepare_project_lifecycle_transaction(target, &batch)
-                        .await?;
-                    self.create_and_apply_lifecycle_transaction_locked(
-                        &publication_guard,
-                        &transaction,
-                    )
-                    .await?;
-                    None
-                };
+            let durability_error = self
+                .commit_project_lifecycle_change_locked(
+                    &publication_guard,
+                    target,
+                    &batch,
+                    |was_paused| !enabled && was_paused,
+                )
+                .await?;
             drop(publication_guard);
             let convergence = if enabled {
                 let coordinator = self.availability.coordinator(instance_id).await;

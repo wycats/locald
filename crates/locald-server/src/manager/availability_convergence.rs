@@ -420,6 +420,27 @@ impl ProcessManager {
         ))
     }
 
+    /// Load the instance's availability store when it is under managed
+    /// availability authority.
+    ///
+    /// Returns `Ok(None)` only for predecessor `LegacyUnmanaged` instances that
+    /// have not yet been admitted through an availability transaction, and fails
+    /// closed while `PendingInitial` publication is still in flight.
+    pub(super) async fn load_managed_availability_locked(
+        &self,
+        instance_id: ProjectInstanceId,
+    ) -> Result<Option<locald_core::AvailabilityStore<super::SharedAvailabilityClock>>> {
+        match self.availability_management_state(instance_id).await? {
+            AvailabilityManagementState::Managed => {
+                Ok(Some(self.availability.load(instance_id).await?))
+            }
+            AvailabilityManagementState::PendingInitial => anyhow::bail!(
+                "project instance {instance_id} is awaiting its initial availability publication"
+            ),
+            AvailabilityManagementState::LegacyUnmanaged => Ok(None),
+        }
+    }
+
     pub(super) async fn ensure_service_start_availability_locked(
         &self,
         instance_id: ProjectInstanceId,
@@ -427,18 +448,14 @@ impl ProcessManager {
         let _publication_guard = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {}
-            AvailabilityManagementState::PendingInitial => anyhow::bail!(
-                "project instance {instance_id} is awaiting its initial availability publication"
-            ),
-            AvailabilityManagementState::LegacyUnmanaged => return Ok(None),
-        }
+        let Some(mut availability) = self.load_managed_availability_locked(instance_id).await?
+        else {
+            return Ok(None);
+        };
         anyhow::ensure!(
             self.active_path_for_instance(instance_id).await.is_some(),
             "project instance {instance_id} is no longer active"
         );
-        let mut availability = self.availability.load(instance_id).await?;
         let was_paused = availability.snapshot().await?.is_paused();
         let (_, durability_error) = AvailabilityRuntime::capture_availability_publication(
             availability
@@ -457,14 +474,10 @@ impl ProcessManager {
         let _publication_guard = self.publication.lock().await;
         self.ensure_accepting_lifecycle_requests()?;
         self.ensure_lifecycle_publication_available()?;
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {}
-            AvailabilityManagementState::PendingInitial => anyhow::bail!(
-                "project instance {instance_id} is awaiting its initial availability publication"
-            ),
-            AvailabilityManagementState::LegacyUnmanaged => return Ok(()),
-        }
-        let mut availability = self.availability.load(instance_id).await?;
+        let Some(mut availability) = self.load_managed_availability_locked(instance_id).await?
+        else {
+            return Ok(());
+        };
         let (_, durability_error) = AvailabilityRuntime::capture_availability_publication(
             availability.clear_convergence_error().await,
         )?;
@@ -521,14 +534,10 @@ impl ProcessManager {
         &self,
         instance_id: ProjectInstanceId,
     ) -> Result<()> {
-        match self.availability_management_state(instance_id).await? {
-            AvailabilityManagementState::Managed => {}
-            AvailabilityManagementState::PendingInitial => anyhow::bail!(
-                "project instance {instance_id} is awaiting its initial availability publication"
-            ),
-            AvailabilityManagementState::LegacyUnmanaged => return Ok(()),
-        }
-        let mut availability = self.availability.load(instance_id).await?;
+        let Some(mut availability) = self.load_managed_availability_locked(instance_id).await?
+        else {
+            return Ok(());
+        };
         let decision = availability.sweep_and_decide().await?;
         if matches!(decision, ConvergenceDecision::EnsureUp) {
             Ok(())
