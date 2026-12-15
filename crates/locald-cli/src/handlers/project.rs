@@ -74,6 +74,7 @@ pub(super) fn handle_service(command: &ServiceCommands) -> CliResult<()> {
                 utils::ensure_daemon_running()?;
                 service::add_postgres(name, version.clone())?;
             }
+            #[cfg(feature = "experimental-containers")]
             AddServiceType::Container {
                 image,
                 name,

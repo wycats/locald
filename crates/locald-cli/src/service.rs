@@ -1,17 +1,24 @@
 use anyhow::{Context, Result};
+#[cfg(feature = "experimental-containers")]
+use locald_core::config::ContainerServiceConfig;
 use locald_core::config::{
-    CommonServiceConfig, ContainerServiceConfig, ExecServiceConfig, LocaldConfig,
-    PostgresServiceConfig, ProjectConfig, ServiceConfig, SiteServiceConfig, TypedServiceConfig,
+    CommonServiceConfig, ExecServiceConfig, LocaldConfig, PostgresServiceConfig, ProjectConfig,
+    ServiceConfig, SiteServiceConfig, TypedServiceConfig,
 };
 use std::collections::{BTreeMap, HashMap};
 
-fn load_or_create_config() -> Result<(std::path::PathBuf, LocaldConfig)> {
-    let cwd = std::env::current_dir()?;
+fn load_or_create_config_in(cwd: &std::path::Path) -> Result<(std::path::PathBuf, LocaldConfig)> {
     let config_path = cwd.join("locald.toml");
+    let procfile_path = cwd.join("Procfile");
 
     let config = if config_path.exists() {
         let content = std::fs::read_to_string(&config_path)?;
         toml::from_str(&content).context("Failed to parse existing locald.toml")?
+    } else if procfile_path.is_file() {
+        anyhow::bail!(
+            "Found a Procfile in {} without a locald.toml. Run `locald init` first to import your Procfile services into locald.toml so adding a service does not shadow them.",
+            cwd.display()
+        );
     } else {
         let project_name = cwd
             .file_name()
@@ -33,6 +40,11 @@ fn load_or_create_config() -> Result<(std::path::PathBuf, LocaldConfig)> {
     };
 
     Ok((config_path, config))
+}
+
+fn load_or_create_config() -> Result<(std::path::PathBuf, LocaldConfig)> {
+    let cwd = std::env::current_dir()?;
+    load_or_create_config_in(&cwd)
 }
 
 fn save_config(path: &std::path::Path, config: &LocaldConfig) -> Result<()> {
@@ -103,6 +115,7 @@ pub fn add_exec(command: String, name: Option<String>, port: Option<u16>) -> Res
     Ok(())
 }
 
+#[cfg(feature = "experimental-containers")]
 pub fn add_container(
     image: String,
     name: Option<String>,
@@ -200,4 +213,20 @@ pub fn add_site(
     start_project()?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_or_create_config_in;
+
+    #[test]
+    fn load_or_create_config_refuses_to_shadow_procfile_only_project() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(dir.path().join("Procfile"), "web: npm run dev\n").expect("write Procfile");
+
+        let err = load_or_create_config_in(dir.path())
+            .expect_err("must refuse to create locald.toml that shadows Procfile");
+        assert!(err.to_string().contains("locald init"));
+        assert!(!dir.path().join("locald.toml").exists());
+    }
 }

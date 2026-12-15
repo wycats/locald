@@ -8,6 +8,7 @@ use crate::{client, debug, hints, init, selfupgrade, style, utils};
 #[cfg(feature = "experimental-plugins")]
 use crate::distribution;
 
+#[cfg(feature = "experimental-plugins")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_init(
     from_distribution: Option<&str>,
@@ -18,7 +19,6 @@ pub(super) fn handle_init(
     yes: bool,
     verbose: bool,
 ) -> CliResult<()> {
-    #[cfg(feature = "experimental-plugins")]
     if let Some(source) = from_distribution {
         distribution::init_from_distribution(
             source,
@@ -31,15 +31,12 @@ pub(super) fn handle_init(
         )?;
         return Ok(());
     }
-    #[cfg(not(feature = "experimental-plugins"))]
-    {
-        let _ = (target, no_scaffold, offline, verbose);
-        if from_distribution.is_some() {
-            return Err(CliError::message(
-                "--from-distribution requires the experimental-plugins feature",
-            ));
-        }
-    }
+    init::run(name, yes)?;
+    Ok(())
+}
+
+#[cfg(not(feature = "experimental-plugins"))]
+pub(super) fn handle_init(name: Option<&str>, yes: bool) -> CliResult<()> {
     init::run(name, yes)?;
     Ok(())
 }

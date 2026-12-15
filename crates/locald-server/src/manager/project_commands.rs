@@ -762,9 +762,9 @@ impl ProcessManager {
                 let cleanup = self
                     .recover_previous_processes_for_instance(instance_id, true)
                     .await;
-                return AvailabilityRuntime::surface_availability_durability(
-                    cleanup.map(|()| changed.expect("published Pause result")),
-                    durability_error,
+                AvailabilityRuntime::surface_availability_durability(cleanup, durability_error)?;
+                return Ok(
+                    changed.expect("successful availability publication returns its change result")
                 );
             }
             let convergence = self

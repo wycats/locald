@@ -107,8 +107,15 @@ fn ensure_frontend_artifacts(
     });
     let needs_build = !dist.exists() || channel_mismatch || is_dist_stale(root, dist, src);
     if needs_build && let Err(e) = run_pnpm_build(root, name, docs_channel) {
-        println!("cargo:error=Failed to build {name} assets via pnpm: {e}");
-        std::process::exit(1);
+        if dist.exists() && e.kind() == std::io::ErrorKind::NotFound {
+            println!(
+                "cargo:warning=Skipping {name} rebuild because pnpm is unavailable; reusing pre-built assets at {}",
+                dist.display()
+            );
+        } else {
+            println!("cargo:error=Failed to build {name} assets via pnpm: {e}");
+            std::process::exit(1);
+        }
     }
 
     if let Some(channel) = docs_channel
