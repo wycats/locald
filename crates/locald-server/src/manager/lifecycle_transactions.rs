@@ -505,16 +505,15 @@ impl ProcessManager {
     /// Recover any published lifecycle intent before admitting IPC.
     pub(crate) async fn recover_and_migrate_lifecycle_state(&self) -> Result<()> {
         self.mark_catalog_projects_unverified().await;
-        self.publication.set_lifecycle_recovery_required(true);
-        let result = Box::pin(self.recover_and_migrate_lifecycle_state_locked()).await;
-        if result.is_ok() {
-            // A replayed transaction may add instances to the authoritative
-            // catalog. They need the same gate as instances in its base image.
-            self.mark_catalog_projects_unverified().await;
-        }
         self.publication
-            .set_lifecycle_recovery_required(result.is_err());
-        result
+            .with_lifecycle_recovery_fence(|| async {
+                Box::pin(self.recover_and_migrate_lifecycle_state_locked()).await?;
+                // A replayed transaction may add instances to the authoritative
+                // catalog. They need the same gate as instances in its base image.
+                self.mark_catalog_projects_unverified().await;
+                Ok(())
+            })
+            .await
     }
 
     pub(super) async fn recover_and_migrate_lifecycle_state_locked(&self) -> Result<()> {
@@ -523,7 +522,7 @@ impl ProcessManager {
         lock_timing.complete();
         let preflight = locald_utils::startup::measure_async(
             "lifecycle.journal_preflight",
-            self.publication.lifecycle_journal().preflight(),
+            self.publication.preflight_lifecycle_journal(),
         )
         .await?;
         if let Some(transaction) = preflight.into_transaction() {
@@ -646,24 +645,12 @@ impl ProcessManager {
         publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
     ) -> CatalogPublicationOutcome {
-        if let Err(error) = self
-            .publication
-            .lifecycle_journal()
-            .create(transaction)
+        let handle = match publication.begin_lifecycle_transaction(transaction).await {
+            Ok(handle) => handle,
+            Err(error) => return catalog_publication_outcome(Err(error), None),
+        };
+        self.apply_lifecycle_transaction_handle_locked(publication, handle, transaction)
             .await
-        {
-            self.publication.set_lifecycle_recovery_required(true);
-            return catalog_publication_outcome(Err(error.into()), None);
-        }
-        self.publication.set_lifecycle_recovery_required(true);
-        let outcome = self
-            .apply_lifecycle_transaction_with_catalog_outcome_locked(publication, transaction)
-            .await;
-        let (completion, published_domain_index) = outcome.into_parts();
-        if completion.is_ok() {
-            self.publication.set_lifecycle_recovery_required(false);
-        }
-        catalog_publication_outcome(completion, published_domain_index)
     }
 
     pub(super) async fn apply_lifecycle_transaction_locked(
@@ -681,14 +668,24 @@ impl ProcessManager {
         publication: &PublicationGuard<'_>,
         transaction: &LifecycleTransaction,
     ) -> CatalogPublicationOutcome {
+        let handle = publication.resume_lifecycle_transaction(transaction);
+        self.apply_lifecycle_transaction_handle_locked(publication, handle, transaction)
+            .await
+    }
+
+    async fn apply_lifecycle_transaction_handle_locked(
+        &self,
+        publication: &PublicationGuard<'_>,
+        mut handle: super::catalog_publication_store::LifecycleJournalHandle<'_>,
+        transaction: &LifecycleTransaction,
+    ) -> CatalogPublicationOutcome {
         let mut published_domain_index = None;
         let completion: Result<()> = async {
             let id = transaction.id();
-            let mut phase = transaction.phase();
             self.verify_completed_lifecycle_transaction_phases(transaction)
                 .await?;
 
-            if phase == LifecycleTransactionPhase::Prepared {
+            if handle.phase() == LifecycleTransactionPhase::Prepared {
                 if let Some(images) = transaction.catalog() {
                     let outcome = self
                         .publish_catalog_transition_locked(
@@ -705,18 +702,10 @@ impl ProcessManager {
                         )
                     })?;
                 }
-                self.publication
-                    .lifecycle_journal()
-                    .advance(
-                        id,
-                        LifecycleTransactionPhase::Prepared,
-                        LifecycleTransactionPhase::CatalogPublished,
-                    )
-                    .await?;
-                phase = LifecycleTransactionPhase::CatalogPublished;
+                handle.mark_catalog_published().await?;
             }
 
-            if phase == LifecycleTransactionPhase::CatalogPublished {
+            if handle.phase() == LifecycleTransactionPhase::CatalogPublished {
                 for prepared in transaction.availability() {
                     let was_paused = prepared
                         .expected()
@@ -746,32 +735,10 @@ impl ProcessManager {
                     }
                     publication?;
                 }
-                self.publication
-                    .lifecycle_journal()
-                    .advance(
-                        id,
-                        LifecycleTransactionPhase::CatalogPublished,
-                        LifecycleTransactionPhase::AvailabilityPublished,
-                    )
-                    .await?;
-                phase = LifecycleTransactionPhase::AvailabilityPublished;
+                handle.mark_availability_published().await?;
             }
 
-            if phase == LifecycleTransactionPhase::AvailabilityPublished {
-                self.publication
-                    .lifecycle_journal()
-                    .advance(
-                        id,
-                        LifecycleTransactionPhase::AvailabilityPublished,
-                        LifecycleTransactionPhase::Complete,
-                    )
-                    .await?;
-                phase = LifecycleTransactionPhase::Complete;
-            }
-
-            if phase == LifecycleTransactionPhase::Complete {
-                self.publication.lifecycle_journal().clear(id).await?;
-            }
+            handle.finish().await?;
             Ok(())
         }
         .await;

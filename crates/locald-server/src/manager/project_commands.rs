@@ -1034,7 +1034,7 @@ impl ProcessManager {
         extra_retained: &BTreeSet<ProjectInstanceId>,
     ) -> Result<usize> {
         self.ensure_accepting_lifecycle_requests()?;
-        let initial_catalog = self.publication.registry().lock().await.clone();
+        let initial_catalog = self.publication.snapshot_catalog().await;
         let initial_instance_ids = initial_catalog
             .instances
             .keys()
@@ -1061,21 +1061,13 @@ impl ProcessManager {
         let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
 
-        let catalog_base = self.publication.registry().lock().await.clone();
-        anyhow::ensure!(
-            catalog_base
-                .instances
-                .keys()
-                .copied()
-                .eq(initial_instance_ids.iter().copied()),
-            "project catalog changed while cleanup was waiting for lifecycle ownership; retry cleanup"
-        );
-        anyhow::ensure!(
-            Self::catalog_paths(&catalog_base)
-                .into_iter()
-                .all(|path| transition_paths.contains(&path)),
-            "project paths changed while cleanup was waiting for lifecycle ownership; retry cleanup"
-        );
+        let catalog_base = publication_guard
+            .revalidate_catalog_coverage(
+                &initial_instance_ids,
+                &transition_paths,
+                Self::catalog_paths,
+            )
+            .await?;
 
         let mut catalog_target = catalog_base.clone();
         let mut retained_always_on = extra_retained.clone();
