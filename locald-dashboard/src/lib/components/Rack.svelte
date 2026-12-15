@@ -315,127 +315,134 @@
 						availability?.state !== 'missing' &&
 						availability?.state !== 'ready' &&
 						(projectIssue || project.services.length === 0)}
-					<!-- svelte-ignore a11y-no-static-element-interactions -->
-					<div
-						class="rack-group-header"
-						data-project-path={project.path}
-						class:disabled={availability != null && !availability.desired}
-						class:context={inSelectedProject}
-						on:contextmenu={(e) => project.entry && handleProjectContextMenu(e, project.entry)}
-					>
-						<div class="group-main">
-							<button
-								class="group-title"
-								type="button"
-								data-rack-nav="project"
-								data-rack-key={project.path ?? project.key}
-								aria-current={inSelectedProject && selectedService === null ? 'page' : undefined}
-								aria-expanded={project.entry ? undefined : !isCollapsed}
-								title={project.path ?? project.name}
-								on:click={() =>
-									project.entry ? onSelectProject(project.path) : toggleGroupCollapse(project.key)}
-							>
-								<span>{project.name}</span>
-								{#if project.entry?.draft}<span
-										class="group-state"
-										title="Setup stored by locald, not yet saved to locald.toml">Draft setup</span
-									>{/if}
-								{#if showProjectState}
-									<span class="group-state" class:failed={projectIssue}
-										>{availabilityLabel(availability)}</span
-									>
-								{/if}
-								{#if availability?.always_on}<span
-										class="policy-pin"
-										aria-label="{KEEP_AVAILABLE_SUMMARY}: On"
-										title="{KEEP_AVAILABLE_SUMMARY}: On"><Pin size={12} /></span
-									>{/if}
-							</button>
-							{#if project.checkoutLabel}
-								<span
-									class="checkout-label"
-									data-testid="checkout-label"
-									title={project.path ?? undefined}
-								>
-									{project.checkoutLabel}
-								</span>
-							{/if}
-						</div>
-					</div>
-
-					{#if !isCollapsed && project.services.length > 0}
+					<div class="rack-project-unit" data-axm="Stack" data-axm-attachment="fused">
+						<!-- svelte-ignore a11y-no-static-element-interactions -->
 						<div
-							class="project-services"
-							role="group"
-							aria-label="Services for {project.name}{project.checkoutLabel
-								? ` · ${project.checkoutLabel}`
-								: ''}"
+							class="rack-group-header"
+							data-project-path={project.path}
+							class:disabled={availability != null && !availability.desired}
+							class:context={inSelectedProject}
+							data-axm-atom="container"
+							on:contextmenu={(e) => project.entry && handleProjectContextMenu(e, project.entry)}
 						>
-							{#each project.services as service (serviceIdentity(service))}
-								{@const identity = serviceIdentity(service)}
-								{@const displayName = serviceDisplayName(service, project.name)}
-								{@const destination = serviceDestination(service)}
-								{@const published = isPublishedService(service)}
-								{@const condition = serviceCondition(service)}
-								{@const mark = condition === 'problem' ? 'problem' : published ? 'app' : 'logs'}
-								{@const current =
-									project.path != null &&
-									selectedProject === project.path &&
-									selectedService === identity}
-
-								<div
-									id="service-{identity}"
-									class="rack-item"
-									data-testid="service-row"
-									data-service-key={identity}
-									class:current
-									class:published
+							<div class="group-main">
+								<button
+									class="group-title"
+									type="button"
+									data-rack-nav="project"
+									data-rack-key={project.path ?? project.key}
+									aria-current={inSelectedProject && selectedService === null ? 'page' : undefined}
+									aria-expanded={project.entry ? undefined : !isCollapsed}
+									title={project.path ?? project.name}
+									on:click={() =>
+										project.entry
+											? onSelectProject(project.path)
+											: toggleGroupCollapse(project.key)}
 								>
-									<button
-										type="button"
-										class="item-content service-select"
-										data-rack-nav="service"
-										data-rack-key={identity}
-										aria-current={current ? 'true' : undefined}
-										title={published
-											? 'App-managed service'
-											: project.path
-												? `Show logs for ${displayName}`
-												: `Monitor ${service.name}`}
-										disabled={!project.path && published}
-										on:click={() => selectService(project, service)}
+									<span>{project.name}</span>
+									{#if project.entry?.draft}<span
+											class="group-state"
+											title="Setup stored by locald, not yet saved to locald.toml">Draft setup</span
+										>{/if}
+									{#if showProjectState}
+										<span class="group-state" class:failed={projectIssue}
+											>{availabilityLabel(availability)}</span
+										>
+									{/if}
+									{#if availability?.always_on}<span
+											class="policy-pin"
+											aria-label="{KEEP_AVAILABLE_SUMMARY}: On"
+											title="{KEEP_AVAILABLE_SUMMARY}: On"><Pin size={12} /></span
+										>{/if}
+								</button>
+								{#if project.checkoutLabel}
+									<span
+										class="checkout-label"
+										data-testid="checkout-label"
+										title={project.path ?? undefined}
 									>
-										<span class="service-name"
-											><span
-												class="service-mark"
-												data-mark={mark}
-												data-condition={condition}
-												aria-hidden="true"
-												>{#if mark === 'problem'}<CircleAlert
-														size={14}
-													/>{:else if mark === 'app'}<AppWindow size={14} />{:else}<Terminal
-														size={14}
-													/>{/if}</span
-											><span class="service-label" title={service.name}>{displayName}</span></span
-										>
-										<span
-											class="service-state"
-											class:publication-state={published}
-											class:visually-hidden={!published && condition === 'ready'}
-											>{serviceStatusLabel(service)}</span
-										>
-									</button>
-									<ServiceDestination
-										{identity}
-										serviceName={service.name}
-										{destination}
-										compact={true}
-										{service}
-									/>
-								</div>
-							{/each}
+										{project.checkoutLabel}
+									</span>
+								{/if}
+							</div>
 						</div>
-					{/if}
+
+						{#if !isCollapsed && project.services.length > 0}
+							<div
+								class="project-services"
+								role="group"
+								data-axm="Stack"
+								data-axm-attachment="fused"
+								aria-label="Services for {project.name}{project.checkoutLabel
+									? ` · ${project.checkoutLabel}`
+									: ''}"
+							>
+								{#each project.services as service (serviceIdentity(service))}
+									{@const identity = serviceIdentity(service)}
+									{@const displayName = serviceDisplayName(service, project.name)}
+									{@const destination = serviceDestination(service)}
+									{@const published = isPublishedService(service)}
+									{@const condition = serviceCondition(service)}
+									{@const mark = condition === 'problem' ? 'problem' : published ? 'app' : 'logs'}
+									{@const current =
+										project.path != null &&
+										selectedProject === project.path &&
+										selectedService === identity}
+
+									<div
+										id="service-{identity}"
+										class="rack-item"
+										data-testid="service-row"
+										data-service-key={identity}
+										class:current
+										class:published
+									>
+										<button
+											type="button"
+											class="item-content service-select"
+											data-rack-nav="service"
+											data-rack-key={identity}
+											aria-current={current ? 'true' : undefined}
+											title={published
+												? 'App-managed service'
+												: project.path
+													? `Show logs for ${displayName}`
+													: `Monitor ${service.name}`}
+											disabled={!project.path && published}
+											on:click={() => selectService(project, service)}
+										>
+											<span class="service-name"
+												><span
+													class="service-mark"
+													data-mark={mark}
+													data-condition={condition}
+													aria-hidden="true"
+													>{#if mark === 'problem'}<CircleAlert
+															size={14}
+														/>{:else if mark === 'app'}<AppWindow size={14} />{:else}<Terminal
+															size={14}
+														/>{/if}</span
+												><span class="service-label" title={service.name}>{displayName}</span></span
+											>
+											<span
+												class="service-state"
+												class:publication-state={published}
+												class:visually-hidden={!published && condition === 'ready'}
+												>{serviceStatusLabel(service)}</span
+											>
+										</button>
+										<ServiceDestination
+											{identity}
+											serviceName={service.name}
+											{destination}
+											compact={true}
+											{service}
+										/>
+									</div>
+								{/each}
+							</div>
+						{/if}
+					</div>
 				{/if}
 			{/each}
 		{/if}
@@ -576,7 +583,7 @@
 		display: block;
 		width: 100%;
 		height: 28px;
-		margin-top: 12px;
+		margin-top: 1.25rem;
 		padding: 0 8px;
 		border: 0;
 		background: none;
@@ -612,13 +619,20 @@
 		font-size: 0.6875rem;
 		color: #777782;
 	}
+	/* Spacing Algebra in the sidebar:
+	   - Section boundary: 1.25rem (`distinct` / section)
+	   - Project-to-project boundary: 0.75rem (`related`+)
+	   - Project title -> its own service rows: `fused` (2px) via Stack(fused)
+	   so every `>_ web` row visually belongs unambiguously to its own project. */
+	.rack-project-unit {
+		margin-top: 0.75rem;
+	}
+	.rack-section-header + .rack-project-unit {
+		margin-top: 0.25rem;
+	}
 	.rack-group-header {
-		margin-top: 8px;
 		padding: 0 8px;
 		border-radius: 5px;
-	}
-	.rack-section-header + .rack-group-header {
-		margin-top: 2px;
 	}
 	/* Focus is temporary and separate from the gutter's persistent selection. */
 	.rack-group-header:has(.group-title:focus-visible) {
@@ -639,7 +653,7 @@
 		gap: 8px;
 		width: 100%;
 		min-width: 0;
-		min-height: 28px;
+		min-height: 24px;
 		padding: 0;
 		border: 0;
 		background: none;
@@ -647,7 +661,7 @@
 		font: inherit;
 		font-size: 0.8125rem;
 		font-weight: 550;
-		line-height: 20px;
+		line-height: 1.35;
 		text-align: left;
 		cursor: pointer;
 	}
@@ -705,7 +719,7 @@
 		grid-template-columns: minmax(0, 1fr) auto;
 		gap: 8px;
 		align-items: center;
-		min-height: 28px;
+		min-height: 24px;
 		padding: 0 4px 0 8px;
 		border-radius: 5px;
 	}
