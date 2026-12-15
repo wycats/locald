@@ -944,7 +944,7 @@ impl ProcessManager {
             "project identity changed while preparing configuration"
         );
         let (catalog_base, candidate, lifecycle_publication_guard) = loop {
-            let current_catalog = self.publication.registry().lock().await.clone();
+            let current_catalog = self.publication.snapshot_catalog().await;
             let original = catalog_base.clone();
             let prepared_candidate = candidate.clone();
             let current = current_catalog.clone();
@@ -995,7 +995,7 @@ impl ProcessManager {
                 .await?;
             self.ensure_accepting_lifecycle_requests()?;
             self.ensure_lifecycle_publication_available()?;
-            if *self.publication.registry().lock().await != current_catalog {
+            if !guard.catalog_matches(&current_catalog).await {
                 drop(guard);
                 continue;
             }

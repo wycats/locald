@@ -2,17 +2,21 @@ use crate::catalog_publication::{
     CatalogPublicationJournal, CatalogPublicationPhase, CatalogPublicationTransaction,
     host_set_for_catalog,
 };
-use crate::lifecycle_transaction::LifecycleJournal;
+use crate::lifecycle_transaction::{
+    LifecycleJournal, LifecycleRecoveryPreflight, LifecycleTransaction, LifecycleTransactionPhase,
+};
 use crate::publication::PublisherAuthority;
 use anyhow::{Context, Result};
 use locald_core::registry::Registry;
-use locald_core::{CatalogError, DomainIndex, DomainName, SharedDomainIndex};
+use locald_core::{CatalogError, DomainIndex, DomainName, ProjectInstanceId, SharedDomainIndex};
 use locald_hosts::HostSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use tokio::sync::{Mutex, MutexGuard};
+use uuid::Uuid;
 
 #[cfg(test)]
 use super::test_hooks::{HookPoint, TestHooks};
@@ -148,6 +152,71 @@ pub(super) struct PublicationGuard<'a> {
     store: &'a PublicationStore,
 }
 
+/// Narrow handle that owns lifecycle journal phase advancement and recovery
+/// fencing for a single active transaction under a [`PublicationGuard`].
+pub(super) struct LifecycleJournalHandle<'a> {
+    store: &'a PublicationStore,
+    id: Uuid,
+    phase: LifecycleTransactionPhase,
+    clear_fence_on_complete: bool,
+}
+
+impl LifecycleJournalHandle<'_> {
+    #[must_use]
+    pub(super) const fn phase(&self) -> LifecycleTransactionPhase {
+        self.phase
+    }
+
+    pub(super) async fn mark_catalog_published(&mut self) -> Result<()> {
+        self.store
+            .lifecycle_journal
+            .advance(
+                self.id,
+                LifecycleTransactionPhase::Prepared,
+                LifecycleTransactionPhase::CatalogPublished,
+            )
+            .await?;
+        self.phase = LifecycleTransactionPhase::CatalogPublished;
+        Ok(())
+    }
+
+    pub(super) async fn mark_availability_published(&mut self) -> Result<()> {
+        self.store
+            .lifecycle_journal
+            .advance(
+                self.id,
+                LifecycleTransactionPhase::CatalogPublished,
+                LifecycleTransactionPhase::AvailabilityPublished,
+            )
+            .await?;
+        self.phase = LifecycleTransactionPhase::AvailabilityPublished;
+        Ok(())
+    }
+
+    pub(super) async fn finish(mut self) -> Result<()> {
+        if self.phase == LifecycleTransactionPhase::AvailabilityPublished {
+            self.store
+                .lifecycle_journal
+                .advance(
+                    self.id,
+                    LifecycleTransactionPhase::AvailabilityPublished,
+                    LifecycleTransactionPhase::Complete,
+                )
+                .await?;
+            self.phase = LifecycleTransactionPhase::Complete;
+        }
+        if self.phase == LifecycleTransactionPhase::Complete {
+            self.store.lifecycle_journal.clear(self.id).await?;
+        }
+        if self.clear_fence_on_complete {
+            self.store
+                .lifecycle_recovery_required
+                .store(false, AtomicOrdering::Release);
+        }
+        Ok(())
+    }
+}
+
 impl PublicationStore {
     pub(super) fn new(
         registry: Arc<Mutex<Registry>>,
@@ -198,9 +267,35 @@ impl PublicationStore {
         &self.domain_index
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(super) fn lifecycle_journal(&self) -> &LifecycleJournal {
         &self.lifecycle_journal
+    }
+
+    pub(super) async fn preflight_lifecycle_journal(&self) -> Result<LifecycleRecoveryPreflight> {
+        self.lifecycle_journal.preflight().await.map_err(Into::into)
+    }
+
+    /// Capture an owned snapshot of the current authoritative catalog for
+    /// optimistic preparation outside the publication lock.
+    pub(super) async fn snapshot_catalog(&self) -> Registry {
+        self.registry.lock().await.clone()
+    }
+
+    /// Run a startup/recovery scope with `lifecycle_recovery_required` fenced
+    /// to `true` for the duration of `op`, clearing it only when `op` succeeds.
+    pub(super) async fn with_lifecycle_recovery_fence<F, Fut>(&self, op: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.lifecycle_recovery_required
+            .store(true, AtomicOrdering::Release);
+        let result = op().await;
+        self.lifecycle_recovery_required
+            .store(result.is_err(), AtomicOrdering::Release);
+        result
     }
 
     #[cfg(test)]
@@ -268,6 +363,7 @@ impl PublicationStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn set_lifecycle_recovery_required(&self, required: bool) {
         self.lifecycle_recovery_required
             .store(required, AtomicOrdering::Release);
@@ -349,6 +445,71 @@ impl PublicationStore {
 }
 
 impl PublicationGuard<'_> {
+    /// Return `true` when the authoritative catalog still equals `expected`
+    /// under this publication lock.
+    pub(super) async fn catalog_matches(&self, expected: &Registry) -> bool {
+        *self.store.registry.lock().await == *expected
+    }
+
+    /// Return the authoritative catalog snapshot under this publication lock
+    /// after verifying that its instance membership matches `expected_instances`
+    /// and every catalog path is covered by `covered_paths`.
+    pub(super) async fn revalidate_catalog_coverage(
+        &self,
+        expected_instances: &[ProjectInstanceId],
+        covered_paths: &BTreeSet<PathBuf>,
+        catalog_paths: fn(&Registry) -> HashSet<PathBuf>,
+    ) -> Result<Registry> {
+        let current = self.store.registry.lock().await.clone();
+        anyhow::ensure!(
+            current
+                .instances
+                .keys()
+                .copied()
+                .eq(expected_instances.iter().copied()),
+            "project catalog changed while cleanup was waiting for lifecycle ownership; retry cleanup"
+        );
+        anyhow::ensure!(
+            catalog_paths(&current)
+                .into_iter()
+                .all(|path| covered_paths.contains(&path)),
+            "project paths changed while cleanup was waiting for lifecycle ownership; retry cleanup"
+        );
+        Ok(current)
+    }
+
+    /// Create a durable lifecycle transaction journal entry and arm the
+    /// recovery fence before returning a handle that owns phase advancement.
+    pub(super) async fn begin_lifecycle_transaction<'a>(
+        &'a self,
+        transaction: &LifecycleTransaction,
+    ) -> Result<LifecycleJournalHandle<'a>> {
+        self.store
+            .lifecycle_recovery_required
+            .store(true, AtomicOrdering::Release);
+        self.store.lifecycle_journal.create(transaction).await?;
+        Ok(LifecycleJournalHandle {
+            store: self.store,
+            id: transaction.id(),
+            phase: transaction.phase(),
+            clear_fence_on_complete: true,
+        })
+    }
+
+    /// Attach a phase-advancement handle to an already-journaled transaction
+    /// during startup recovery replay (caller owns the outer recovery fence).
+    pub(super) fn resume_lifecycle_transaction<'a>(
+        &'a self,
+        transaction: &LifecycleTransaction,
+    ) -> LifecycleJournalHandle<'a> {
+        LifecycleJournalHandle {
+            store: self.store,
+            id: transaction.id(),
+            phase: transaction.phase(),
+            clear_fence_on_complete: false,
+        }
+    }
+
     pub(super) async fn publish_catalog_transition(
         &self,
         catalog_base: Registry,
@@ -1238,5 +1399,37 @@ mod tests {
                 Ok(())
             })?;
         });
+    }
+
+    #[tokio::test]
+    async fn snapshot_revalidation_and_recovery_fence_preserve_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog_path = dir.path().join("catalog.json");
+        let base = Registry::with_path(catalog_path);
+        let shared_registry = Arc::new(Mutex::new(base.clone()));
+        let (store, _authority) = PublicationStore::new(shared_registry, dir.path()).unwrap();
+
+        let snap = store.snapshot_catalog().await;
+        let guard = store.lock().await;
+        assert!(guard.catalog_matches(&snap).await);
+        let revalidated = guard
+            .revalidate_catalog_coverage(&[], &BTreeSet::new(), |_| HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(revalidated, snap);
+        drop(guard);
+
+        // Failed recovery keeps the fence armed; succeeding clears it.
+        let err = store
+            .with_lifecycle_recovery_fence(|| async { anyhow::bail!("simulated failure") })
+            .await;
+        assert!(err.is_err());
+        assert!(store.is_lifecycle_recovery_required());
+
+        store
+            .with_lifecycle_recovery_fence(|| async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!store.is_lifecycle_recovery_required());
     }
 }
