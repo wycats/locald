@@ -267,17 +267,12 @@ fn offer_first_run_setup() -> CliResult<bool> {
     // Only offer interactive setup if stdin is a TTY
     if !std::io::stdin().is_terminal() {
         eprintln!("{} locald-shim is not installed.", style::CROSS);
-        eprintln!();
+        eprintln!("This is a machine setup problem; project code is not involved.");
         if locald_utils::shim::is_polkit_available() {
-            eprintln!("Run: locald admin setup  (will use polkit GUI auth dialog)");
+            eprintln!("fix (needs an administrator): pkexec locald admin setup");
         } else {
-            eprintln!("Run: locald admin setup");
+            eprintln!("fix (needs an administrator): sudo locald admin setup");
         }
-        eprintln!();
-        eprintln!("Or use the install script:");
-        eprintln!(
-            "  curl -fsSL https://raw.githubusercontent.com/wycats/locald/main/install.sh | sh"
-        );
         return Err(CliError::expected(
             "locald privileged setup did not complete",
         ));

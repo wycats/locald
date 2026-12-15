@@ -192,8 +192,11 @@ pub enum Commands {
         #[arg(long, short)]
         verbose: bool,
         /// Follow this project's logs after it becomes ready
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         follow: bool,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Open the dashboard in the default browser
     Dashboard,
@@ -227,10 +230,10 @@ pub enum Commands {
         /// Path to the project (defaults to the current directory)
         path: Option<std::path::PathBuf>,
     },
-    /// Restart a running service
+    /// Restart the current project, or a single named service
     Restart {
-        /// Name of the service to restart
-        name: String,
+        /// Name of the service to restart (omit to restart the current project)
+        name: Option<String>,
 
         /// Machine-readable JSON output
         #[arg(long)]
@@ -243,6 +246,9 @@ pub enum Commands {
         /// Show all known projects instead of the current project
         #[arg(long, conflicts_with = "path")]
         all: bool,
+        /// Do not start the daemon if it is not already running
+        #[arg(long)]
+        no_start: bool,
         /// Machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -254,6 +260,15 @@ pub enum Commands {
         /// Follow log output
         #[arg(short, long)]
         follow: bool,
+        /// Show at most the last N log lines (snapshot mode)
+        #[arg(long, short = 'n', conflicts_with = "follow")]
+        lines: Option<usize>,
+        /// Do not start the daemon if it is not already running
+        #[arg(long)]
+        no_start: bool,
+        /// Machine-readable JSON output (one array in snapshot mode, NDJSON when following)
+        #[arg(long)]
+        json: bool,
     },
     /// Administrative commands
     Admin {

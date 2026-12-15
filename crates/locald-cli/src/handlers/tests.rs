@@ -469,3 +469,23 @@ fn hosts_sync_identifies_the_non_root_invoking_user() {
     assert!(invoking_user_uid(Some("root")).is_err());
     assert!(invoking_user_uid(Some("0")).is_err());
 }
+
+#[test]
+fn classify_up_error_separates_machine_from_project_failures() {
+    let helper_err = CliError::message(
+        "locald's privileged installation is not ready. Run `sudo locald admin setup`.",
+    );
+    assert_eq!(
+        super::project::classify_up_error(&helper_err),
+        (
+            super::project::UpFailureClass::Machine,
+            Some("sudo locald admin setup")
+        )
+    );
+
+    let app_err = CliError::message("service `web` exited with code 1 before becoming healthy");
+    assert_eq!(
+        super::project::classify_up_error(&app_err),
+        (super::project::UpFailureClass::Project, Some("locald logs"))
+    );
+}

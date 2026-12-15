@@ -143,8 +143,9 @@ pub fn run(cli: Cli) -> CliResult<()> {
             path,
             verbose,
             follow,
+            json,
         } => {
-            project::handle_up(path.as_deref(), *verbose, *follow)?;
+            project::handle_up(path.as_deref(), *verbose, *follow, *json)?;
         }
         Commands::Stop { name, json } => {
             project::handle_stop(name.as_deref(), *json)?;
@@ -156,13 +157,24 @@ pub fn run(cli: Cli) -> CliResult<()> {
             project::handle_set_always_on(path.as_deref(), false)?;
         }
         Commands::Restart { name, json } => {
-            project::handle_restart(name, *json)?;
+            project::handle_restart(name.as_deref(), *json)?;
         }
-        Commands::Status { path, all, json } => {
-            project::handle_status(path.as_deref(), *all, *json)?;
+        Commands::Status {
+            path,
+            all,
+            no_start,
+            json,
+        } => {
+            project::handle_status(path.as_deref(), *all, *no_start, *json)?;
         }
-        Commands::Logs { service, follow } => {
-            project::handle_logs(service.as_deref(), *follow)?;
+        Commands::Logs {
+            service,
+            follow,
+            lines,
+            no_start,
+            json,
+        } => {
+            project::handle_logs(service.as_deref(), *follow, *lines, *no_start, *json)?;
         }
         Commands::Admin { command } => {
             admin::handle_admin(command)?;

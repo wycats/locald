@@ -143,13 +143,54 @@ pub(super) fn handle_service(command: &ServiceCommands) -> CliResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum UpFailureClass {
+    Project,
+    Machine,
+    NoProject,
+}
+
+#[derive(Debug, Serialize)]
+struct UpJsonError {
+    outcome: &'static str,
+    class: UpFailureClass,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+pub(super) fn classify_up_error(error: &CliError) -> (UpFailureClass, Option<&'static str>) {
+    let text = error.to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("sudo locald admin setup")
+        || lower.contains("privileged")
+        || lower.contains("helper")
+        || lower.contains("installation is not ready")
+        || lower.contains("root ca")
+        || lower.contains("trust store")
+        || matches!(
+            error,
+            CliError::Daemon(
+                DaemonError::NotRunning { .. } | DaemonError::ConnectionRefused { .. }
+            )
+        )
+    {
+        (UpFailureClass::Machine, Some("sudo locald admin setup"))
+    } else {
+        (UpFailureClass::Project, Some("locald logs"))
+    }
+}
+
 pub(super) fn handle_up(
     path: Option<&std::path::Path>,
     verbose: bool,
     follow: bool,
+    json: bool,
 ) -> CliResult<()> {
+    let interactive_tty = !json && std::io::stdout().is_terminal();
     let config = global_config::load();
-    let update_rx = if config.updates.auto_check {
+    let update_rx = if interactive_tty && config.updates.auto_check {
         let (tx, rx) = std::sync::mpsc::channel();
         update_check::spawn_update_check(move |result| {
             let _ = tx.send(result);
@@ -182,10 +223,11 @@ pub(super) fn handle_up(
             if running_version == current_version {
                 false
             } else {
-                println!(
-                    "Version mismatch (running: {}, current: {}). Restarting...",
-                    running_version, current_version
-                );
+                if !json {
+                    eprintln!(
+                        "Version mismatch (running: {running_version}, current: {current_version}). Restarting..."
+                    );
+                }
                 true
             }
         }
@@ -203,14 +245,29 @@ pub(super) fn handle_up(
         Ok(IpcResponse::Pong)
     );
 
-    if running {
+    if interactive_tty {
         cliclack::intro("locald up")?;
-    } else {
-        cliclack::intro("locald up")?;
-        let s = cliclack::spinner();
-        s.start("Starting locald server...");
-        utils::ensure_daemon_running()?;
-        s.stop("locald server started");
+        if !running {
+            let s = cliclack::spinner();
+            s.start("Starting locald server...");
+            utils::ensure_daemon_running()?;
+            s.stop("locald server started");
+        }
+    } else if !running {
+        if let Err(err) = utils::ensure_daemon_running() {
+            if json {
+                let (class, next) = classify_up_error(&err);
+                let payload = UpJsonError {
+                    outcome: "error",
+                    class,
+                    message: err.to_string(),
+                    next: next.map(str::to_owned),
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                std::process::exit(1);
+            }
+            return Err(err);
+        }
     }
 
     // Resolve path and check for config
@@ -222,6 +279,17 @@ pub(super) fn handle_up(
 
     // If no path was explicitly provided and no config exists, we are done.
     if path.is_none() && !config_exists {
+        if json {
+            let payload = UpJsonError {
+                outcome: "no_project",
+                class: UpFailureClass::NoProject,
+                message: "No locald.toml or Procfile found in current directory or its parents."
+                    .to_owned(),
+                next: Some("locald init".to_owned()),
+            };
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            std::process::exit(1);
+        }
         println!("{} Daemon is running.", style::CHECK);
         println!(
             "No locald.toml or Procfile found in current directory. Run `locald init` to create one."
@@ -230,11 +298,11 @@ pub(super) fn handle_up(
         return Ok(());
     }
 
-    let (_, ensure_request) = prepare_up_ensure(&target_path, verbose)?;
+    let (_, ensure_request) = prepare_up_ensure(&target_path, verbose && !json)?;
 
     let mut attempts = 0;
     let ensured = loop {
-        let response = if verbose {
+        let response = if verbose && !json {
             client::stream_project_ensure(&ensure_request)
         } else {
             client::send_request(&ensure_request)
@@ -244,10 +312,26 @@ pub(super) fn handle_up(
                 break result;
             }
             Ok(IpcResponse::ProjectEnsureSuperseded(result)) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                    std::process::exit(1);
+                }
                 return Err(project_superseded_error(&result));
             }
             Ok(IpcResponse::Error(error)) => {
-                return Err(project_readiness_error(error.to_string()));
+                let cli_err = project_readiness_error(error.to_string());
+                if json {
+                    let (class, next) = classify_up_error(&cli_err);
+                    let payload = UpJsonError {
+                        outcome: "error",
+                        class,
+                        message: error.to_string(),
+                        next: next.map(str::to_owned),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    std::process::exit(1);
+                }
+                return Err(cli_err);
             }
             Ok(response) => {
                 return Err(client::unexpected_response(response));
@@ -255,16 +339,43 @@ pub(super) fn handle_up(
             Err(error) => {
                 if daemon_startup_is_pending(&error) {
                     if attempts > 50 {
+                        if json {
+                            let (class, next) = classify_up_error(&error);
+                            let payload = UpJsonError {
+                                outcome: "error",
+                                class,
+                                message: error.to_string(),
+                                next: next.map(str::to_owned),
+                            };
+                            println!("{}", serde_json::to_string_pretty(&payload)?);
+                            std::process::exit(1);
+                        }
                         return Err(error);
                     }
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 } else {
+                    if json {
+                        let (class, next) = classify_up_error(&error);
+                        let payload = UpJsonError {
+                            outcome: "error",
+                            class,
+                            message: error.to_string(),
+                            next: next.map(str::to_owned),
+                        };
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                        std::process::exit(1);
+                    }
                     return Err(error);
                 }
             }
         }
     };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&ensured)?);
+        return Ok(());
+    }
 
     print_ensure_result(&ensured, verbose)?;
     report_update(&update_rx);
@@ -383,7 +494,33 @@ pub(super) fn handle_set_always_on(path: Option<&std::path::Path>, enabled: bool
     Ok(())
 }
 
-pub(super) fn handle_restart(name: &str, json: bool) -> CliResult<()> {
+pub(super) fn handle_restart(name: Option<&str>, json: bool) -> CliResult<()> {
+    let Some(name) = name else {
+        let current_dir = std::env::current_dir()?;
+        let locator = resolve_ambient_project_target(None, &current_dir);
+        let project_path = resolve_project_locator(&locator)?;
+        utils::ensure_daemon_running()?;
+        client::send_ok(
+            &IpcRequest::ProjectRestart {
+                project_path: project_path.clone(),
+            },
+            Some("Failed to restart project"),
+        )?;
+        if json {
+            let response = JsonProjectAction {
+                status: "restarted".to_owned(),
+            };
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        } else {
+            println!(
+                "{} Restarted project {}",
+                style::CHECK,
+                project_path.display()
+            );
+        }
+        return Ok(());
+    };
+
     let project_path = resolve_service_project_path(name)?;
     client::send_ok(
         &IpcRequest::Restart {
@@ -409,9 +546,12 @@ pub(super) fn handle_restart(name: &str, json: bool) -> CliResult<()> {
 pub(super) fn handle_status(
     path: Option<&std::path::Path>,
     all: bool,
+    no_start: bool,
     json: bool,
 ) -> CliResult<()> {
-    utils::ensure_daemon_running()?;
+    if !no_start {
+        utils::ensure_daemon_running()?;
+    }
     if !json && std::io::stderr().is_terminal() {
         warn_if_daemon_identity_mismatch();
     }
@@ -451,8 +591,16 @@ pub(super) fn handle_status(
     Ok(())
 }
 
-pub(super) fn handle_logs(service: Option<&str>, follow: bool) -> CliResult<()> {
-    utils::ensure_daemon_running()?;
+pub(super) fn handle_logs(
+    service: Option<&str>,
+    follow: bool,
+    lines: Option<usize>,
+    no_start: bool,
+    json: bool,
+) -> CliResult<()> {
+    if !no_start {
+        utils::ensure_daemon_running()?;
+    }
     let current_dir = std::env::current_dir()?;
     let (service_name, project_path) = if let Some(draft) = try_cmd::current_draft()? {
         (
@@ -469,7 +617,7 @@ pub(super) fn handle_logs(service: Option<&str>, follow: bool) -> CliResult<()> 
         resolve_logs_context(service, &current_dir)?
     };
 
-    client::stream_logs(service_name, project_path, follow)?;
+    client::stream_logs_with_options(service_name, project_path, follow, lines, json)?;
     Ok(())
 }
 
