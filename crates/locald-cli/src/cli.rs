@@ -280,6 +280,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: TrayCommands,
     },
+    /// Install and manage coding-agent skills and project guidance
+    Ai {
+        #[command(subcommand)]
+        command: AiCommands,
+    },
     /// Debugging tools
     Debug {
         #[command(subcommand)]
@@ -739,6 +744,42 @@ pub enum TrayCommands {
     Status,
     /// Restart the menu bar agent
     Restart,
+}
+
+#[derive(Subcommand)]
+pub enum AiCommands {
+    /// Install locald skills for coding-agent hosts at user level (default: all detected hosts)
+    Install {
+        /// Target host(s) (repeatable; defaults to all detected hosts)
+        #[arg(long = "host", value_enum)]
+        hosts: Vec<crate::ai::AiHost>,
+        /// Show what would be installed without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Add or update the marked locald guidance block in a repository's AGENTS.md (opt-in)
+    Setup {
+        /// Path to the project directory (defaults to nearest project root or current directory)
+        path: Option<std::path::PathBuf>,
+        /// Show what would be updated without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show which coding-agent hosts have locald skills installed
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove installed user-level locald skills
+    Remove {
+        /// Target host(s) (repeatable; defaults to all hosts)
+        #[arg(long = "host", value_enum)]
+        hosts: Vec<crate::ai::AiHost>,
+        /// Show what would be removed without deleting files
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
