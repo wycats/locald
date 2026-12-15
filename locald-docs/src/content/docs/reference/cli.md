@@ -30,7 +30,7 @@ One quoted argument is shell source; multiple arguments are literal executable
 arguments. Use the quoted form when the command needs `$PORT` expansion.
 Returns after readiness. Locald already manages the project. **Draft setup**
 means its setup is stored by locald and hasn’t been saved to `locald.toml` yet.
-**Keep available** starts On, keeping the project available across terminal closure and locald
+**Always On** starts On, keeping the project available across terminal closure and locald
 restarts until explicit Pause.
 
 Once the service is Ready, it uses the same supervision and recovery before
@@ -67,7 +67,7 @@ If a step fails, the UI will persist the error details for debugging.
 
 ### `locald stop`
 
-Without a service name, pause the current project, including a project with a draft setup. Pause persists across locald restart and overrides Keep available. A named service stop remains a service-level operation.
+Without a service name, pause the current project, including a project with a draft setup. Pause persists across locald restart and overrides Always On. A named service stop remains a service-level operation.
 
 ### `locald server shutdown`
 

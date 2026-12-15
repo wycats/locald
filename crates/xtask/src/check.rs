@@ -123,12 +123,40 @@ fn run_docs(sh: &Shell) -> Result<()> {
         &repo_root.join("locald-docs"),
         "locald-docs",
     )?;
+    let docs_dist = repo_root.join("locald-docs/dist");
+
     cmd!(sh, "pnpm --filter locald-docs build")
         .env("LOCALD_DOCS_CHANNEL", "stable")
         .run()?;
+    verify_docs_channel_output(&docs_dist, "stable")?;
+
     cmd!(sh, "pnpm --filter locald-docs build")
         .env("LOCALD_DOCS_CHANNEL", "nightly")
         .run()?;
+    verify_docs_channel_output(&docs_dist, "nightly")?;
+    Ok(())
+}
+
+fn verify_docs_channel_output(docs_dist: &Path, channel: &str) -> Result<()> {
+    match channel {
+        "stable" => {
+            anyhow::ensure!(
+                !docs_dist.join("experimental").exists(),
+                "stable docs build must not emit dist/experimental"
+            );
+            anyhow::ensure!(
+                !docs_dist.join("reference/builds").exists(),
+                "stable docs build must not emit feature-gated dist/reference/builds"
+            );
+        }
+        "nightly" => {
+            anyhow::ensure!(
+                docs_dist.join("experimental/builds/index.html").is_file(),
+                "nightly docs build must emit dist/experimental/builds/index.html"
+            );
+        }
+        other => anyhow::bail!("unknown docs channel `{other}`"),
+    }
     Ok(())
 }
 
@@ -836,6 +864,25 @@ mod tests {
             root
         };
         assert!(!root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_docs_channel_output_enforces_stable_and_nightly_contracts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dist = tmp.path();
+
+        // Clean stable output passes.
+        verify_docs_channel_output(dist, "stable")?;
+        // Missing nightly experimental page fails.
+        assert!(verify_docs_channel_output(dist, "nightly").is_err());
+
+        // Adding experimental/builds satisfies nightly and fails stable.
+        std::fs::create_dir_all(dist.join("experimental/builds"))?;
+        std::fs::write(dist.join("experimental/builds/index.html"), "<html></html>")?;
+        verify_docs_channel_output(dist, "nightly")?;
+        assert!(verify_docs_channel_output(dist, "stable").is_err());
+
         Ok(())
     }
 }
