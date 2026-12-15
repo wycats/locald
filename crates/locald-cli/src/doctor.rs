@@ -395,21 +395,39 @@ fn render_human_plain(
     let failing: Vec<_> = report
         .problems
         .iter()
-        .filter(|problem| problem.status != Status::Pass)
+        .filter(|problem| problem.status == Status::Fail)
         .collect();
-    let passed_count = report.problems.len().saturating_sub(failing.len());
+    let passed_count = report
+        .problems
+        .iter()
+        .filter(|problem| problem.status == Status::Pass)
+        .count();
+    let skipped_count = report
+        .problems
+        .iter()
+        .filter(|problem| problem.status == Status::Skip)
+        .count();
 
     if failing.is_empty() {
-        if passed_count > 0 {
+        if passed_count > 0 && skipped_count > 0 {
+            println!(
+                "{} Ready ({passed_count} checks passed, {skipped_count} skipped).",
+                style::CHECK
+            );
+        } else if passed_count > 0 {
             println!("{} Ready ({passed_count} checks passed).", style::CHECK);
         } else {
             println!("{} All critical checks passed (core).", style::CHECK);
         }
         if verbose {
             for problem in &report.problems {
+                let status_label = match problem.status {
+                    Status::Pass => "PASS".green(),
+                    Status::Skip => "SKIP".yellow(),
+                    Status::Fail => "FAIL".red(),
+                };
                 println!(
-                    "- [{}] {} ({})",
-                    "PASS".green(),
+                    "- [{status_label}] {} ({})",
                     problem.summary,
                     problem.id.as_str().dim()
                 );
@@ -534,12 +552,23 @@ fn render_human_cliclack(
     let failing: Vec<_> = report
         .problems
         .iter()
-        .filter(|problem| problem.status != Status::Pass)
+        .filter(|problem| problem.status == Status::Fail)
         .collect();
-    let passed_count = report.problems.len().saturating_sub(failing.len());
+    let passed_count = report
+        .problems
+        .iter()
+        .filter(|problem| problem.status == Status::Pass)
+        .count();
+    let skipped_count = report
+        .problems
+        .iter()
+        .filter(|problem| problem.status == Status::Skip)
+        .count();
 
     if failing.is_empty() {
-        let summary = if passed_count > 0 {
+        let summary = if passed_count > 0 && skipped_count > 0 {
+            format!("Ready ({passed_count} checks passed, {skipped_count} skipped).")
+        } else if passed_count > 0 {
             format!("Ready ({passed_count} checks passed).")
         } else {
             "All critical checks passed (core).".to_owned()
@@ -548,7 +577,12 @@ fn render_human_cliclack(
         if verbose {
             let width = tty_wrap_width();
             for problem in &report.problems {
-                let headline = format!("[PASS] {}", problem.summary);
+                let status_label = match problem.status {
+                    Status::Pass => "PASS",
+                    Status::Skip => "SKIP",
+                    Status::Fail => "FAIL",
+                };
+                let headline = format!("[{status_label}] {}", problem.summary);
                 let _ = cliclack::log::info(wrap_for_tty(&headline, width).join("\n"));
                 let _ = cliclack::log::remark(format!("check: {}", problem.id));
                 if let Some(details) = &problem.details {
@@ -780,10 +814,11 @@ mod tests {
     }
 
     #[test]
-    fn failing_checks_exclude_passing_problems() {
+    fn failing_checks_exclude_passing_and_skipped_problems() {
         let report = sample_report(
             vec![
                 problem_with_remediation(Status::Pass, "ok-1", &[]),
+                problem_with_remediation(Status::Skip, "skipped-1", &[]),
                 problem_with_remediation(Status::Pass, "ok-2", &[]),
             ],
             vec![],
@@ -791,10 +826,21 @@ mod tests {
         let failing_count = report
             .problems
             .iter()
-            .filter(|problem| problem.status != Status::Pass)
+            .filter(|problem| problem.status == Status::Fail)
+            .count();
+        let passed_count = report
+            .problems
+            .iter()
+            .filter(|problem| problem.status == Status::Pass)
+            .count();
+        let skipped_count = report
+            .problems
+            .iter()
+            .filter(|problem| problem.status == Status::Skip)
             .count();
         assert_eq!(failing_count, 0);
-        assert_eq!(report.problems.len(), 2);
+        assert_eq!(passed_count, 2);
+        assert_eq!(skipped_count, 1);
     }
 
     #[test]

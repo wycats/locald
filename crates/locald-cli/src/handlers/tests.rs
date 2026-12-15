@@ -337,7 +337,7 @@ fn project_stop_json_requires_a_valid_config_before_mutation() {
     let config_path = directory.path().join("locald.toml");
     std::fs::write(&config_path, "[project\nmalformed").expect("write malformed stop JSON config");
 
-    let error = project_stop_json_actions(&config_path)
+    let error = project_stop_json_actions(directory.path())
         .expect_err("malformed config must fail before project stop is sent");
 
     assert!(error.to_string().contains("Failed to parse locald.toml"));
@@ -362,7 +362,7 @@ type = "published"
     )
     .expect("write mixed service config");
 
-    let mut actions = project_stop_json_actions(&config_path)
+    let mut actions = project_stop_json_actions(directory.path())
         .expect("describe project pause")
         .services;
     actions.sort_by(|left, right| left.service.cmp(&right.service));
@@ -372,6 +372,29 @@ type = "published"
     assert_eq!(actions[0].status, "stopped");
     assert_eq!(actions[1].service, "example:workbench");
     assert_eq!(actions[1].status, "route_paused");
+}
+
+#[test]
+fn project_stop_json_supports_procfile_only_projects() {
+    let directory = tempfile::tempdir().expect("create Procfile stop JSON directory");
+    let project_dir = directory.path().join("proc-app");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    std::fs::write(
+        project_dir.join("Procfile"),
+        "web: npm run dev\nworker: npm run worker\n",
+    )
+    .expect("write Procfile");
+
+    let mut actions = project_stop_json_actions(&project_dir)
+        .expect("describe Procfile project pause")
+        .services;
+    actions.sort_by(|left, right| left.service.cmp(&right.service));
+
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].service, "proc-app:web");
+    assert_eq!(actions[0].status, "stopped");
+    assert_eq!(actions[1].service, "proc-app:worker");
+    assert_eq!(actions[1].status, "stopped");
 }
 
 #[cfg(target_os = "macos")]

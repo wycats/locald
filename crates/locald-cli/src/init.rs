@@ -17,28 +17,41 @@ pub fn import_procfile(project_dir: &std::path::Path) -> Result<Option<LocaldCon
     Ok(Some(config))
 }
 
-pub fn run() -> Result<()> {
+pub fn run(name: Option<&str>, yes: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
+    run_in(&cwd, name, yes)
+}
+
+pub fn run_in(cwd: &std::path::Path, name: Option<&str>, yes: bool) -> Result<()> {
     let config_path = cwd.join("locald.toml");
 
     if config_path.exists() {
-        println!("locald.toml already exists in this directory.");
-        if !Confirm::new()
-            .with_prompt("Do you want to overwrite it?")
-            .interact()?
-        {
-            return Ok(());
+        if !yes {
+            println!("locald.toml already exists in this directory.");
+            if !Confirm::new()
+                .with_prompt("Do you want to overwrite it?")
+                .interact()?
+            {
+                return Ok(());
+            }
         }
     }
 
-    if let Some(imported) = import_procfile(&cwd)? {
+    if let Some(mut imported) = import_procfile(cwd)? {
+        if let Some(explicit_name) = name {
+            explicit_name.clone_into(&mut imported.project.name);
+        }
         let count = imported.services.len();
-        println!("Found a Procfile with {count} service(s).");
-        if Confirm::new()
-            .with_prompt("Import services from Procfile into locald.toml?")
-            .default(true)
-            .interact()?
-        {
+        let should_import = if yes {
+            true
+        } else {
+            println!("Found a Procfile with {count} service(s).");
+            Confirm::new()
+                .with_prompt("Import services from Procfile into locald.toml?")
+                .default(true)
+                .interact()?
+        };
+        if should_import {
             let toml_string = toml::to_string_pretty(&imported)?;
             std::fs::write(&config_path, toml_string)?;
             println!(
@@ -50,12 +63,32 @@ pub fn run() -> Result<()> {
         }
     }
 
-    println!("Initializing new locald project...");
+    let default_name = name.unwrap_or_else(|| {
+        cwd.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("my-project")
+    });
 
-    let default_name = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("my-project");
+    if yes {
+        let config = LocaldConfig {
+            project: ProjectConfig {
+                name: default_name.to_owned(),
+                domain: Some(format!("{default_name}.localhost")),
+                workspace: None,
+                constellation: None,
+            },
+            plugins: std::collections::HashMap::new(),
+            services: HashMap::new(),
+            worktrees: None,
+        };
+        let toml_string = toml::to_string_pretty(&config)?;
+        std::fs::write(&config_path, toml_string)?;
+        println!("Successfully created locald.toml!");
+        println!("Run `locald up` to launch your project.");
+        return Ok(());
+    }
+
+    println!("Initializing new locald project...");
 
     let project_name: String = Input::new()
         .with_prompt("Project Name")
@@ -181,5 +214,19 @@ mod tests {
         let encoded = toml::to_string_pretty(&imported).expect("serialize imported locald.toml");
         assert!(encoded.contains("npm run dev"));
         assert!(encoded.contains("npm run worker"));
+    }
+
+    #[test]
+    fn run_in_with_yes_imports_procfile_non_interactively_and_honors_name() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let project_dir = dir.path().join("my-app");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+        std::fs::write(project_dir.join("Procfile"), "web: npm run dev\n").expect("write Procfile");
+
+        run_in(&project_dir, Some("custom-name"), true).expect("non-interactive init");
+        let content =
+            std::fs::read_to_string(project_dir.join("locald.toml")).expect("read locald.toml");
+        assert!(content.contains("name = \"custom-name\""));
+        assert!(content.contains("npm run dev"));
     }
 }

@@ -99,7 +99,11 @@ fn ensure_frontend_artifacts(
 ) {
     let channel_marker = dist.join(".locald-docs-channel");
     let channel_mismatch = docs_channel.is_some_and(|expected| {
-        fs::read_to_string(&channel_marker).map_or(true, |actual| actual.trim() != expected)
+        // Treat a pre-built dist without a marker as `stable` so CI caches
+        // populated before marker-writing don't trigger a pnpm rebuild on
+        // Rust-only runs where Node/pnpm aren't installed.
+        fs::read_to_string(&channel_marker)
+            .map_or_else(|_| expected != "stable", |actual| actual.trim() != expected)
     });
     let needs_build = !dist.exists() || channel_mismatch || is_dist_stale(root, dist, src);
     if needs_build && let Err(e) = run_pnpm_build(root, name, docs_channel) {
