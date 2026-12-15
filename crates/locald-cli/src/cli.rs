@@ -265,11 +265,6 @@ pub enum Commands {
         #[command(subcommand)]
         command: TrayCommands,
     },
-    /// AI integration commands
-    Ai {
-        #[command(subcommand)]
-        command: AiCommands,
-    },
     /// Debugging tools
     Debug {
         #[command(subcommand)]
@@ -279,6 +274,12 @@ pub enum Commands {
     Config {
         #[command(subcommand)]
         command: ConfigCommands,
+    },
+    /// Report compiled build channel, feature capabilities, and schema digest
+    Capabilities {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Registry management commands
     Registry {
@@ -528,6 +529,16 @@ pub enum ConfigCommands {
         #[arg(long)]
         provenance: bool,
     },
+    /// Print the channel-accurate JSON Schema for locald.toml (offline)
+    Schema,
+    /// Validate a project's effective configuration without starting services (offline)
+    Check {
+        /// Path to the project directory (defaults to nearest project root or current directory)
+        path: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -713,14 +724,6 @@ pub enum TrayCommands {
     Status,
     /// Restart the menu bar agent
     Restart,
-}
-
-#[derive(Subcommand)]
-pub enum AiCommands {
-    /// Get the JSON schema for locald.toml
-    Schema,
-    /// Get the current system context (running services, etc.)
-    Context,
 }
 
 #[derive(Subcommand)]

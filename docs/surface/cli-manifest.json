@@ -460,7 +460,47 @@
         ]
       },
       {
-        "name": "ai",
+        "name": "capabilities",
+        "aliases": [],
+        "hidden": false,
+        "args": [
+          {
+            "long": "help",
+            "short": "h",
+            "aliases": [],
+            "global": false,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "json",
+            "short": null,
+            "aliases": [],
+            "global": false,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "sandbox",
+            "short": null,
+            "aliases": [],
+            "global": true,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "sandbox-no-host-suspend",
+            "short": null,
+            "aliases": [],
+            "global": true,
+            "hidden": false,
+            "positional": false
+          }
+        ],
+        "subcommands": []
+      },
+      {
+        "name": "config",
         "aliases": [],
         "hidden": false,
         "args": [
@@ -491,13 +531,21 @@
         ],
         "subcommands": [
           {
-            "name": "context",
+            "name": "check",
             "aliases": [],
             "hidden": false,
             "args": [
               {
                 "long": "help",
                 "short": "h",
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "json",
+                "short": null,
                 "aliases": [],
                 "global": false,
                 "hidden": false,
@@ -518,6 +566,14 @@
                 "global": true,
                 "hidden": false,
                 "positional": false
+              },
+              {
+                "long": null,
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": true
               }
             ],
             "subcommands": []
@@ -529,7 +585,7 @@
             "args": [],
             "subcommands": [
               {
-                "name": "context",
+                "name": "check",
                 "aliases": [],
                 "hidden": false,
                 "args": [],
@@ -544,6 +600,13 @@
               },
               {
                 "name": "schema",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "show",
                 "aliases": [],
                 "hidden": false,
                 "args": [],
@@ -582,61 +645,6 @@
               }
             ],
             "subcommands": []
-          }
-        ]
-      },
-      {
-        "name": "config",
-        "aliases": [],
-        "hidden": false,
-        "args": [
-          {
-            "long": "help",
-            "short": "h",
-            "aliases": [],
-            "global": false,
-            "hidden": false,
-            "positional": false
-          },
-          {
-            "long": "sandbox",
-            "short": null,
-            "aliases": [],
-            "global": true,
-            "hidden": false,
-            "positional": false
-          },
-          {
-            "long": "sandbox-no-host-suspend",
-            "short": null,
-            "aliases": [],
-            "global": true,
-            "hidden": false,
-            "positional": false
-          }
-        ],
-        "subcommands": [
-          {
-            "name": "help",
-            "aliases": [],
-            "hidden": false,
-            "args": [],
-            "subcommands": [
-              {
-                "name": "help",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              },
-              {
-                "name": "show",
-                "aliases": [],
-                "hidden": false,
-                "args": [],
-                "subcommands": []
-              }
-            ]
           },
           {
             "name": "show",
@@ -1014,13 +1022,20 @@
             ]
           },
           {
-            "name": "ai",
+            "name": "capabilities",
+            "aliases": [],
+            "hidden": false,
+            "args": [],
+            "subcommands": []
+          },
+          {
+            "name": "config",
             "aliases": [],
             "hidden": false,
             "args": [],
             "subcommands": [
               {
-                "name": "context",
+                "name": "check",
                 "aliases": [],
                 "hidden": false,
                 "args": [],
@@ -1032,15 +1047,7 @@
                 "hidden": false,
                 "args": [],
                 "subcommands": []
-              }
-            ]
-          },
-          {
-            "name": "config",
-            "aliases": [],
-            "hidden": false,
-            "args": [],
-            "subcommands": [
+              },
               {
                 "name": "show",
                 "aliases": [],

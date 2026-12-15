@@ -32,6 +32,9 @@
 //! assert_eq!(parsed.project.name, "my-app");
 //! assert!(parsed.services.contains_key("web"));
 //! ```
+pub mod capabilities;
+pub use capabilities::CompiledCapabilities;
+
 pub mod global;
 pub use global::GlobalConfig;
 
@@ -199,7 +202,7 @@ impl PluginSource {
 /// ```toml
 /// [project]
 /// name = "my-app"
-/// domain = "myapp.local"
+/// domain = "myapp.localhost"
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ProjectConfig {

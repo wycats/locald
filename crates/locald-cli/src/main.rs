@@ -144,6 +144,8 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
             | cli::Commands::Trust
             | cli::Commands::Surface { .. }
             | cli::Commands::Init { .. }
+            | cli::Commands::Config { .. }
+            | cli::Commands::Capabilities { .. }
             | cli::Commands::Selfupgrade { .. }
             | cli::Commands::Plugin {
                 command: cli::PluginCommands::Create { .. }
@@ -172,6 +174,8 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
             | cli::Commands::Trust
             | cli::Commands::Surface { .. }
             | cli::Commands::Init { .. }
+            | cli::Commands::Config { .. }
+            | cli::Commands::Capabilities { .. }
             | cli::Commands::Selfupgrade { .. }
     );
 

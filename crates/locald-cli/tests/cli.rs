@@ -92,7 +92,6 @@ fn cli_tests() {
     let t = trycmd::TestCases::new();
     sandbox.configure_cases(&t);
 
-    t.case("tests/cmd/ai-schema.md");
     t.case("tests/cmd/error-messages.md");
     t.case("tests/cmd/version.md");
 
@@ -102,6 +101,7 @@ fn cli_tests() {
     {
         t.case("tests/cmd/help-nightly.md");
     } else {
+        t.case("tests/cmd/ai-schema.md");
         t.case("tests/cmd/help.md");
         t.case("tests/cmd/docs-cli.md");
         t.case("tests/cmd/help-subcommands.md");

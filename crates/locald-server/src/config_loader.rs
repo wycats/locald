@@ -329,37 +329,21 @@ impl ConfigLoader {
         }
     }
 
+    /// Return the experimental capabilities compiled into this server build.
+    #[must_use]
+    pub const fn compiled_capabilities() -> locald_core::config::CompiledCapabilities {
+        locald_core::config::CompiledCapabilities {
+            plugins: cfg!(feature = "experimental-plugins"),
+            cnb: cfg!(feature = "experimental-cnb"),
+            containers: cfg!(feature = "experimental-containers"),
+        }
+    }
+
     /// Reject configuration keys whose owning experimental feature is not
     /// compiled into this binary so stable builds fail fast with clear channel
     /// guidance instead of silently ignoring `[plugins]` or failing mid-start.
     pub fn validate_channel_features(config: &LocaldConfig) -> Result<()> {
-        #[cfg(not(feature = "experimental-plugins"))]
-        if !config.plugins.is_empty() {
-            anyhow::bail!(
-                "`[plugins]` requires the `plugins` feature (available in nightly builds)"
-            );
-        }
-
-        for (service_name, service_config) in &config.services {
-            let ServiceConfig::Typed(typed) = service_config;
-            #[cfg(not(feature = "experimental-containers"))]
-            if matches!(typed, TypedServiceConfig::Container(_)) {
-                anyhow::bail!(
-                    "service `{service_name}`: `type = \"container\"` requires the `containers` feature (available in nightly builds)"
-                );
-            }
-            #[cfg(not(feature = "experimental-cnb"))]
-            if let TypedServiceConfig::Exec(exec) = typed
-                && exec.build.is_some()
-            {
-                anyhow::bail!(
-                    "service `{service_name}`: `build` requires the `cnb` feature (available in nightly builds)"
-                );
-            }
-            let _ = (service_name, typed);
-        }
-
-        Ok(())
+        Self::compiled_capabilities().validate_config(config)
     }
 
     fn read_dotenv(path: &PathBuf) -> HashMap<String, String> {
