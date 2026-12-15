@@ -315,64 +315,65 @@
 						availability?.state !== 'missing' &&
 						availability?.state !== 'ready' &&
 						(projectIssue || project.services.length === 0)}
-					<div class="rack-project-unit" data-axm="Stack" data-axm-attachment="fused">
+					<div class="rack-project-unit" data-axm-row-group>
 						<!-- svelte-ignore a11y-no-static-element-interactions -->
 						<div
 							class="rack-group-header"
+							data-axm-row
 							data-project-path={project.path}
 							class:disabled={availability != null && !availability.desired}
 							class:context={inSelectedProject}
-							data-axm-atom="container"
 							on:contextmenu={(e) => project.entry && handleProjectContextMenu(e, project.entry)}
 						>
-							<div class="group-main">
-								<button
-									class="group-title"
-									type="button"
-									data-rack-nav="project"
-									data-rack-key={project.path ?? project.key}
-									aria-current={inSelectedProject && selectedService === null ? 'page' : undefined}
-									aria-expanded={project.entry ? undefined : !isCollapsed}
-									title={project.path ?? project.name}
-									on:click={() =>
-										project.entry
-											? onSelectProject(project.path)
-											: toggleGroupCollapse(project.key)}
-								>
-									<span>{project.name}</span>
-									{#if project.entry?.draft}<span
-											class="group-state"
-											title="Setup stored by locald, not yet saved to locald.toml">Draft setup</span
-										>{/if}
-									{#if showProjectState}
-										<span class="group-state" class:failed={projectIssue}
-											>{availabilityLabel(availability)}</span
-										>
-									{/if}
-									{#if availability?.always_on}<span
-											class="policy-pin"
-											aria-label="{KEEP_AVAILABLE_SUMMARY}: On"
-											title="{KEEP_AVAILABLE_SUMMARY}: On"><Pin size={12} /></span
-										>{/if}
-								</button>
-								{#if project.checkoutLabel}
-									<span
-										class="checkout-label"
-										data-testid="checkout-label"
-										title={project.path ?? undefined}
-									>
-										{project.checkoutLabel}
+							<button
+								class="group-title"
+								type="button"
+								data-rack-nav="project"
+								data-rack-key={project.path ?? project.key}
+								aria-current={inSelectedProject && selectedService === null ? 'page' : undefined}
+								aria-expanded={project.entry ? undefined : !isCollapsed}
+								title={project.path ?? project.name}
+								on:click={() =>
+									project.entry ? onSelectProject(project.path) : toggleGroupCollapse(project.key)}
+							>
+								<span class="group-title-main">
+									<span class="group-title-line">
+										<span class="group-name">{project.name}</span>
+										{#if project.entry?.draft}<span
+												class="group-state"
+												title="Setup stored by locald, not yet saved to locald.toml"
+												>Draft setup</span
+											>{/if}
+										{#if showProjectState}
+											<span class="group-state" class:failed={projectIssue}
+												>{availabilityLabel(availability)}</span
+											>
+										{/if}
+										{#if availability?.always_on}<span
+												class="policy-pin"
+												aria-label="{KEEP_AVAILABLE_SUMMARY}: On"
+												title="{KEEP_AVAILABLE_SUMMARY}: On"><Pin size={12} /></span
+											>{/if}
 									</span>
-								{/if}
-							</div>
+									{#if project.checkoutLabel}
+										<span
+											class="checkout-label"
+											data-testid="checkout-label"
+											title={project.path ?? undefined}
+										>
+											{project.checkoutLabel}
+										</span>
+									{/if}
+								</span>
+							</button>
 						</div>
 
 						{#if !isCollapsed && project.services.length > 0}
 							<div
 								class="project-services"
 								role="group"
-								data-axm="Stack"
-								data-axm-attachment="fused"
+								data-axm="RowList"
+								data-axm-guide="rail"
 								aria-label="Services for {project.name}{project.checkoutLabel
 									? ` · ${project.checkoutLabel}`
 									: ''}"
@@ -392,6 +393,7 @@
 									<div
 										id="service-{identity}"
 										class="rack-item"
+										data-axm-row
 										data-testid="service-row"
 										data-service-key={identity}
 										class:current
@@ -619,21 +621,19 @@
 		font-size: 0.6875rem;
 		color: #777782;
 	}
-	/* Spacing Algebra in the sidebar (compact developer-tree density):
-	   - Section boundary: 0.875rem (`distinct`)
-	   - Project-to-project boundary: 0.5rem (`related`)
-	   - Project title -> its own service rows: `fused` (0-2px) via Stack(fused)
-	   so every `>_ web` row sits tightly under its own project with clear
-	   separation from the next project. */
+	/* RowList contract in Rack.svelte:
+	   - Section boundary: 1rem (`distinct`)
+	   - Project-to-project boundary: 0.625rem (~10px box gap -> >= 1.5x ink contrast)
+	   - Project header -> its service rows: `RowList` 0px leaf packing + 1px guide rail
+	   - Worktree subtitle (`demo-inplace-edit`) fused inside the project button. */
 	.rack-project-unit {
-		margin-top: 0.5rem;
-		--axm-density: 0.5;
+		margin-top: 0.625rem;
 	}
 	.rack-section-header + .rack-project-unit {
 		margin-top: 0.125rem;
 	}
 	.rack-group-header {
-		padding: 0 8px;
+		--axm-row-pad-inline: 0.5rem;
 		border-radius: 5px;
 	}
 	/* Focus is temporary and separate from the gutter's persistent selection. */
@@ -644,19 +644,12 @@
 	.group-title:focus-visible {
 		outline: none;
 	}
-	.group-main {
-		display: flex;
-		flex-direction: column;
-		min-width: 0;
-	}
 	.group-title {
 		display: flex;
 		align-items: center;
-		gap: 8px;
 		width: 100%;
 		min-width: 0;
-		min-height: 20px;
-		padding: 1px 0;
+		padding: 2px 0;
 		border: 0;
 		background: none;
 		color: #d4d4da;
@@ -667,7 +660,21 @@
 		text-align: left;
 		cursor: pointer;
 	}
-	.group-title > span:first-child {
+	.group-title-main {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		min-width: 0;
+		width: 100%;
+	}
+	.group-title-line {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+		width: 100%;
+	}
+	.group-name {
 		flex: 1;
 		min-width: 0;
 		overflow: hidden;
@@ -706,7 +713,6 @@
 	}
 	.checkout-label {
 		display: block;
-		margin: 0 0 2px;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -714,15 +720,13 @@
 		font: 0.6875rem/1.3 var(--font-mono, monospace);
 	}
 	.project-services {
-		margin: 0 0 0 8px;
+		--axm-row-indent: 0.875rem;
+		--axm-row-rail-pad: 0.5rem;
+		--axm-divider-color: rgba(255, 255, 255, 0.1);
+		margin-inline-start: var(--axm-row-indent);
 	}
 	.rack-item {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) auto;
-		gap: 8px;
-		align-items: center;
-		min-height: 22px;
-		padding: 0 4px 0 8px;
+		--axm-row-pad-inline: 0.375rem;
 		border-radius: 5px;
 	}
 	.item-content {
@@ -732,7 +736,6 @@
 		gap: 8px;
 		min-width: 0;
 		width: 100%;
-		min-height: 22px;
 	}
 	.service-select {
 		border: 0;

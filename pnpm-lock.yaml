@@ -44,8 +44,8 @@ importers:
   locald-dashboard:
     dependencies:
       '@design-axioms/layout':
-        specifier: 0.1.0-alpha.14
-        version: 0.1.0-alpha.14
+        specifier: 0.1.0-alpha.15
+        version: 0.1.0-alpha.15
       '@fontsource-variable/geist-mono':
         specifier: ^5.2.7
         version: 5.2.7
@@ -209,8 +209,8 @@ packages:
   '@design-axioms/interaction@0.1.0-alpha.3':
     resolution: {integrity: sha512-RkjHwueLKSY/OCO0unrfW6Ur0iPlpI2rVrVy80Axv+D3oWB5Qpmyw9Urgsh8hIu8BUyM6U1SiKE06peonbBqQQ==}
 
-  '@design-axioms/layout@0.1.0-alpha.14':
-    resolution: {integrity: sha512-VRcdBRA1ckCreHrv7mjG/LoBr720iwFcGV58/RPY4JQPN1KDcvmgtanpur3Y7aGk3dNbghPao4nJfsTrqZaIcQ==}
+  '@design-axioms/layout@0.1.0-alpha.15':
+    resolution: {integrity: sha512-RZJINNepfa1N+KmGxpZZUKqEhJ5tR1DkDvDWcBiamveio5NKVnqEI6Q5u2m/LA+TbKLCY80BJAzDflFyNFGEPQ==}
 
   '@emnapi/runtime@1.7.1':
     resolution: {integrity: sha512-PVtJr5CmLwYAU9PZDMITZoR5iAOShYREoR45EyyLrbntV50mdePTgUn4AmOw90Ifcj+x2kRjdzr1HP3RrNiHGA==}
@@ -3142,7 +3142,7 @@ snapshots:
     dependencies:
       dom-accessibility-api: 0.7.1
 
-  '@design-axioms/layout@0.1.0-alpha.14': {}
+  '@design-axioms/layout@0.1.0-alpha.15': {}
 
   '@emnapi/runtime@1.7.1':
     dependencies:
