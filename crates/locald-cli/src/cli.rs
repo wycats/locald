@@ -285,6 +285,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: AiCommands,
     },
+    /// Run the allow-listed stdio MCP server for sandboxed coding agents
+    Mcp,
     /// Debugging tools
     Debug {
         #[command(subcommand)]
@@ -753,6 +755,9 @@ pub enum AiCommands {
         /// Target host(s) (repeatable; defaults to all detected hosts)
         #[arg(long = "host", value_enum)]
         hosts: Vec<crate::ai::AiHost>,
+        /// Also register `locald mcp` with supported MCP hosts (Codex, Claude Code)
+        #[arg(long)]
+        mcp: bool,
         /// Show what would be installed without writing files
         #[arg(long)]
         dry_run: bool,
