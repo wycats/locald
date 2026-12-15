@@ -63,8 +63,8 @@ importers:
         version: 0.555.0(svelte@5.46.0)
     devDependencies:
       '@design-axioms/devtools':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1(@playwright/test@1.57.0)
+        specifier: 0.1.0-alpha.2
+        version: 0.1.0-alpha.2(@playwright/test@1.57.0)
       '@eslint/compat':
         specifier: ^1.4.0
         version: 1.4.1(eslint@9.39.2)
@@ -197,8 +197,8 @@ packages:
     resolution: {integrity: sha512-kzyuwOAQnXJNLS9PSyrk0CWk35nWJW/zl/6KvnTBMFK65gm7U1/Z5BqjxeapjZCIhQcM/DsrEmcbRwDyXyXK4A==}
     engines: {node: '>=14'}
 
-  '@design-axioms/devtools@0.1.0-alpha.1':
-    resolution: {integrity: sha512-LHuAqBIqIOgS48LMAObFTuszOjniJdEVOcoqWfzrxPOmMP3xvDPVv0Ac0qtwzVE90bvDJohXaME+XXQtXp8oZg==}
+  '@design-axioms/devtools@0.1.0-alpha.2':
+    resolution: {integrity: sha512-/FnYH4oPLp34nCp/kvN789sDw9vJiA47wfoOKI1fGompjxS7dtTbqDkz/tIKLEkj6YJ/XbYlmbG7drhuMGPUxg==}
     hasBin: true
     peerDependencies:
       '@playwright/test': '>=1.40.0'
@@ -3132,7 +3132,7 @@ snapshots:
 
   '@ctrl/tinycolor@4.2.0': {}
 
-  '@design-axioms/devtools@0.1.0-alpha.1(@playwright/test@1.57.0)':
+  '@design-axioms/devtools@0.1.0-alpha.2(@playwright/test@1.57.0)':
     dependencies:
       '@design-axioms/interaction': 0.1.0-alpha.3
     optionalDependencies:

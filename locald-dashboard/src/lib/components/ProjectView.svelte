@@ -137,74 +137,96 @@
 
 <div class="project-view">
 	<header class="project-header">
-		<div class="heading-row">
-			<div class="identity">
-				<h1>{displayName}</h1>
-				<div class="project-path" title={projectPath}>{projectPath}</div>
-			</div>
-			{#if mainDestination && mainDestinationReady}
-				<a
-					class="open-app"
-					href={serviceDestination(mainDestination) ?? undefined}
-					target="_blank"
-					rel="noreferrer">Open {getDisplayName(mainDestination)} <ExternalLink size={14} /></a
+		<axiomatic-layout>
+			<div data-axm="Stack" data-axm-attachment="distinct">
+				<div
+					class="heading-row"
+					data-axm="Switcher"
+					data-axm-attachment="related"
+					data-axm-framing="framed"
 				>
-			{:else if primaryResume}
-				<button
-					class="primary-action"
-					disabled={projectAction !== null}
-					onclick={() => runProjectAction('resume', resumeProjectWithFeedback)}
-					><Play size={14} />{projectAction === 'resume' ? 'Resuming…' : 'Resume project'}</button
-				>
-			{/if}
-		</div>
-		{#if project}
-			<div class="project-summary">
-				<div class="status-fact">
-					<span class="fact-label">Status</span>
-					<span class="status" data-state={project.availability?.state}
-						><i></i>{!project.availability?.paused &&
-						(project.draft?.terminal_outcome === 'succeeded' ||
-							project.draft?.terminal?.startsWith('Finished.'))
-							? 'Finished'
-							: availabilityState}</span
-					>
-				</div>
-				{#if keepAvailableSetting.enabled !== null}
-					<div class="setting-fact">
-						<span class="fact-label">{KEEP_AVAILABLE_SUMMARY}</span>
-						<strong>{keepAvailableSetting.enabled ? 'On' : 'Off'}</strong>
+					<div class="identity" data-axm="Stack" data-axm-attachment="tight">
+						<h1 data-axm-atom="wrap">{displayName}</h1>
+						<div class="project-path" title={projectPath} data-axm-atom="wrap">{projectPath}</div>
 					</div>
-				{/if}
-				<div class="project-actions">
-					{#if projectCanPause(project.availability)}
-						<button
-							class="lifecycle-action"
-							disabled={projectAction !== null}
-							onclick={() => runProjectAction('pause', pauseProjectWithFeedback)}
-							><Pause size={13} />{projectAction === 'pause' ? 'Pausing…' : 'Pause'}</button
+					{#if mainDestination && mainDestinationReady}
+						<a
+							class="open-app"
+							href={serviceDestination(mainDestination) ?? undefined}
+							target="_blank"
+							rel="noreferrer"
+							data-axm-atom>Open {getDisplayName(mainDestination)} <ExternalLink size={14} /></a
 						>
-					{:else if projectCanResume(project.availability) && !primaryResume}
+					{:else if primaryResume}
 						<button
-							class="lifecycle-action"
-							title={failed && !project.availability?.paused
-								? 'Retry starting with the current command'
-								: undefined}
+							class="primary-action"
 							disabled={projectAction !== null}
 							onclick={() => runProjectAction('resume', resumeProjectWithFeedback)}
-							><Play size={13} />{projectAction === 'resume' ? 'Resuming…' : 'Resume'}</button
+							data-axm-atom
+							><Play size={14} />{projectAction === 'resume'
+								? 'Resuming…'
+								: 'Resume project'}</button
 						>
 					{/if}
-					<button
-						class="details-toggle"
-						aria-expanded={detailsOpen}
-						aria-controls="project-details"
-						onclick={() => (detailsOpen = !detailsOpen)}
-					>
-						{#if detailsOpen}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}Details
-					</button>
 				</div>
+				{#if project}
+					<div class="project-summary" data-axm="Cluster" data-axm-attachment="distinct">
+						<div class="status-fact" data-axm-atom>
+							<span class="fact-label">Status</span>
+							<span class="status" data-state={project.availability?.state}
+								><i></i>{!project.availability?.paused &&
+								(project.draft?.terminal_outcome === 'succeeded' ||
+									project.draft?.terminal?.startsWith('Finished.'))
+									? 'Finished'
+									: availabilityState}</span
+							>
+						</div>
+						{#if keepAvailableSetting.enabled !== null}
+							<div class="setting-fact" data-axm-atom>
+								<span class="fact-label">{KEEP_AVAILABLE_SUMMARY}</span>
+								<strong>{keepAvailableSetting.enabled ? 'On' : 'Off'}</strong>
+							</div>
+						{/if}
+						<div class="project-actions" data-axm="Cluster" data-axm-attachment="related">
+							{#if projectCanPause(project.availability)}
+								<button
+									class="lifecycle-action"
+									disabled={projectAction !== null}
+									onclick={() => runProjectAction('pause', pauseProjectWithFeedback)}
+									data-axm-atom
+									><Pause size={13} />{projectAction === 'pause' ? 'Pausing…' : 'Pause'}</button
+								>
+							{:else if projectCanResume(project.availability) && !primaryResume}
+								<button
+									class="lifecycle-action"
+									title={failed && !project.availability?.paused
+										? 'Retry starting with the current command'
+										: undefined}
+									disabled={projectAction !== null}
+									onclick={() => runProjectAction('resume', resumeProjectWithFeedback)}
+									data-axm-atom
+									><Play size={13} />{projectAction === 'resume' ? 'Resuming…' : 'Resume'}</button
+								>
+							{/if}
+							<button
+								class="details-toggle"
+								aria-expanded={detailsOpen}
+								aria-controls="project-details"
+								onclick={() => (detailsOpen = !detailsOpen)}
+								data-axm-atom
+							>
+								{#if detailsOpen}<ChevronDown size={13} />{:else}<ChevronRight
+										size={13}
+									/>{/if}Details
+							</button>
+						</div>
+					</div>
+				{:else}
+					<p class="stale-status" data-axm-atom="wrap">Waiting for project status…</p>
+				{/if}
 			</div>
+		</axiomatic-layout>
+		{#if project}
 			{#if failed}
 				{#key projectPath}
 					<StartupFailureNotice
@@ -237,8 +259,6 @@
 			{#if $connection.state !== 'connected'}<p class="stale-status">
 					Reconnecting · last known status
 				</p>{/if}
-		{:else}
-			<p class="stale-status">Waiting for project status…</p>
 		{/if}
 	</header>
 	<div class="project-content">
@@ -353,10 +373,8 @@
 		padding: 32px var(--gutter) 24px;
 	}
 	.heading-row {
-		display: flex;
 		align-items: flex-start;
 		justify-content: space-between;
-		gap: 24px;
 	}
 	.identity {
 		min-width: 0;
@@ -365,15 +383,15 @@
 		margin: 0;
 		color: #f0f0f3;
 		font-size: 1.5rem;
-		line-height: 32px;
+		line-height: 1.35;
 		font-weight: 600;
-		letter-spacing: -0.6px;
+		letter-spacing: -0.025em;
 		overflow-wrap: anywhere;
+		text-wrap: balance;
 	}
 	.project-path {
-		margin-top: 8px;
 		color: #9999a5;
-		font: 12px/20px var(--font-mono, monospace);
+		font: 0.75rem/1.6 var(--font-mono, monospace);
 		overflow-wrap: anywhere;
 	}
 	.open-app,
@@ -398,19 +416,15 @@
 		background: #fafafa;
 	}
 	.project-summary {
-		display: flex;
 		align-items: center;
-		flex-wrap: wrap;
-		gap: 16px 32px;
-		margin-top: 28px;
-		min-height: 32px;
+		min-height: 2rem;
 		font-size: 0.75rem;
 	}
 	.status-fact,
 	.setting-fact {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: 0.625rem;
 	}
 	.fact-label {
 		color: #858592;
@@ -420,10 +434,8 @@
 		font-weight: 500;
 	}
 	.project-actions {
-		display: flex;
 		align-items: center;
-		gap: 16px;
-		margin-left: auto;
+		margin-inline-start: auto;
 	}
 	.status {
 		display: inline-flex;
