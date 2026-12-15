@@ -460,6 +460,266 @@
         ]
       },
       {
+        "name": "ai",
+        "aliases": [],
+        "hidden": false,
+        "args": [
+          {
+            "long": "help",
+            "short": "h",
+            "aliases": [],
+            "global": false,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "sandbox",
+            "short": null,
+            "aliases": [],
+            "global": true,
+            "hidden": false,
+            "positional": false
+          },
+          {
+            "long": "sandbox-no-host-suspend",
+            "short": null,
+            "aliases": [],
+            "global": true,
+            "hidden": false,
+            "positional": false
+          }
+        ],
+        "subcommands": [
+          {
+            "name": "help",
+            "aliases": [],
+            "hidden": false,
+            "args": [],
+            "subcommands": [
+              {
+                "name": "help",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "install",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "remove",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "setup",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "status",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              }
+            ]
+          },
+          {
+            "name": "install",
+            "aliases": [],
+            "hidden": false,
+            "args": [
+              {
+                "long": "dry-run",
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "help",
+                "short": "h",
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "host",
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox-no-host-suspend",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "remove",
+            "aliases": [],
+            "hidden": false,
+            "args": [
+              {
+                "long": "dry-run",
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "help",
+                "short": "h",
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "host",
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox-no-host-suspend",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "setup",
+            "aliases": [],
+            "hidden": false,
+            "args": [
+              {
+                "long": "dry-run",
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "help",
+                "short": "h",
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox-no-host-suspend",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": null,
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": true
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "status",
+            "aliases": [],
+            "hidden": false,
+            "args": [
+              {
+                "long": "help",
+                "short": "h",
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "json",
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox-no-host-suspend",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              }
+            ],
+            "subcommands": []
+          }
+        ]
+      },
+      {
         "name": "capabilities",
         "aliases": [],
         "hidden": false,
@@ -1014,6 +1274,42 @@
               },
               {
                 "name": "teardown",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              }
+            ]
+          },
+          {
+            "name": "ai",
+            "aliases": [],
+            "hidden": false,
+            "args": [],
+            "subcommands": [
+              {
+                "name": "install",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "remove",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "setup",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "status",
                 "aliases": [],
                 "hidden": false,
                 "args": [],

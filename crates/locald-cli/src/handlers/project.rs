@@ -917,7 +917,7 @@ pub fn nearest_project_root(path: &std::path::Path) -> Option<std::path::PathBuf
         .map(std::path::Path::to_path_buf)
 }
 
-pub(super) fn resolve_ambient_project_target(
+pub fn resolve_ambient_project_target(
     explicit_path: Option<&std::path::Path>,
     current_dir: &std::path::Path,
 ) -> std::path::PathBuf {

@@ -28,6 +28,7 @@
 #![allow(clippy::unnecessary_debug_formatting)]
 use clap::Parser;
 
+mod ai;
 #[cfg(feature = "experimental-cnb")]
 mod build;
 mod channel;
@@ -144,6 +145,7 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
             | cli::Commands::Trust
             | cli::Commands::Surface { .. }
             | cli::Commands::Init { .. }
+            | cli::Commands::Ai { .. }
             | cli::Commands::Config { .. }
             | cli::Commands::Capabilities { .. }
             | cli::Commands::Selfupgrade { .. }
@@ -174,6 +176,7 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
             | cli::Commands::Trust
             | cli::Commands::Surface { .. }
             | cli::Commands::Init { .. }
+            | cli::Commands::Ai { .. }
             | cli::Commands::Config { .. }
             | cli::Commands::Capabilities { .. }
             | cli::Commands::Selfupgrade { .. }

@@ -30,6 +30,7 @@ Commands:
   logs          Stream logs from services
   admin         Administrative commands
   tray          Manage the menu bar agent
+  ai            Install and manage coding-agent skills and project guidance
   debug         Debugging tools
   config        Configuration management
   capabilities  Report compiled build channel, feature capabilities, and schema digest

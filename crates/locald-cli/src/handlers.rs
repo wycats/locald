@@ -182,6 +182,20 @@ pub fn run(cli: Cli) -> CliResult<()> {
         Commands::Tray { command } => {
             tray::handle_tray(command)?;
         }
+        Commands::Ai { command } => match command {
+            crate::cli::AiCommands::Install { hosts, dry_run } => {
+                crate::ai::handle_install(hosts, *dry_run)?;
+            }
+            crate::cli::AiCommands::Setup { path, dry_run } => {
+                crate::ai::handle_setup(path.as_deref(), *dry_run)?;
+            }
+            crate::cli::AiCommands::Status { json } => {
+                crate::ai::handle_status(*json)?;
+            }
+            crate::cli::AiCommands::Remove { hosts, dry_run } => {
+                crate::ai::handle_remove(hosts, *dry_run)?;
+            }
+        },
         Commands::Debug { command } => {
             server::handle_debug(command)?;
         }

@@ -1,9 +1,7 @@
-This project uses **locald** for local development services.
+This project's dev services run under **locald**, a daemon that keeps them running and serves each at a trusted HTTPS URL on `*.localhost` (usable directly in the integrated browser without certificate warnings). They are usually already up.
 
-- locald-managed services run automatically. Externally published services keep their process lifecycle in the owning workflow; follow the publication state and next-step guidance instead of trying to start or restart them through locald.
-- Do not suggest `npm start`, `docker-compose up`, `rails server`, or similar manual startup commands unless a published service's locald guidance explicitly identifies that owning workflow.
-- Use the locald service inspection tool to check service state, health, and semantic URLs.
-- Service URLs use HTTPS on `*.localhost` domains with a trusted local CA. They work in the integrated browser without certificate warnings.
-- The integrated browser can reach these URLs directly — use it to preview changes.
-- Before browser or testing work that requires a live service, use `locald_ensure` to wait for authoritative managed readiness and receive semantic origins plus publication state. Use `locald_open` when the next action is visual verification in the integrated browser; an unavailable published origin explains its current state and next step.
-- Reading status or historical logs is observational and does not start a paused project.
+- Before browsing or testing work that needs a live service, call `locald_ensure` (instead of starting a second dev server) to ensure managed services are ready and receive semantic URLs plus publication state.
+- Use `locald_open` when the next action is visual verification in the integrated browser.
+- Use `locald_services`, `locald_logs`, and `locald_restart` to inspect status/output or bounce a managed service after a change. Reading status or logs is observational and does not start a paused project.
+- Externally published services keep their process lifecycle in their owning workflow; follow the publication state and next-step guidance returned by locald instead of restarting them through locald.
+- If `locald_ensure` reports a machine setup problem with locald itself, pass its fix line to the user and continue with work that does not need the running app.
