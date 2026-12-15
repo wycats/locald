@@ -304,7 +304,6 @@ pub(super) fn handle_stop(name: Option<&str>, json: bool) -> CliResult<()> {
         } else {
             resolve_project_stop_target(&current_dir)?
         };
-        let config_path = project_root.join("locald.toml");
         let json_actions = if json {
             Some(if let Some(draft) = &draft {
                 JsonServiceActions {
@@ -318,7 +317,7 @@ pub(super) fn handle_stop(name: Option<&str>, json: bool) -> CliResult<()> {
                         .collect(),
                 }
             } else {
-                project_stop_json_actions(&config_path)?
+                project_stop_json_actions(&project_root)?
             })
         } else {
             None
@@ -705,12 +704,23 @@ pub(super) fn handle_registry(command: &RegistryCommands) -> CliResult<()> {
 }
 
 pub(super) fn project_stop_json_actions(
-    config_path: &std::path::Path,
+    project_root: &std::path::Path,
 ) -> CliResult<JsonServiceActions> {
-    let config_content =
-        std::fs::read_to_string(config_path).context("Failed to read locald.toml")?;
-    let config: LocaldConfig =
-        toml::from_str(&config_content).context("Failed to parse locald.toml")?;
+    let config_path = project_root.join("locald.toml");
+    let procfile_path = project_root.join("Procfile");
+    let config: LocaldConfig = if config_path.is_file() {
+        let config_content =
+            std::fs::read_to_string(&config_path).context("Failed to read locald.toml")?;
+        toml::from_str(&config_content).context("Failed to parse locald.toml")?
+    } else if procfile_path.is_file() {
+        let procfile_content =
+            std::fs::read_to_string(&procfile_path).context("Failed to read Procfile")?;
+        locald_server::config_loader::ConfigLoader::parse_procfile(&procfile_content, project_root)
+    } else {
+        let config_content =
+            std::fs::read_to_string(&config_path).context("Failed to read locald.toml")?;
+        toml::from_str(&config_content).context("Failed to parse locald.toml")?
+    };
     let services = config
         .services
         .iter()

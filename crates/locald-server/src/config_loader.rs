@@ -291,6 +291,11 @@ impl ConfigLoader {
         Self::merge_service_configs(&mut merged_services, &config.services);
         config.services = merged_services;
 
+        // Validate channel-gated features against the effective merged config
+        // so inherited services (from .locald.toml, locald.workspace.toml, or
+        // global config) cannot bypass early rejection.
+        Self::validate_channel_features(&config)?;
+
         // 4. Load .env if exists
         let dot_env_vars = Self::read_dotenv(path);
 
@@ -310,10 +315,9 @@ impl ConfigLoader {
             let config_content = tokio::fs::read_to_string(&config_path)
                 .await
                 .context("Failed to read locald.toml")?;
-            info!("Parsing config content: {}", config_content);
+            tracing::debug!("Parsing locald.toml from {}", config_path.display());
             let config: LocaldConfig =
                 toml::from_str(&config_content).context("Failed to parse locald.toml")?;
-            Self::validate_channel_features(&config)?;
             Ok((config, config_path))
         } else if procfile_path.exists() {
             let procfile_content = tokio::fs::read_to_string(&procfile_path)
@@ -595,5 +599,51 @@ build = { buildpacks = ["heroku/nodejs"] }
         #[cfg(feature = "experimental-cnb")]
         ConfigLoader::validate_channel_features(&cnb_cfg)
             .expect("nightly build accepts CNB build config");
+    }
+
+    #[tokio::test]
+    async fn inherited_experimental_services_are_validated_after_layer_merge() {
+        let root = tempfile::tempdir().expect("create tempdir");
+        let workspace_dir = root.path().join("ws");
+        let project_dir = workspace_dir.join("app");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+        std::fs::create_dir_all(workspace_dir.join(".git")).expect("mark workspace git root");
+
+        std::fs::write(
+            workspace_dir.join("locald.workspace.toml"),
+            r#"
+[project]
+name = "ws"
+
+[services.cache]
+type = "container"
+image = "redis:7"
+"#,
+        )
+        .expect("write workspace config");
+
+        std::fs::write(
+            project_dir.join("locald.toml"),
+            r#"
+[project]
+name = "app"
+
+[services.web]
+command = "npm start"
+"#,
+        )
+        .expect("write project config");
+
+        let result = ConfigLoader::load_project_config(&project_dir).await;
+        #[cfg(not(feature = "experimental-containers"))]
+        {
+            let err = result.expect_err("stable build must reject inherited container service");
+            assert!(err.to_string().contains("containers"));
+        }
+        #[cfg(feature = "experimental-containers")]
+        {
+            let (cfg, _) = result.expect("nightly build accepts inherited container service");
+            assert!(cfg.services.contains_key("cache"));
+        }
     }
 }

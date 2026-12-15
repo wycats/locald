@@ -33,14 +33,14 @@ pub(super) fn handle_init(
     }
     #[cfg(not(feature = "experimental-plugins"))]
     {
-        let _ = (name, target, no_scaffold, offline, yes, verbose);
+        let _ = (target, no_scaffold, offline, verbose);
         if from_distribution.is_some() {
             return Err(CliError::message(
                 "--from-distribution requires the experimental-plugins feature",
             ));
         }
     }
-    init::run()?;
+    init::run(name, yes)?;
     Ok(())
 }
 
