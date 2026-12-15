@@ -315,11 +315,10 @@
 						availability?.state !== 'missing' &&
 						availability?.state !== 'ready' &&
 						(projectIssue || project.services.length === 0)}
-					<div class="rack-project-unit" data-axm-row-group>
+					<div class="rack-project-unit">
 						<!-- svelte-ignore a11y-no-static-element-interactions -->
 						<div
 							class="rack-group-header"
-							data-axm-row
 							data-project-path={project.path}
 							class:disabled={availability != null && !availability.desired}
 							class:context={inSelectedProject}
@@ -372,8 +371,6 @@
 							<div
 								class="project-services"
 								role="group"
-								data-axm="RowList"
-								data-axm-guide="rail"
 								aria-label="Services for {project.name}{project.checkoutLabel
 									? ` · ${project.checkoutLabel}`
 									: ''}"
@@ -393,7 +390,6 @@
 									<div
 										id="service-{identity}"
 										class="rack-item"
-										data-axm-row
 										data-testid="service-row"
 										data-service-key={identity}
 										class:current
@@ -572,26 +568,36 @@
 		--selection-offset: -8px;
 	}
 	.service-select {
-		--selection-offset: -16px;
+		--selection-offset: -20px;
 	}
 	.rack-list {
+		--row-min-block: 24px;
 		flex: 1;
 		overflow-y: auto;
 		overflow-x: hidden;
 		min-height: 0;
 		padding: 0 12px 24px;
 	}
+	@media (pointer: coarse) {
+		.rack-list {
+			--row-min-block: 44px;
+		}
+	}
 	.rack-section-header {
 		display: block;
 		width: 100%;
-		height: 24px;
-		margin-top: 0.875rem;
+		min-block-size: var(--row-min-block);
+		margin-top: 0.75rem;
 		padding: 0 8px;
-		border: 0;
+		border: 1px solid transparent;
+		border-radius: 5px;
 		background: none;
 		color: #8f8f99;
 		text-align: left;
 		cursor: pointer;
+	}
+	.rack-section-header:hover {
+		background: rgba(255, 255, 255, 0.03);
 	}
 	.rack-section-header.attention {
 		color: #e9a79e;
@@ -621,33 +627,53 @@
 		font-size: 0.6875rem;
 		color: #777782;
 	}
-	/* RowList contract in Rack.svelte:
-	   - Section boundary: 1rem (`distinct`)
-	   - Project-to-project boundary: 0.625rem (~10px box gap -> >= 1.5x ink contrast)
-	   - Project header -> its service rows: `RowList` 0px leaf packing + 1px guide rail
-	   - Worktree subtitle (`demo-inplace-edit`) fused inside the project button. */
+	/* Dense interactive chrome (strict 2-edge full-bleed alignment):
+	   - Optical air ratio at 13px/24px exceeds 1.2, so rows pack at 0px gap.
+	   - Flat leaf peers pack contiguously (0px); only an expanded compound
+	     project with visible services gets a subtle 4px exit break after it.
+	   - Depth is carried by padding-inline-start so hover/selection plates stay
+	     full-bleed; guide rails appear only on multi-service branches (k >= 2). */
 	.rack-project-unit {
-		margin-top: 0.625rem;
+		display: flex;
+		flex-direction: column;
+		row-gap: 0;
+		margin-top: 0;
 	}
-	.rack-section-header + .rack-project-unit {
-		margin-top: 0.125rem;
+	.rack-project-unit:has(> .project-services) + .rack-project-unit {
+		margin-top: 4px;
 	}
 	.rack-group-header {
-		--axm-row-pad-inline: 0.5rem;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		align-items: center;
+		min-block-size: var(--row-min-block);
+		min-inline-size: 0;
+		padding-inline: 8px;
+		border: 1px solid transparent;
 		border-radius: 5px;
+		background-clip: padding-box;
+	}
+	.rack-group-header:hover {
+		background: rgba(255, 255, 255, 0.04);
+	}
+	.rack-group-header:has(.group-title[aria-current]) {
+		background: rgba(255, 255, 255, 0.07);
 	}
 	/* Focus is temporary and separate from the gutter's persistent selection. */
-	.rack-group-header:has(.group-title:focus-visible) {
+	.rack-group-header:has(.group-title:focus-visible),
+	.rack-item:has(.service-select:focus-visible) {
 		outline: 2px solid #a5adff;
 		outline-offset: -2px;
 	}
-	.group-title:focus-visible {
+	.group-title:focus-visible,
+	.service-select:focus-visible {
 		outline: none;
 	}
 	.group-title {
 		display: flex;
 		align-items: center;
 		width: 100%;
+		min-block-size: calc(var(--row-min-block) - 2px);
 		min-width: 0;
 		padding: 2px 0;
 		border: 0;
@@ -720,20 +746,47 @@
 		font: 0.6875rem/1.3 var(--font-mono, monospace);
 	}
 	.project-services {
-		--axm-row-indent: 0.875rem;
-		--axm-row-rail-pad: 0.5rem;
-		--axm-divider-color: rgba(255, 255, 255, 0.1);
-		margin-inline-start: var(--axm-row-indent);
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		row-gap: 0;
+		min-inline-size: 0;
+	}
+	/* Gate the guide rail strictly on multi-service branches (k >= 2) and paint
+	   it inside the reserved indent so labels stay on the exact same 20px edge. */
+	.project-services:has(> .rack-item:nth-child(2))::before {
+		content: '';
+		position: absolute;
+		inset-block: 3px;
+		inset-inline-start: 11px;
+		inline-size: 1px;
+		background: rgba(255, 255, 255, 0.12);
+		pointer-events: none;
 	}
 	.rack-item {
-		--axm-row-pad-inline: 0.375rem;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		align-items: center;
+		column-gap: 6px;
+		min-block-size: var(--row-min-block);
+		min-inline-size: 0;
+		padding-inline: 20px 8px;
+		border: 1px solid transparent;
 		border-radius: 5px;
+		background-clip: padding-box;
+	}
+	.rack-item:hover {
+		background: rgba(255, 255, 255, 0.04);
+	}
+	.rack-item.current {
+		background: rgba(255, 255, 255, 0.07);
 	}
 	.item-content {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
 		gap: 8px;
+		min-block-size: calc(var(--row-min-block) - 2px);
 		min-width: 0;
 		width: 100%;
 	}

@@ -46,14 +46,10 @@
 				<axiomatic-layout>
 					<div data-axm="Stack" data-axm-attachment="tight">
 						<div class="card-title" data-axm-atom>Connection</div>
-						<div class="conn" data-axm="Lead">
-							<span
-								class="dot"
-								class:ok={sseConnected === true}
-								class:bad={sseConnected === false}
-								data-axm-atom
+						<div class="conn" data-axm-atom="wrap">
+							<span class="dot" class:ok={sseConnected === true} class:bad={sseConnected === false}
 							></span>
-							<span class="conn-text" data-axm-atom="wrap">
+							<span class="conn-text">
 								{#if sseConnected === true}
 									Connected
 								{:else if sseConnected === false}
@@ -196,7 +192,10 @@
 	}
 
 	.conn {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr);
 		align-items: center;
+		column-gap: 0.375em;
 		font-size: 0.8125rem;
 		color: #d4d4d8;
 	}
