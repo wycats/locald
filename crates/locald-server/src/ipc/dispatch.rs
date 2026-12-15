@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use locald_core::config::LocaldConfig;
 use locald_core::ipc::{DaemonIdentity, EnsureProjectResult, IpcError, IpcErrorCode};
 use locald_core::{IpcRequest, IpcResponse};
 use tokio::net::UnixStream;
@@ -229,8 +228,8 @@ pub(super) async fn handle_connection(
             IpcResponse::Ok
         }
         IpcRequest::AiSchema => {
-            let schema = schemars::schema_for!(LocaldConfig);
-            let schema_json = serde_json::to_string_pretty(&schema)?;
+            let schema_json = crate::config_loader::ConfigLoader::compiled_capabilities()
+                .project_config_schema_json()?;
             IpcResponse::AiSchema(schema_json)
         }
         IpcRequest::AiContext => {

@@ -170,14 +170,14 @@ pub fn run(cli: Cli) -> CliResult<()> {
         Commands::Tray { command } => {
             tray::handle_tray(command)?;
         }
-        Commands::Ai { command } => {
-            server::handle_ai(command)?;
-        }
         Commands::Debug { command } => {
             server::handle_debug(command)?;
         }
         Commands::Config { command } => {
             config::handle_config(command)?;
+        }
+        Commands::Capabilities { json } => {
+            config::handle_capabilities(*json)?;
         }
         Commands::Doctor { json, verbose } => {
             let code = doctor::run(*json, *verbose)?;

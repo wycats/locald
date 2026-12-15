@@ -31,9 +31,9 @@ Commands:
   logs          Stream logs from services
   admin         Administrative commands
   tray          Manage the menu bar agent
-  ai            AI integration commands
   debug         Debugging tools
   config        Configuration management
+  capabilities  Report compiled build channel, feature capabilities, and schema digest
   registry      Registry management commands
   project       Project lifecycle management (plumbing)
   container     Container management commands (nightly only)

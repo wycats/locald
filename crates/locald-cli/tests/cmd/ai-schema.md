@@ -1,181 +1,12 @@
-# locald ai schema
+# locald config schema
 
 ````console
-$ locald ai schema
+$ locald config schema
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "LocaldConfig",
-  "description": "Root configuration for a locald project./n/nThis is the primary entry point for parsing `locald.toml`./n/n# Example/n```toml/n[project]/nname = /"my-app/"/n/n[plugins]/nredis = /"https://plugins.locald.dev/redis-plugin-1.0.0.locald-package/"/n/n[services.web]/ncommand = /"npm start/"/n```/n/n```rust/nuse locald_core::config::LocaldConfig;/n/nlet raw = r#/"/n[project]/nname = /"my-app/"/n/n[plugins]/nredis = /"https://plugins.locald.dev/redis-plugin-1.0.0.locald-package/"/n/n[services.web]/ncommand = /"npm start/"/n/"#;/n/nlet config: LocaldConfig = toml::from_str(raw).expect(/"valid locald config/");/nassert_eq!(config.project.name, /"my-app/");/nassert!(config.plugins.contains_key(/"redis/"));/nassert!(config.services.contains_key(/"web/"));/n```",
-  "type": "object",
-  "properties": {
-    "plugins": {
-      "description": "Plugin sources for remote or local plugins.",
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/$defs/PluginSource"
-      }
-    },
-    "project": {
-      "description": "Project-level configuration.",
-      "$ref": "#/$defs/ProjectConfig"
-    },
-    "services": {
-      "description": "Service definitions for the project.",
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/$defs/ServiceConfig"
-      },
-      "default": {}
-    },
-    "worktrees": {
-      "description": "Deprecated worktree configuration retained for config compatibility.",
-      "anyOf": [
-        {
-          "$ref": "#/$defs/WorktreesConfig"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    }
-  },
-  "required": [
-    "project"
-  ],
   "$defs": {
-    "BuildConfig": {
-      "description": "Configuration for building a service using Cloud Native Buildpacks./n/n# Example/n```toml/n[services.web.build]/nbuilder = /"heroku/builder:22/"/nbuildpacks = [/"heroku/nodejs/"]/n```",
-      "type": "object",
-      "properties": {
-        "builder": {
-          "description": "The builder image to use. Defaults to /"heroku/builder:22/".",
-          "type": "string",
-          "default": "heroku/builder:22"
-        },
-        "buildpacks": {
-          "description": "List of buildpacks to use.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      }
-    },
-    "ContainerServiceConfig": {
-      "description": "Configuration for a container-based service./n/n# Example/n```toml/n[services.redis]/ntype = /"container/"/nimage = /"redis:7/"/ncontainer_port = 6379/n```",
-      "type": "object",
-      "properties": {
-        "command": {
-          "description": "The command to run in the container.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "container_port": {
-          "description": "The port exposed by the container.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
-        },
-        "depends_on": {
-          "description": "List of services that must be started before this one.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "domains": {
-          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
-        "env": {
-          "description": "Environment variables to pass to the service.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "health_check": {
-          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/HealthCheckConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "image": {
-          "description": "The Docker image to run.",
-          "type": "string"
-        },
-        "open_path": {
-          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/OpenPath"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "port": {
-          "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
-        },
-        "stop_signal": {
-          "description": "The signal to send to stop the service. Defaults to /"SIGTERM/".",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "workdir": {
-          "description": "Working directory inside the container.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "image"
-      ]
-    },
     "ExecServiceConfig": {
       "description": "Configuration for a generic executable service./n/n# Example/n```toml/ncommand = /"npm start/"/n```",
-      "type": "object",
       "properties": {
-        "build": {
-          "description": "Configuration for building the service using CNB.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BuildConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "command": {
           "description": "The command to run to start the service.",
           "type": [
@@ -185,37 +16,36 @@ $ locald ai schema
         },
         "depends_on": {
           "description": "List of services that must be started before this one.",
-          "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "type": "array"
         },
         "domains": {
           "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "items": {
+            "type": "string"
+          },
           "type": [
             "array",
             "null"
-          ],
-          "items": {
-            "type": "string"
-          }
+          ]
         },
         "env": {
-          "description": "Environment variables to pass to the service.",
-          "type": "object",
           "additionalProperties": {
             "type": "string"
-          }
+          },
+          "description": "Environment variables to pass to the service.",
+          "type": "object"
         },
         "generated": {
-          "description": "Runtime JSON or JSONC files generated for this service./n/nGenerated files are materialized in the owning project instance's/nlocald data directory. Their replacements may reference only this/nservice's primary port and declared named listeners.",
-          "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/GeneratedFileConfig"
-          }
+          },
+          "description": "Runtime JSON or JSONC files generated for this service./n/nGenerated files are materialized in the owning project instance's/nlocald data directory. Their replacements may reference only this/nservice's primary port and declared named listeners.",
+          "type": "object"
         },
         "health_check": {
-          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP).",
           "anyOf": [
             {
               "$ref": "#/$defs/HealthCheckConfig"
@@ -223,17 +53,17 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP)."
         },
         "listeners": {
           "description": "Additional process-owned listeners that locald allocates dynamically./n/nThese listeners are private runtime bindings. They do not claim/ndomains and are exposed to the owning service only through explicit/n`${services.<service>.listeners.<listener>.port}` interpolation.",
-          "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "type": "array"
         },
         "open_path": {
-          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
           "anyOf": [
             {
               "$ref": "#/$defs/OpenPath"
@@ -241,17 +71,18 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root."
         },
         "port": {
           "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          ]
         },
         "stop_signal": {
           "description": "The signal to send to stop the service. Defaults to /"SIGTERM/".",
@@ -267,11 +98,11 @@ $ locald ai schema
             "null"
           ]
         }
-      }
+      },
+      "type": "object"
     },
     "GeneratedFileConfig": {
       "description": "One JSON or JSONC file generated for a host exec or worker service.",
-      "type": "object",
       "properties": {
         "project_path": {
           "description": "Optional project-relative JSON or JSONC path where the rendered file is/nprojected for tools that require a package-local configuration file./n/nThe private generated file remains the canonical interpolation result./nlocald owns the projection for the lifetime of the service instance and/nnever adopts or overwrites a pre-existing project file.",
@@ -281,9 +112,9 @@ $ locald ai schema
           ]
         },
         "replace": {
+          "additionalProperties": true,
           "description": "Existing JSON Pointer targets and their replacement values.",
-          "type": "object",
-          "additionalProperties": true
+          "type": "object"
         },
         "source": {
           "description": "Project-relative source JSON or JSONC file.",
@@ -292,110 +123,54 @@ $ locald ai schema
       },
       "required": [
         "source"
-      ]
+      ],
+      "type": "object"
     },
     "HealthCheckConfig": {
-      "description": "Configuration for service health checks./n/n# Example/n```toml/nhealth_check = { type = /"http/", path = /"/health/" }/n# OR/nhealth_check = /"curl -f http://localhost:3000/health/"/n```",
       "anyOf": [
         {
           "description": "A shell command to run.",
           "type": "string"
         },
         {
-          "description": "A structured probe configuration.",
-          "$ref": "#/$defs/ProbeConfig"
+          "$ref": "#/$defs/ProbeConfig",
+          "description": "A structured probe configuration."
         }
-      ]
+      ],
+      "description": "Configuration for service health checks./n/n# Example/n```toml/nhealth_check = { type = /"http/", path = /"/health/" }/n# OR/nhealth_check = /"curl -f http://localhost:3000/health/"/n```"
     },
     "OpenPath": {
       "description": "An origin-relative browser destination, independent of a health-check URL.",
       "type": "string"
     },
-    "PluginSource": {
-      "description": "A plugin source reference in locald.toml./n/n# Example/n```toml/n[plugins]/n# Simple URL reference/nredis = /"https://plugins.locald.dev/redis-plugin-1.0.0.locald-package/"/n/n# URL with checksum verification/npostgres = { url = /"https://plugins.locald.dev/postgres-plugin.locald-package/", sha256 = /"abc123.../" }/n/n# Local path reference (useful for development)/ncustom = { path = /"../my-custom-plugin/target/plugin.wasm/" }/n```",
-      "anyOf": [
-        {
-          "description": "Simple URL string.",
-          "type": "string"
-        },
-        {
-          "description": "URL with optional checksum.",
-          "type": "object",
-          "properties": {
-            "sha256": {
-              "description": "SHA-256 checksum of the package.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "url": {
-              "description": "The URL to fetch the package from.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "url"
-          ]
-        },
-        {
-          "description": "Local path reference.",
-          "type": "object",
-          "properties": {
-            "path": {
-              "description": "Path to the plugin WASM file or package.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "path"
-          ]
-        },
-        {
-          "description": "Reference to an installed plugin (explicit, usually auto-discovered).",
-          "type": "object",
-          "properties": {
-            "installed": {
-              "description": "Name of the installed plugin.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "installed"
-          ]
-        }
-      ]
-    },
     "PostgresServiceConfig": {
       "description": "Configuration for a managed Postgres service./n/n# Example/n```toml/ntype = /"postgres/"/nversion = /"15/"/n```",
-      "type": "object",
       "properties": {
         "depends_on": {
           "description": "List of services that must be started before this one.",
-          "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "type": "array"
         },
         "domains": {
           "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "items": {
+            "type": "string"
+          },
           "type": [
             "array",
             "null"
-          ],
-          "items": {
-            "type": "string"
-          }
+          ]
         },
         "env": {
-          "description": "Environment variables to pass to the service.",
-          "type": "object",
           "additionalProperties": {
             "type": "string"
-          }
+          },
+          "description": "Environment variables to pass to the service.",
+          "type": "object"
         },
         "health_check": {
-          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP).",
           "anyOf": [
             {
               "$ref": "#/$defs/HealthCheckConfig"
@@ -403,10 +178,10 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP)."
         },
         "open_path": {
-          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
           "anyOf": [
             {
               "$ref": "#/$defs/OpenPath"
@@ -414,17 +189,18 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root."
         },
         "port": {
           "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          ]
         },
         "stop_signal": {
           "description": "The signal to send to stop the service. Defaults to /"SIGTERM/".",
@@ -440,80 +216,80 @@ $ locald ai schema
             "null"
           ]
         }
-      }
+      },
+      "type": "object"
     },
     "ProbeConfig": {
       "description": "Configuration for a health check probe./n/n# Example/n```toml/ntype = /"http/"/npath = /"/health/"/ninterval = 5/n```",
-      "type": "object",
       "properties": {
         "command": {
+          "default": null,
           "description": "The command to run (for Command probes).",
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "interval": {
+          "default": null,
           "description": "The interval between checks in seconds. Defaults to 1 second.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint64",
-          "default": null,
-          "minimum": 0
+          ]
         },
         "path": {
+          "default": null,
           "description": "The path to check (for HTTP probes).",
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "timeout": {
+          "default": null,
           "description": "The timeout for each check in seconds. Defaults to 5 seconds.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint64",
-          "default": null,
-          "minimum": 0
+          ]
         },
         "type": {
-          "description": "The type of probe to perform.",
-          "$ref": "#/$defs/ProbeType"
+          "$ref": "#/$defs/ProbeType",
+          "description": "The type of probe to perform."
         }
       },
       "required": [
         "type"
-      ]
+      ],
+      "type": "object"
     },
     "ProbeType": {
       "description": "The type of health check probe./n/n# Example/n```toml/ntype = /"http/"/n```",
       "oneOf": [
         {
+          "const": "http",
           "description": "An HTTP GET request.",
-          "type": "string",
-          "const": "http"
+          "type": "string"
         },
         {
+          "const": "tcp",
           "description": "A TCP connection attempt.",
-          "type": "string",
-          "const": "tcp"
+          "type": "string"
         },
         {
+          "const": "command",
           "description": "A shell command execution.",
-          "type": "string",
-          "const": "command"
+          "type": "string"
         }
       ]
     },
     "ProjectConfig": {
-      "description": "Configuration specific to the project identity./n/nThe `name` is required and influences default domains and identifiers./n/n# Example/n```toml/n[project]/nname = /"my-app/"/ndomain = /"myapp.local/"/n```",
-      "type": "object",
+      "description": "Configuration specific to the project identity./n/nThe `name` is required and influences default domains and identifiers./n/n# Example/n```toml/n[project]/nname = /"my-app/"/ndomain = /"myapp.localhost/"/n```",
       "properties": {
         "constellation": {
           "description": "The name of the constellation the project belongs to.",
@@ -543,106 +319,105 @@ $ locald ai schema
       },
       "required": [
         "name"
-      ]
+      ],
+      "type": "object"
     },
     "PublishedHealthCheckConfig": {
+      "additionalProperties": false,
       "description": "HTTP-only health configuration for one published service.",
-      "type": "object",
       "properties": {
         "interval": {
-          "description": "Seconds between probes. Defaults to one second.",
-          "type": "integer",
-          "format": "uint64",
           "default": 1,
+          "description": "Seconds between probes. Defaults to one second.",
+          "format": "uint64",
           "maximum": 60,
-          "minimum": 1
+          "minimum": 1,
+          "type": "integer"
         },
         "path": {
+          "default": "/",
           "description": "Origin-relative path requested by locald. Defaults to `/`.",
-          "type": "string",
-          "default": "/"
+          "type": "string"
         },
         "timeout": {
-          "description": "Per-request timeout in seconds. Defaults to five seconds.",
-          "type": "integer",
-          "format": "uint64",
           "default": 5,
+          "description": "Per-request timeout in seconds. Defaults to five seconds.",
+          "format": "uint64",
           "maximum": 10,
-          "minimum": 1
+          "minimum": 1,
+          "type": "integer"
         },
         "type": {
-          "description": "The probe protocol. Version 1 accepts only HTTP.",
-          "$ref": "#/$defs/PublishedProbeType"
+          "$ref": "#/$defs/PublishedProbeType",
+          "description": "The probe protocol. Version 1 accepts only HTTP."
         }
       },
-      "additionalProperties": false,
       "required": [
         "type"
-      ]
+      ],
+      "type": "object"
     },
     "PublishedProbeType": {
       "description": "Probe type accepted by a published service declaration.",
       "oneOf": [
         {
+          "const": "http",
           "description": "An application-level HTTP GET.",
-          "type": "string",
-          "const": "http"
+          "type": "string"
         }
       ]
     },
     "ServiceConfig": {
-      "description": "Configuration for a single service./n/nA service entry can either declare `type = /".../"` explicitly or omit `type`/nas shorthand for an `exec` service. Deserialization checks the discriminator/nfirst: once `type` is present, an invalid typed declaration cannot fall/nthrough to the untyped exec shorthand./n/n# Example/n```toml/n[services.web]/ncommand = /"npm start/"/n```",
       "anyOf": [
         {
-          "description": "A typed service configuration (e.g. Exec, Postgres, Worker).",
-          "$ref": "#/$defs/TypedServiceConfig"
+          "$ref": "#/$defs/TypedServiceConfig",
+          "description": "A typed service configuration (e.g. Exec, Postgres, Worker)."
         },
         {
-          "description": "An untyped exec service configuration shorthand (omitting `type = /"exec/"`).",
           "$ref": "#/$defs/ExecServiceConfig",
+          "description": "An untyped exec service configuration shorthand (omitting `type = /"exec/"`).",
           "not": {
             "required": [
               "type"
             ]
           }
         }
-      ]
+      ],
+      "description": "Configuration for a single service./n/nA service entry can either declare `type = /".../"` explicitly or omit `type`/nas shorthand for an `exec` service. Deserialization checks the discriminator/nfirst: once `type` is present, an invalid typed declaration cannot fall/nthrough to the untyped exec shorthand./n/n# Example/n```toml/n[services.web]/ncommand = /"npm start/"/n```"
     },
     "SiteServiceConfig": {
       "description": "Configuration for a managed site service./n/n# Example/n```toml/n[services.docs]/ntype = /"site/"/npath = /"./docs/"/nbuild = /"cargo doc/"/n```",
-      "type": "object",
       "properties": {
         "build": {
+          "default": "",
           "description": "The command to run to build the site.",
-          "type": "string",
-          "default": ""
+          "type": "string"
         },
         "depends_on": {
           "description": "List of services that must be started before this one.",
-          "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "type": "array"
         },
         "domains": {
           "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "items": {
+            "type": "string"
+          },
           "type": [
             "array",
             "null"
-          ],
-          "items": {
-            "type": "string"
-          }
+          ]
         },
         "env": {
-          "description": "Environment variables to pass to the service.",
-          "type": "object",
           "additionalProperties": {
             "type": "string"
-          }
+          },
+          "description": "Environment variables to pass to the service.",
+          "type": "object"
         },
         "health_check": {
-          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP).",
           "anyOf": [
             {
               "$ref": "#/$defs/HealthCheckConfig"
@@ -650,10 +425,10 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP)."
         },
         "open_path": {
-          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
           "anyOf": [
             {
               "$ref": "#/$defs/OpenPath"
@@ -661,7 +436,8 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root."
         },
         "path": {
           "description": "The path to the directory to serve.",
@@ -669,13 +445,13 @@ $ locald ai schema
         },
         "port": {
           "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          ]
         },
         "stop_signal": {
           "description": "The signal to send to stop the service. Defaults to /"SIGTERM/".",
@@ -687,97 +463,83 @@ $ locald ai schema
       },
       "required": [
         "path"
-      ]
+      ],
+      "type": "object"
     },
     "TypedServiceConfig": {
       "description": "Enum of supported typed service configurations./n/n# Example/n```toml/n[services.db]/ntype = /"postgres/"/nversion = /"15/"/n```",
       "oneOf": [
         {
-          "description": "A generic executable service.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "exec"
-            }
-          },
           "$ref": "#/$defs/ExecServiceConfig",
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "A managed Postgres database service.",
-          "type": "object",
+          "description": "A generic executable service.",
           "properties": {
             "type": {
-              "type": "string",
-              "const": "postgres"
+              "const": "exec",
+              "type": "string"
             }
           },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "$ref": "#/$defs/PostgresServiceConfig",
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "A background worker service.",
-          "type": "object",
+          "description": "A managed Postgres database service.",
           "properties": {
             "type": {
-              "type": "string",
-              "const": "worker"
+              "const": "postgres",
+              "type": "string"
             }
           },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "$ref": "#/$defs/WorkerServiceConfig",
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "A container-based service.",
-          "type": "object",
+          "description": "A background worker service.",
           "properties": {
             "type": {
-              "type": "string",
-              "const": "container"
+              "const": "worker",
+              "type": "string"
             }
           },
-          "$ref": "#/$defs/ContainerServiceConfig",
           "required": [
             "type"
-          ]
+          ],
+          "type": "object"
         },
         {
-          "description": "A managed site service.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "site"
-            }
-          },
           "$ref": "#/$defs/SiteServiceConfig",
+          "description": "A managed site service.",
+          "properties": {
+            "type": {
+              "const": "site",
+              "type": "string"
+            }
+          },
           "required": [
             "type"
-          ]
+          ],
+          "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A stable service identity fulfilled by an authenticated external publisher.",
-          "type": "object",
           "properties": {
             "domains": {
               "description": "Optional relative domain claims. Omission preserves the conventional/nservice-domain mapping; an explicit list must contain an exact claim.",
+              "items": {
+                "type": "string"
+              },
               "type": [
                 "array",
                 "null"
-              ],
-              "items": {
-                "type": "string"
-              }
+              ]
             },
             "health_check": {
-              "description": "Optional HTTP health policy. Omission uses `GET /` with locald defaults.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/PublishedHealthCheckConfig"
@@ -785,23 +547,23 @@ $ locald ai schema
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Optional HTTP health policy. Omission uses `GET /` with locald defaults."
             },
             "type": {
-              "type": "string",
-              "const": "published"
+              "const": "published",
+              "type": "string"
             }
           },
-          "additionalProperties": false,
           "required": [
             "type"
-          ]
+          ],
+          "type": "object"
         }
       ]
     },
     "WorkerServiceConfig": {
       "description": "Configuration for a background worker service./n/n# Example/n```toml/n[services.worker]/ntype = /"worker/"/ncommand = /"bundle exec sidekiq/"/n```",
-      "type": "object",
       "properties": {
         "command": {
           "description": "The command to run to start the worker.",
@@ -809,37 +571,36 @@ $ locald ai schema
         },
         "depends_on": {
           "description": "List of services that must be started before this one.",
-          "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "type": "array"
         },
         "domains": {
           "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "items": {
+            "type": "string"
+          },
           "type": [
             "array",
             "null"
-          ],
-          "items": {
-            "type": "string"
-          }
+          ]
         },
         "env": {
-          "description": "Environment variables to pass to the service.",
-          "type": "object",
           "additionalProperties": {
             "type": "string"
-          }
+          },
+          "description": "Environment variables to pass to the service.",
+          "type": "object"
         },
         "generated": {
-          "description": "Runtime JSON or JSONC files generated for this service./n/nGenerated files are materialized in the owning project instance's/nlocald data directory. Their replacements may reference only this/nservice's primary port and declared named listeners.",
-          "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/GeneratedFileConfig"
-          }
+          },
+          "description": "Runtime JSON or JSONC files generated for this service./n/nGenerated files are materialized in the owning project instance's/nlocald data directory. Their replacements may reference only this/nservice's primary port and declared named listeners.",
+          "type": "object"
         },
         "health_check": {
-          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP).",
           "anyOf": [
             {
               "$ref": "#/$defs/HealthCheckConfig"
@@ -847,17 +608,17 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Optional command to run to check if the service is healthy./nIf not provided, locald will attempt to infer a health check (Docker, Notify, or TCP)."
         },
         "listeners": {
           "description": "Additional process-owned listeners that locald allocates dynamically./n/nThese listeners are private runtime bindings. They do not claim/ndomains and are exposed to the owning service only through explicit/n`${services.<service>.listeners.<listener>.port}` interpolation.",
-          "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "type": "array"
         },
         "open_path": {
-          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root.",
           "anyOf": [
             {
               "$ref": "#/$defs/OpenPath"
@@ -865,17 +626,18 @@ $ locald ai schema
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Browser destination within this service's origin. Does not affect routing,/nhealth probes, or process identity. Omission opens the origin root."
         },
         "port": {
           "description": "The port the service listens on. If None, locald will assign a port and pass it via PORT env var.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
+          ]
         },
         "stop_signal": {
           "description": "The signal to send to stop the service. Defaults to /"SIGTERM/".",
@@ -894,22 +656,31 @@ $ locald ai schema
       },
       "required": [
         "command"
-      ]
-    },
-    "WorktreesConfig": {
-      "description": "Deprecated configuration for branch-derived worktree domains./n/nlocald now allocates a persistent worktree slug automatically. This shape/nremains parseable during the compatibility window, but no longer controls/ndomain ownership.",
-      "type": "object",
-      "properties": {
-        "domain": {
-          "description": "Deprecated domain template. Accepted but ignored.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      }
+      ],
+      "type": "object"
     }
-  }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Root configuration for a locald project (`locald.toml`).",
+  "properties": {
+    "project": {
+      "$ref": "#/$defs/ProjectConfig",
+      "description": "Project-level configuration."
+    },
+    "services": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ServiceConfig"
+      },
+      "default": {},
+      "description": "Service definitions for the project.",
+      "type": "object"
+    }
+  },
+  "required": [
+    "project"
+  ],
+  "title": "LocaldConfig",
+  "type": "object"
 }
 
 ````

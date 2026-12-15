@@ -1,7 +1,7 @@
 use anyhow::Context;
 use locald_core::{IpcRequest, IpcResponse};
 
-use crate::cli::{AiCommands, DebugCommands, ServerCommands};
+use crate::cli::{DebugCommands, ServerCommands};
 use crate::error::{CliError, CliResult, DaemonError};
 use crate::{client, debug, hints, init, selfupgrade, style, utils};
 
@@ -102,29 +102,6 @@ pub(super) fn handle_selfupgrade(check: bool, version: Option<&str>) -> CliResul
         }
     } else {
         selfupgrade::upgrade(version)?;
-    }
-    Ok(())
-}
-
-pub(super) fn handle_ai(command: &AiCommands) -> CliResult<()> {
-    utils::ensure_daemon_running()?;
-    match command {
-        AiCommands::Schema => {
-            let schema =
-                client::send_expect(&IpcRequest::AiSchema, None, |response| match response {
-                    IpcResponse::AiSchema(schema) => Ok(schema),
-                    other => Err(client::unexpected_response(other)),
-                })?;
-            println!("{schema}");
-        }
-        AiCommands::Context => {
-            let context =
-                client::send_expect(&IpcRequest::AiContext, None, |response| match response {
-                    IpcResponse::AiContext(context) => Ok(context),
-                    other => Err(client::unexpected_response(other)),
-                })?;
-            println!("{context}");
-        }
     }
     Ok(())
 }
