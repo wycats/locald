@@ -991,7 +991,7 @@
       {
         "name": "debug",
         "aliases": [],
-        "hidden": false,
+        "hidden": true,
         "args": [
           {
             "long": "help",
@@ -1371,7 +1371,7 @@
           {
             "name": "debug",
             "aliases": [],
-            "hidden": false,
+            "hidden": true,
             "args": [],
             "subcommands": [
               {
@@ -1449,14 +1449,14 @@
           {
             "name": "ping",
             "aliases": [],
-            "hidden": false,
+            "hidden": true,
             "args": [],
             "subcommands": []
           },
           {
             "name": "project",
             "aliases": [],
-            "hidden": false,
+            "hidden": true,
             "args": [],
             "subcommands": [
               {
@@ -1514,7 +1514,7 @@
           {
             "name": "registry",
             "aliases": [],
-            "hidden": false,
+            "hidden": true,
             "args": [],
             "subcommands": [
               {
@@ -1962,7 +1962,7 @@
       {
         "name": "ping",
         "aliases": [],
-        "hidden": false,
+        "hidden": true,
         "args": [
           {
             "long": "help",
@@ -1994,7 +1994,7 @@
       {
         "name": "project",
         "aliases": [],
-        "hidden": false,
+        "hidden": true,
         "args": [
           {
             "long": "help",
@@ -2497,7 +2497,7 @@
       {
         "name": "registry",
         "aliases": [],
-        "hidden": false,
+        "hidden": true,
         "args": [
           {
             "long": "help",
