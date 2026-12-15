@@ -1292,13 +1292,6 @@
                 "args": [],
                 "subcommands": [
                   {
-                    "name": "container",
-                    "aliases": [],
-                    "hidden": false,
-                    "args": [],
-                    "subcommands": []
-                  },
-                  {
                     "name": "exec",
                     "aliases": [],
                     "hidden": false,
@@ -1430,14 +1423,6 @@
         "hidden": false,
         "args": [
           {
-            "long": "from-distribution",
-            "short": null,
-            "aliases": [],
-            "global": false,
-            "hidden": false,
-            "positional": false
-          },
-          {
             "long": "help",
             "short": "h",
             "aliases": [],
@@ -1447,22 +1432,6 @@
           },
           {
             "long": "name",
-            "short": null,
-            "aliases": [],
-            "global": false,
-            "hidden": false,
-            "positional": false
-          },
-          {
-            "long": "no-scaffold",
-            "short": null,
-            "aliases": [],
-            "global": false,
-            "hidden": false,
-            "positional": false
-          },
-          {
-            "long": "offline",
             "short": null,
             "aliases": [],
             "global": false,
@@ -1482,22 +1451,6 @@
             "short": null,
             "aliases": [],
             "global": true,
-            "hidden": false,
-            "positional": false
-          },
-          {
-            "long": "target",
-            "short": null,
-            "aliases": [],
-            "global": false,
-            "hidden": false,
-            "positional": false
-          },
-          {
-            "long": "verbose",
-            "short": "v",
-            "aliases": [],
-            "global": false,
             "hidden": false,
             "positional": false
           },
@@ -2763,70 +2716,6 @@
             ],
             "subcommands": [
               {
-                "name": "container",
-                "aliases": [],
-                "hidden": false,
-                "args": [
-                  {
-                    "long": "command",
-                    "short": null,
-                    "aliases": [],
-                    "global": false,
-                    "hidden": false,
-                    "positional": false
-                  },
-                  {
-                    "long": "container-port",
-                    "short": "c",
-                    "aliases": [],
-                    "global": false,
-                    "hidden": false,
-                    "positional": false
-                  },
-                  {
-                    "long": "help",
-                    "short": "h",
-                    "aliases": [],
-                    "global": false,
-                    "hidden": false,
-                    "positional": false
-                  },
-                  {
-                    "long": "name",
-                    "short": "n",
-                    "aliases": [],
-                    "global": false,
-                    "hidden": false,
-                    "positional": false
-                  },
-                  {
-                    "long": "sandbox",
-                    "short": null,
-                    "aliases": [],
-                    "global": true,
-                    "hidden": false,
-                    "positional": false
-                  },
-                  {
-                    "long": "sandbox-no-host-suspend",
-                    "short": null,
-                    "aliases": [],
-                    "global": true,
-                    "hidden": false,
-                    "positional": false
-                  },
-                  {
-                    "long": null,
-                    "short": null,
-                    "aliases": [],
-                    "global": false,
-                    "hidden": false,
-                    "positional": true
-                  }
-                ],
-                "subcommands": []
-              },
-              {
                 "name": "exec",
                 "aliases": [],
                 "hidden": false,
@@ -2888,13 +2777,6 @@
                 "hidden": false,
                 "args": [],
                 "subcommands": [
-                  {
-                    "name": "container",
-                    "aliases": [],
-                    "hidden": false,
-                    "args": [],
-                    "subcommands": []
-                  },
                   {
                     "name": "exec",
                     "aliases": [],
@@ -3051,13 +2933,6 @@
                 "hidden": false,
                 "args": [],
                 "subcommands": [
-                  {
-                    "name": "container",
-                    "aliases": [],
-                    "hidden": false,
-                    "args": [],
-                    "subcommands": []
-                  },
                   {
                     "name": "exec",
                     "aliases": [],

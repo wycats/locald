@@ -66,6 +66,7 @@ pub fn run(cli: Cli) -> CliResult<()> {
             data_dir,
             installation_dir,
         } => run_internal_postgres_setup(version, *port, data_dir, installation_dir)?,
+        #[cfg(feature = "experimental-plugins")]
         Commands::Init {
             from_distribution,
             name,
@@ -84,6 +85,10 @@ pub fn run(cli: Cli) -> CliResult<()> {
                 *yes,
                 *verbose,
             )?;
+        }
+        #[cfg(not(feature = "experimental-plugins"))]
+        Commands::Init { name, yes } => {
+            server::handle_init(name.as_deref(), *yes)?;
         }
         #[cfg(feature = "experimental-cnb")]
         Commands::Build {

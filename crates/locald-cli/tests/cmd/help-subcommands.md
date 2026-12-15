@@ -7,26 +7,11 @@ Initialize a new locald project
 Usage: locald init [OPTIONS]
 
 Options:
-      --from-distribution <FROM_DISTRIBUTION>
-          Initialize from a distribution archive (local path or URL)
-      --sandbox <SANDBOX>
-          Run in a sandbox environment
-      --name <NAME>
-          Project name (overrides prompt/default when using --from-distribution)
-      --sandbox-no-host-suspend
-          Assert that this sandbox's host cannot suspend while locald is running
-      --target <TARGET>
-          Target directory (default: `./<project_name>`)
-      --no-scaffold
-          Skip scaffold files (only install plugins + locald.toml)
-      --offline
-          Use only bundled plugins, skip remote fetches
-  -y, --yes
-          Accept all defaults without prompting
-  -v, --verbose
-          Show detailed initialization steps
-  -h, --help
-          Print help
+      --name <NAME>              Project name (overrides prompt/default)
+      --sandbox <SANDBOX>        Run in a sandbox environment
+      --sandbox-no-host-suspend  Assert that this sandbox's host cannot suspend while locald is running
+  -y, --yes                      Accept all defaults without prompting
+  -h, --help                     Print help
 
 ```
 

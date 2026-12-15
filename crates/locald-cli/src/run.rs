@@ -36,17 +36,41 @@ pub fn run_task(service_name: &str, command: &[String]) -> Result<()> {
         r => anyhow::bail!("Unexpected response: {r:?}"),
     };
 
-    // Run command
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(command.join(" "))
+    // Execute directly without `sh -c` concatenation so argument quoting is preserved.
+    let (program, args) = build_direct_command(command)?;
+    let status = Command::new(program)
+        .args(args)
         .envs(env)
         .status()
-        .context("Failed to execute command")?;
+        .with_context(|| format!("Failed to execute command `{program}`"))?;
 
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
 
     Ok(())
+}
+
+fn build_direct_command(command: &[String]) -> Result<(&str, &[String])> {
+    let (program, args) = command
+        .split_first()
+        .context("No command provided to `locald run`")?;
+    Ok((program.as_str(), args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_direct_command;
+
+    #[test]
+    fn build_direct_command_preserves_quoted_arguments() {
+        let argv = vec![
+            "psql".to_string(),
+            "-c".to_string(),
+            "select 1 as \"a b\"".to_string(),
+        ];
+        let (program, args) = build_direct_command(&argv).expect("split argv");
+        assert_eq!(program, "psql");
+        assert_eq!(args, &["-c", "select 1 as \"a b\""]);
+    }
 }

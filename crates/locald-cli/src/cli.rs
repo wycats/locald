@@ -54,23 +54,27 @@ pub struct Cli {
 pub enum Commands {
     /// Initialize a new locald project
     Init {
-        /// Initialize from a distribution archive (local path or URL)
+        /// Initialize from a distribution archive (local path or URL, nightly only)
+        #[cfg(feature = "experimental-plugins")]
         #[arg(long = "from-distribution")]
         from_distribution: Option<String>,
 
-        /// Project name (overrides prompt/default when using --from-distribution)
+        /// Project name (overrides prompt/default)
         #[arg(long)]
         name: Option<String>,
 
-        /// Target directory (default: `./<project_name>`)
+        /// Target directory (default: `./<project_name>`, nightly only)
+        #[cfg(feature = "experimental-plugins")]
         #[arg(long)]
         target: Option<std::path::PathBuf>,
 
-        /// Skip scaffold files (only install plugins + locald.toml)
+        /// Skip scaffold files (only install plugins + locald.toml, nightly only)
+        #[cfg(feature = "experimental-plugins")]
         #[arg(long)]
         no_scaffold: bool,
 
-        /// Use only bundled plugins, skip remote fetches
+        /// Use only bundled plugins, skip remote fetches (nightly only)
+        #[cfg(feature = "experimental-plugins")]
         #[arg(long)]
         offline: bool,
 
@@ -78,7 +82,8 @@ pub enum Commands {
         #[arg(short, long)]
         yes: bool,
 
-        /// Show detailed initialization steps
+        /// Show detailed initialization steps (nightly only)
+        #[cfg(feature = "experimental-plugins")]
         #[arg(short, long)]
         verbose: bool,
     },
@@ -646,7 +651,8 @@ pub enum AddServiceType {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Add a container service
+    /// Add a container service (nightly only)
+    #[cfg(feature = "experimental-containers")]
     Container {
         /// Docker image to run
         image: String,
