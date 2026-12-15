@@ -34,3 +34,16 @@ test("project discovery recognizes Procfile-only projects and prefers locald.tom
     "/work/both/locald.toml",
   ]);
 });
+
+test("project discovery ignores nested Procfiles inside an enclosing locald.toml project", async () => {
+  const paths = await findProjectConfigPaths(async () => [
+    { fsPath: "/work/app/locald.toml" },
+    { fsPath: "/work/app/backend/Procfile" },
+    { fsPath: "/work/standalone/Procfile" },
+  ]);
+
+  assert.deepEqual(paths, [
+    "/work/app/locald.toml",
+    "/work/standalone/Procfile",
+  ]);
+});

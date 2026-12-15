@@ -5,6 +5,7 @@ import {
   defaultServiceWithOrigin,
   managedLifecycleServices,
   managedServiceHealthSummary,
+  matchProjectService,
   openedServiceMessage,
   restartedServicesMessage,
   serviceDisplayOrigin,
@@ -137,4 +138,34 @@ test("published-only projects expose no managed restart targets", () => {
     ),
     "No locald-managed services were restarted. 1 published service remains owned by the external workflow. https://workbench.example.localhost",
   );
+});
+
+test("matchProjectService resolves structured service_name without colon-suffix collisions", () => {
+  const apiWorker = service({
+    name: "alpha:api:worker",
+    service_name: "api:worker",
+  });
+  const plainWorker = service({
+    name: "alpha:worker",
+    service_name: "worker",
+  });
+
+  assert.equal(
+    matchProjectService([apiWorker, plainWorker], "worker"),
+    plainWorker,
+  );
+  assert.equal(
+    matchProjectService([apiWorker, plainWorker], "api:worker"),
+    apiWorker,
+  );
+  assert.equal(
+    matchProjectService([apiWorker, plainWorker], "alpha:api:worker"),
+    apiWorker,
+  );
+  // Fallback when service_name is absent (EnsuredServiceStatus) splits on first colon only.
+  const withoutLocal = [
+    { name: "alpha:api:worker" },
+    { name: "alpha:worker" },
+  ];
+  assert.equal(matchProjectService(withoutLocal, "worker"), withoutLocal[1]);
 });

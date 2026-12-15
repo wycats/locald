@@ -4,11 +4,13 @@ import {
   formatCommandFailure,
   logCommandArgs,
   parseJsonOutput,
+  ProjectEnsureSupersededError,
   resolveBinaryIdentityFrom,
   restartCommandArgs,
   restartProjectCommandArgs,
   StreamingLineTail,
   tailLines,
+  unwrapEnsureProjectResponse,
   type ProjectStatusInfo,
 } from "../src/plumbing.js";
 
@@ -183,5 +185,24 @@ test("binary selection uses PATH before the Cargo development fallback", () => {
       path: "/opt/homebrew/bin/locald",
       source: "PATH",
     },
+  );
+});
+
+test("unwrapEnsureProjectResponse handles ProjectEnsureSuperseded with a typed error", () => {
+  assert.throws(
+    () =>
+      unwrapEnsureProjectResponse({
+        ProjectEnsureSuperseded: {
+          project_name: "demo",
+          project_path: "/work/demo",
+          state: "paused",
+          reasons: [{ code: "paused", message: "Paused by user" }],
+        },
+      }),
+    (err: unknown) =>
+      err instanceof ProjectEnsureSupersededError &&
+      err.superseded.state === "paused" &&
+      err.message.includes("demo did not become Ready") &&
+      err.message.includes("Paused by user"),
   );
 });
