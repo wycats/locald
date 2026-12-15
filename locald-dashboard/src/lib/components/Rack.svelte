@@ -582,8 +582,8 @@
 	.rack-section-header {
 		display: block;
 		width: 100%;
-		height: 28px;
-		margin-top: 1.25rem;
+		height: 24px;
+		margin-top: 0.875rem;
 		padding: 0 8px;
 		border: 0;
 		background: none;
@@ -619,16 +619,18 @@
 		font-size: 0.6875rem;
 		color: #777782;
 	}
-	/* Spacing Algebra in the sidebar:
-	   - Section boundary: 1.25rem (`distinct` / section)
-	   - Project-to-project boundary: 0.75rem (`related`+)
-	   - Project title -> its own service rows: `fused` (2px) via Stack(fused)
-	   so every `>_ web` row visually belongs unambiguously to its own project. */
+	/* Spacing Algebra in the sidebar (compact developer-tree density):
+	   - Section boundary: 0.875rem (`distinct`)
+	   - Project-to-project boundary: 0.5rem (`related`)
+	   - Project title -> its own service rows: `fused` (0-2px) via Stack(fused)
+	   so every `>_ web` row sits tightly under its own project with clear
+	   separation from the next project. */
 	.rack-project-unit {
-		margin-top: 0.75rem;
+		margin-top: 0.5rem;
+		--axm-density: 0.5;
 	}
 	.rack-section-header + .rack-project-unit {
-		margin-top: 0.25rem;
+		margin-top: 0.125rem;
 	}
 	.rack-group-header {
 		padding: 0 8px;
@@ -653,15 +655,15 @@
 		gap: 8px;
 		width: 100%;
 		min-width: 0;
-		min-height: 24px;
-		padding: 0;
+		min-height: 20px;
+		padding: 1px 0;
 		border: 0;
 		background: none;
 		color: #d4d4da;
 		font: inherit;
 		font-size: 0.8125rem;
 		font-weight: 550;
-		line-height: 1.35;
+		line-height: 1.3;
 		text-align: left;
 		cursor: pointer;
 	}
@@ -704,12 +706,12 @@
 	}
 	.checkout-label {
 		display: block;
-		margin: -2px 0 6px;
+		margin: 0 0 2px;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		color: #9898a3;
-		font: 11px/16px var(--font-mono, monospace);
+		font: 0.6875rem/1.3 var(--font-mono, monospace);
 	}
 	.project-services {
 		margin: 0 0 0 8px;
@@ -719,7 +721,7 @@
 		grid-template-columns: minmax(0, 1fr) auto;
 		gap: 8px;
 		align-items: center;
-		min-height: 24px;
+		min-height: 22px;
 		padding: 0 4px 0 8px;
 		border-radius: 5px;
 	}
@@ -730,7 +732,7 @@
 		gap: 8px;
 		min-width: 0;
 		width: 100%;
-		min-height: 28px;
+		min-height: 22px;
 	}
 	.service-select {
 		border: 0;
