@@ -25,7 +25,7 @@ Commands:
   stop          Pause the current project. With a name, stop only that service
   pin           Keep a project available even without an active demand
   unpin         Return a project to automatic demand-based availability
-  restart       Restart a running service
+  restart       Restart the current project, or a single named service
   status        Explain desired and actual project availability
   logs          Stream logs from services
   admin         Administrative commands

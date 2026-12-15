@@ -191,6 +191,16 @@ pub fn stream_logs(
     project_path: Option<std::path::PathBuf>,
     follow: bool,
 ) -> CliResult<()> {
+    stream_logs_with_options(service, project_path, follow, None, false)
+}
+
+pub fn stream_logs_with_options(
+    service: Option<String>,
+    project_path: Option<std::path::PathBuf>,
+    follow: bool,
+    max_lines: Option<usize>,
+    json: bool,
+) -> CliResult<()> {
     let (mut stream, _socket_display) = connect_to_daemon()?;
     let mode = if follow {
         locald_core::ipc::LogMode::Follow
@@ -206,6 +216,41 @@ pub fn stream_logs(
     stream.write_all(&request_bytes)?;
 
     let reader = BufReader::new(stream);
+    if !follow && (max_lines.is_some() || json) {
+        let mut entries: std::collections::VecDeque<LogEntry> = std::collections::VecDeque::new();
+        for line in reader.lines() {
+            let line = line?;
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<LogEntry>(&line) {
+                if let Some(limit) = max_lines {
+                    if limit == 0 {
+                        continue;
+                    }
+                    if entries.len() == limit {
+                        entries.pop_front();
+                    }
+                }
+                entries.push_back(entry);
+            } else if let Ok(IpcResponse::Error(error)) = serde_json::from_str(&line) {
+                return Err(DaemonError::RequestFailed {
+                    message: error.to_string(),
+                }
+                .into());
+            }
+        }
+        if json {
+            let list: Vec<LogEntry> = entries.into_iter().collect();
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        } else {
+            for entry in entries {
+                print_log_entry(&entry);
+            }
+        }
+        return Ok(());
+    }
+
     for line in reader.lines() {
         let line = line?;
         if line.is_empty() {
@@ -213,24 +258,11 @@ pub fn stream_logs(
         }
 
         if let Ok(entry) = serde_json::from_str::<LogEntry>(&line) {
-            let timestamp = chrono::DateTime::from_timestamp(entry.timestamp, 0).map_or_else(
-                || entry.timestamp.to_string(),
-                |dt| dt.format("%H:%M:%S").to_string(),
-            );
-
-            let stream_style = if entry.stream == LogStream::Stderr {
-                "ERR".with(Color::Red)
+            if json {
+                println!("{}", serde_json::to_string(&entry)?);
             } else {
-                "OUT".with(Color::Green)
-            };
-
-            println!(
-                "{} {} {} | {}",
-                timestamp.with(Color::DarkGrey),
-                entry.service.cyan().bold(),
-                stream_style,
-                entry.message
-            );
+                print_log_entry(&entry);
+            }
         } else if let Ok(IpcResponse::Error(error)) = serde_json::from_str(&line) {
             return Err(DaemonError::RequestFailed {
                 message: error.to_string(),
@@ -239,6 +271,27 @@ pub fn stream_logs(
         }
     }
     Ok(())
+}
+
+fn print_log_entry(entry: &LogEntry) {
+    let timestamp = chrono::DateTime::from_timestamp(entry.timestamp, 0).map_or_else(
+        || entry.timestamp.to_string(),
+        |dt| dt.format("%H:%M:%S").to_string(),
+    );
+
+    let stream_style = if entry.stream == LogStream::Stderr {
+        "ERR".with(Color::Red)
+    } else {
+        "OUT".with(Color::Green)
+    };
+
+    println!(
+        "{} {} {} | {}",
+        timestamp.with(Color::DarkGrey),
+        entry.service.as_str().cyan().bold(),
+        stream_style,
+        entry.message
+    );
 }
 
 pub fn stream_project_ensure(request: &IpcRequest) -> CliResult<IpcResponse> {

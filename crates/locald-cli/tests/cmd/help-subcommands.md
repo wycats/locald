@@ -31,6 +31,7 @@ Options:
   -v, --verbose                  Show verbose output
       --follow                   Follow this project's logs after it becomes ready
       --sandbox-no-host-suspend  Assert that this sandbox's host cannot suspend while locald is running
+      --json                     Machine-readable JSON output
   -h, --help                     Print help
 
 ```
