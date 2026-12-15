@@ -44,6 +44,7 @@ pub(super) fn bootout_launch_agent(owner: &SetupOwner) -> Result<()> {
 pub(super) struct DaemonQuiescence {
     pub(super) _catalog_writer_lock: File,
     pub(super) command_socket: PathBuf,
+    pub(super) daemon_was_running: bool,
 }
 
 /// One fail-closed macOS teardown transaction.
@@ -144,13 +145,13 @@ pub(super) fn stop_user_daemon_at(
     let deadline = std::time::Instant::now() + timeout;
     let mut stable_since = None;
     let mut acquired_lock = None;
-
     // A starting daemon may own the catalog before ordinary IPC exists.
     // Its authenticated lifecycle control is available independently of that
     // readiness boundary. Legacy installations still use verified IPC below.
-    if let Some(data) = catalog_writer_lock.parent() {
-        locald_utils::daemon::stop(data, user_uid, timeout)?;
-    }
+    let mut daemon_was_running = match catalog_writer_lock.parent() {
+        Some(data) => locald_utils::daemon::stop(data, user_uid, timeout)?,
+        None => false,
+    };
 
     loop {
         anyhow::ensure!(
@@ -160,6 +161,7 @@ pub(super) fn stop_user_daemon_at(
 
         let socket_absent = match locald_utils::ipc::connect_before(socket, deadline) {
             Ok(mut stream) => {
+                daemon_was_running = true;
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 let bounded_request = request_timeout.min(remaining);
                 match crate::client::send_request_on_verified_stream_with_timeout(
@@ -216,6 +218,7 @@ pub(super) fn stop_user_daemon_at(
                 return Ok(DaemonQuiescence {
                     _catalog_writer_lock: catalog_writer_lock,
                     command_socket: socket.to_path_buf(),
+                    daemon_was_running,
                 });
             }
         } else {

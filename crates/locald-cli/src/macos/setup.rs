@@ -20,9 +20,15 @@ pub(crate) const AGENT_BUNDLE_BYTES: &[u8] =
     include_bytes!(env!("LOCALD_EMBEDDED_AGENT_BUNDLE_PATH"));
 pub(super) const HELPER_BYTES: &[u8] = include_bytes!(env!("LOCALD_EMBEDDED_HELPER_PATH"));
 
-pub(super) trait RuntimeQuiescence {}
+pub(super) trait RuntimeQuiescence {
+    fn daemon_was_running(&self) -> bool;
+}
 
-impl<T> RuntimeQuiescence for T {}
+impl RuntimeQuiescence for super::quiesce::DaemonQuiescence {
+    fn daemon_was_running(&self) -> bool {
+        self.daemon_was_running
+    }
+}
 
 pub(super) trait SetupPlatform {
     fn install_system_trust(&self, certificate: &Path, owner: &SetupOwner) -> Result<()>;
@@ -33,6 +39,7 @@ pub(super) trait SetupPlatform {
     ) -> Result<Box<dyn RuntimeQuiescence>>;
     fn retire_native_host_entries(&self) -> Result<()>;
     fn start_launch_agent(&self, owner: &SetupOwner, plist: &Path) -> Result<()>;
+    fn restart_user_daemon(&self, owner: &SetupOwner, daemon: &Path) -> Result<()>;
     fn install_helper(&self, bytes: &[u8], authority: &HelperAuthority) -> Result<()>;
     fn probe_helper(&self) -> Result<()>;
 }
@@ -70,6 +77,10 @@ impl SetupPlatform for SystemPlatform {
         launchctl::enable(&service, "menu bar agent")?;
         let domain = gui_domain(owner.uid);
         launchctl::bootstrap(&domain, plist, "menu bar agent")
+    }
+
+    fn restart_user_daemon(&self, owner: &SetupOwner, daemon: &Path) -> Result<()> {
+        restart_daemon_as_owner(owner, daemon)
     }
 
     fn install_helper(&self, bytes: &[u8], authority: &HelperAuthority) -> Result<()> {
@@ -301,6 +312,7 @@ pub(super) fn run_setup_with(
     let runtime_quiescence = platform
         .quiesce_runtime(owner, &paths.launch_agent)
         .context("could not quiesce the installed locald runtime for repair")?;
+    let daemon_was_running = runtime_quiescence.daemon_was_running();
     let helper_result = (|| {
         platform
             .install_helper(helper_bytes, authority)
@@ -317,12 +329,49 @@ pub(super) fn run_setup_with(
         .context("could not start the locald menu bar agent");
 
     match (helper_result, launch_agent_result) {
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Ok(())) => {
+            if daemon_was_running {
+                platform
+                    .restart_user_daemon(owner, &paths.daemon)
+                    .context("could not restart the locald daemon after setup")?;
+            }
+            Ok(())
+        }
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(repair_error), Err(restart_error)) => Err(repair_error.context(format!(
             "the helper repair failed and the locald LaunchAgent could not be restored: {restart_error:#}"
         ))),
     }
+}
+
+fn restart_daemon_as_owner(owner: &SetupOwner, daemon: &Path) -> Result<()> {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(owner.uid))
+        .context("could not resolve setup owner account for daemon restart")?
+        .with_context(|| format!("setup owner UID {} does not name an account", owner.uid))?;
+    let output = std::process::Command::new("/bin/launchctl")
+        .args([
+            "asuser",
+            &owner.uid.to_string(),
+            "/usr/bin/sudo",
+            "-u",
+            &user.name,
+            "-H",
+            "--",
+        ])
+        .arg(daemon)
+        .args(["server", "restart"])
+        .env("HOME", &owner.home)
+        .output()
+        .context("failed to invoke locald server restart as console user")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            anyhow::bail!("locald server restart exited with status {}", output.status);
+        }
+        anyhow::bail!("locald server restart failed: {detail}");
+    }
+    Ok(())
 }
 
 pub(super) fn install_publisher_record(owner: &SetupOwner, path: &Path) -> Result<()> {

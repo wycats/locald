@@ -30,6 +30,7 @@ use super::setup::{
 struct RecordingPlatform {
     calls: Arc<Mutex<Vec<&'static str>>>,
     fail_at: Vec<&'static str>,
+    daemon_was_running: bool,
 }
 
 impl RecordingPlatform {
@@ -44,6 +45,13 @@ impl RecordingPlatform {
 
 struct RecordingQuiescence {
     calls: Arc<Mutex<Vec<&'static str>>>,
+    daemon_was_running: bool,
+}
+
+impl RuntimeQuiescence for RecordingQuiescence {
+    fn daemon_was_running(&self) -> bool {
+        self.daemon_was_running
+    }
 }
 
 impl Drop for RecordingQuiescence {
@@ -65,6 +73,7 @@ impl SetupPlatform for RecordingPlatform {
         self.record("quiesce")?;
         Ok(Box::new(RecordingQuiescence {
             calls: Arc::clone(&self.calls),
+            daemon_was_running: self.daemon_was_running,
         }))
     }
 
@@ -74,6 +83,10 @@ impl SetupPlatform for RecordingPlatform {
 
     fn start_launch_agent(&self, _owner: &SetupOwner, _plist: &Path) -> Result<()> {
         self.record("agent")
+    }
+
+    fn restart_user_daemon(&self, _owner: &SetupOwner, _daemon: &Path) -> Result<()> {
+        self.record("daemon-restart")
     }
 
     fn install_helper(&self, _bytes: &[u8], _authority: &HelperAuthority) -> Result<()> {
@@ -168,6 +181,7 @@ fn teardown_transaction_with_command_socket(
         daemon_quiescence: DaemonQuiescence {
             _catalog_writer_lock: catalog_writer_lock,
             command_socket,
+            daemon_was_running: false,
         },
     }
 }
@@ -1381,4 +1395,60 @@ fn teardown_removes_agent_bundle_and_legacy_binary() {
 
     assert!(!paths.agent_bundle.exists());
     assert!(!paths.legacy_agent_binary.exists());
+}
+
+#[test]
+fn setup_restarts_user_daemon_only_when_it_was_running_before_quiescence() {
+    let (_root, owner, paths, authority) = fixture();
+    let bundle_tar = sample_bundle_tar(b"<plist>v1</plist>", b"agent-v1");
+
+    // When no daemon was running before setup, do not start one automatically.
+    let cold_platform = RecordingPlatform::default();
+    run_setup_with(
+        &owner,
+        &paths,
+        &bundle_tar,
+        b"helper",
+        &authority,
+        &cold_platform,
+    )
+    .expect("cold setup succeeds");
+    assert!(
+        !cold_platform
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&"daemon-restart"),
+        "cold setup must not start an idle daemon"
+    );
+
+    // When a daemon was running before setup quiesced it, restart it after
+    // helper probe and LaunchAgent restoration succeed.
+    let warm_platform = RecordingPlatform {
+        daemon_was_running: true,
+        ..RecordingPlatform::default()
+    };
+    run_setup_with(
+        &owner,
+        &paths,
+        &bundle_tar,
+        b"helper",
+        &authority,
+        &warm_platform,
+    )
+    .expect("warm setup succeeds");
+    let calls = warm_platform.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            "trust",
+            "hosts-cleanup",
+            "quiesce",
+            "helper",
+            "probe",
+            "release",
+            "agent",
+            "daemon-restart",
+        ]
+    );
 }
