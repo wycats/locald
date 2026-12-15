@@ -39,7 +39,7 @@
 		border-radius: 8px;
 		background: #27272a;
 		color: #e4e4e7;
-		font-size: 14px;
+		font-size: 0.875rem;
 		box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 	}
 	.toast.success {

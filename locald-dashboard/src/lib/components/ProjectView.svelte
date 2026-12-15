@@ -364,7 +364,7 @@
 	h1 {
 		margin: 0;
 		color: #f0f0f3;
-		font-size: 24px;
+		font-size: 1.5rem;
 		line-height: 32px;
 		font-weight: 600;
 		letter-spacing: -0.6px;
@@ -389,7 +389,7 @@
 		background: #e4e4e9;
 		border: 1px solid #e4e4e9;
 		border-radius: 6px;
-		font-size: 12px;
+		font-size: 0.75rem;
 		font-weight: 600;
 		text-decoration: none;
 	}
@@ -404,7 +404,7 @@
 		gap: 16px 32px;
 		margin-top: 28px;
 		min-height: 32px;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.status-fact,
 	.setting-fact {
@@ -470,7 +470,7 @@
 	.stale-status {
 		margin: 12px 0 0;
 		color: #d9bb76;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.details-toggle {
 		display: inline-flex;
@@ -485,7 +485,7 @@
 		padding: 20px 0 0;
 		border-top: 1px solid #29292f;
 		color: #aaaab7;
-		font-size: 12px;
+		font-size: 0.75rem;
 		line-height: 1.6;
 	}
 	.detail-copy p {
@@ -504,7 +504,7 @@
 		background: #1a1a21;
 		color: #c8c8d2;
 		font: inherit;
-		font-size: 12px;
+		font-size: 0.75rem;
 		padding: 6px 10px;
 		cursor: pointer;
 	}
@@ -539,7 +539,7 @@
 		min-height: 72px;
 		box-sizing: border-box;
 		padding: 16px 0;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.service-entry + .service-entry {
 		border-top: 1px solid #232329;
@@ -577,7 +577,7 @@
 	.service-status,
 	.app-managed {
 		color: #a1a1ad;
-		font-size: 11px;
+		font-size: 0.6875rem;
 	}
 	.app-managed {
 		grid-column: 2 / -1;
@@ -607,7 +607,7 @@
 	.project-notice {
 		padding: 16px 0;
 		border-top: 1px solid #29292f;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		color: #c6c6d4;
 	}
 	.project-notice p {
@@ -619,7 +619,7 @@
 		margin-top: 12px;
 	}
 	.publication-guidance {
-		font-size: 12px;
+		font-size: 0.75rem;
 		line-height: 1.6;
 		color: #a0a0b1;
 		margin: 0 0 16px 18px;
@@ -637,7 +637,7 @@
 			gap: 16px;
 		}
 		h1 {
-			font-size: 22px;
+			font-size: 1.375rem;
 		}
 		.project-summary {
 			gap: 12px 24px;

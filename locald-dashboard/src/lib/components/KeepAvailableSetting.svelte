@@ -57,7 +57,7 @@
 <style>
 	.setting {
 		color: #aaaab7;
-		font-size: 12px;
+		font-size: 0.75rem;
 		line-height: 1.6;
 	}
 	.setting-heading {

@@ -270,7 +270,7 @@
 	h3 {
 		margin: 0;
 		min-width: 0;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		font-weight: 600;
 		color: #e4e4e7;
 		overflow-wrap: anywhere;
@@ -308,7 +308,7 @@
 		border-radius: 5px;
 		padding: 5px 8px;
 		font: inherit;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	button {
 		cursor: pointer;
@@ -332,7 +332,7 @@
 		gap: 12px;
 		margin: 12px 0;
 		color: #8f8f9e;
-		font-size: 11px;
+		font-size: 0.6875rem;
 	}
 	.history-boundary::after {
 		content: '';
@@ -366,7 +366,7 @@
 		grid-column: 2;
 		min-width: 0;
 		color: #9999a9;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -445,7 +445,7 @@
 		align-items: baseline;
 		gap: 8px;
 		margin-left: auto;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		color: #9a9aaa;
 		white-space: nowrap;
 	}
@@ -459,13 +459,13 @@
 	}
 	.log-time {
 		color: #9292a4;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		margin-left: auto;
 		white-space: nowrap;
 	}
 	.log-limit {
 		padding: 8px 0 0;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		color: #aaaab5;
 	}
 	.empty-logs {

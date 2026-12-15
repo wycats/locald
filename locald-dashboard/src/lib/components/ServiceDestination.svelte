@@ -250,7 +250,7 @@
 <style>
 	.reset-explanation {
 		color: #a1a1aa;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		line-height: 1.5;
 	}
 	.service-actions .reset-data {
@@ -286,7 +286,7 @@
 	}
 	.process-info {
 		color: #a1a1aa;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		margin-top: 10px;
 	}
 	.publication-guidance {
@@ -312,7 +312,7 @@
 		gap: 4px;
 		padding: 3px;
 		color: #d4d4d8;
-		font-size: 12px;
+		font-size: 0.75rem;
 		text-decoration: none;
 		border-radius: 4px;
 	}
@@ -361,7 +361,7 @@
 		background: #18181b;
 		color: #e4e4e7;
 		box-shadow: 0 8px 28px #0008;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.destination-heading {
 		display: flex;
@@ -393,7 +393,7 @@
 	.copy-result {
 		margin: 6px 0 0;
 		color: #a1a1aa;
-		font-size: 11px;
+		font-size: 0.6875rem;
 	}
 	.copy-result:empty {
 		margin: 0;

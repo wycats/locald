@@ -65,7 +65,7 @@
 		color: #e4e4e7;
 		outline: none;
 		font-family: 'Inter', sans-serif;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		width: 100%;
 	}
 

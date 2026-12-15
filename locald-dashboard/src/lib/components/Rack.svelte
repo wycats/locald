@@ -489,7 +489,7 @@
 	}
 	.logo {
 		color: #ededf0;
-		font-size: 20px;
+		font-size: 1.25rem;
 		font-weight: 650;
 		letter-spacing: -0.6px;
 		line-height: 24px;
@@ -514,7 +514,7 @@
 		color: #e4e4e7;
 		background: none;
 		font: inherit;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.project-search:focus-within {
 		outline: 2px solid #a5adff;
@@ -530,7 +530,7 @@
 		color: #a1a1aa;
 		background: none;
 		font: inherit;
-		font-size: 12px;
+		font-size: 0.75rem;
 		cursor: pointer;
 	}
 	.all-projects:hover,
@@ -602,14 +602,14 @@
 		width: 100%;
 		align-items: center;
 		gap: 8px;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		font-weight: 500;
 		line-height: 16px;
 	}
 	.section-count {
 		margin-left: auto;
 		font-variant-numeric: tabular-nums;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		color: #777782;
 	}
 	.rack-group-header {
@@ -645,7 +645,7 @@
 		background: none;
 		color: #d4d4da;
 		font: inherit;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		font-weight: 550;
 		line-height: 20px;
 		text-align: left;
@@ -673,7 +673,7 @@
 	}
 	.group-state {
 		flex-shrink: 0;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		font-weight: 400;
 		color: #90909c;
 	}
@@ -736,7 +736,7 @@
 		align-items: center;
 		column-gap: 8px;
 		color: #aaaab5;
-		font-size: 12px;
+		font-size: 0.75rem;
 		font-weight: 400;
 		line-height: 18px;
 		overflow-wrap: anywhere;
@@ -768,7 +768,7 @@
 		cursor: default;
 	}
 	.service-state {
-		font-size: 11px;
+		font-size: 0.6875rem;
 		line-height: 16px;
 		font-weight: 400;
 		color: #93939e;
@@ -790,7 +790,7 @@
 		min-height: 48px;
 		color: #9696a2;
 		font: inherit;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		cursor: pointer;
 		text-align: left;
 	}
@@ -815,7 +815,7 @@
 		font-weight: 600;
 	}
 	.state-message {
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.retry-btn {
 		display: flex;

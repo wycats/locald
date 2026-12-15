@@ -227,7 +227,7 @@
 		flex: 1;
 		background: transparent;
 		border: none;
-		font-size: 18px;
+		font-size: 1.125rem;
 		color: #f4f4f5; /* zinc-100 */
 		outline: none;
 	}
@@ -276,7 +276,7 @@
 		padding: 8px 16px;
 		background: #09090b; /* zinc-950 */
 		border-top: 1px solid #27272a; /* zinc-800 */
-		font-size: 12px;
+		font-size: 0.75rem;
 		color: #52525b; /* zinc-600 */
 	}
 </style>

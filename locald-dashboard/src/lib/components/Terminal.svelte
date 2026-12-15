@@ -165,8 +165,10 @@
 <style>
 	.terminal-container {
 		width: 100%;
+		min-width: 0;
 		height: 100%;
 		background: #18181b; /* Match terminal theme background (zinc-900) */
-		overflow: hidden;
+		overflow-x: auto;
+		overflow-y: hidden;
 	}
 </style>

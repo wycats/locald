@@ -40,65 +40,92 @@
 </script>
 
 <div class="dcc" data-testid="daemon-control-center">
-	<div class="grid">
-		<div class="card">
-			<div class="card-title">Connection</div>
-			<div class="conn">
-				<span class="dot" class:ok={sseConnected === true} class:bad={sseConnected === false}
-				></span>
-				<span class="conn-text">
-					{#if sseConnected === true}
-						Connected
-					{:else if sseConnected === false}
-						Disconnected
-					{:else}
-						Unknown
-					{/if}
-				</span>
+	<axiomatic-layout>
+		<div class="grid" data-axm="Grid" data-axm-attachment="related" data-axm-max-columns="2">
+			<div class="card" data-axm-atom="container" data-axm-enclosure="card">
+				<axiomatic-layout>
+					<div data-axm="Stack" data-axm-attachment="tight">
+						<div class="card-title" data-axm-atom>Connection</div>
+						<div class="conn" data-axm="Lead">
+							<span
+								class="dot"
+								class:ok={sseConnected === true}
+								class:bad={sseConnected === false}
+								data-axm-atom
+							></span>
+							<span class="conn-text" data-axm-atom="wrap">
+								{#if sseConnected === true}
+									Connected
+								{:else if sseConnected === false}
+									Disconnected
+								{:else}
+									Unknown
+								{/if}
+							</span>
+						</div>
+						<div class="muted" data-axm-atom="wrap">
+							This connection carries service status and logs from locald.
+						</div>
+					</div>
+				</axiomatic-layout>
 			</div>
-			<div class="muted">This connection carries service status and logs from locald.</div>
-		</div>
 
-		<div class="card">
-			<div class="card-header">
-				<div class="card-title">Workspace Summary</div>
-				<button
-					class="restart-btn"
-					onclick={handleRestartAll}
-					disabled={restarting || runningCount === 0}
-					title="Restart all running managed services"
-				>
-					{restarting ? 'Restarting…' : 'Restart Managed'}
-				</button>
-			</div>
-			<div class="summary">
-				<div class="stat">
-					<div class="stat-num">{projectsCount}</div>
-					<div class="stat-label">Projects</div>
-				</div>
-				<div class="stat">
-					<div class="stat-num">{managed.length}</div>
-					<div class="stat-label">Managed</div>
-				</div>
-				<div class="stat">
-					<div class="stat-num">{publishedCount}</div>
-					<div class="stat-label">App-managed</div>
-				</div>
-				<div class="stat">
-					<div class="stat-num">{runningCount}</div>
-					<div class="stat-label">Running</div>
-				</div>
-				<div class="stat">
-					<div class="stat-num">{buildingCount}</div>
-					<div class="stat-label">Building</div>
-				</div>
-				<div class="stat">
-					<div class="stat-num">{stoppedCount}</div>
-					<div class="stat-label">Stopped</div>
-				</div>
+			<div class="card" data-axm-atom="container" data-axm-enclosure="card">
+				<axiomatic-layout>
+					<div data-axm="Stack" data-axm-attachment="tight">
+						<div
+							class="card-header"
+							data-axm="Switcher"
+							data-axm-attachment="tight"
+							data-axm-framing="framed"
+						>
+							<div class="card-title" data-axm-atom>Workspace Summary</div>
+							<button
+								class="restart-btn"
+								onclick={handleRestartAll}
+								disabled={restarting || runningCount === 0}
+								title="Restart all running managed services"
+								data-axm-atom
+							>
+								{restarting ? 'Restarting…' : 'Restart Managed'}
+							</button>
+						</div>
+						<div
+							class="summary"
+							data-axm="Grid"
+							data-axm-attachment="tight"
+							data-axm-max-columns="6"
+						>
+							<div class="stat" data-axm-atom="container" data-axm-enclosure="card">
+								<div class="stat-num">{projectsCount}</div>
+								<div class="stat-label">Projects</div>
+							</div>
+							<div class="stat" data-axm-atom="container" data-axm-enclosure="card">
+								<div class="stat-num">{managed.length}</div>
+								<div class="stat-label">Managed</div>
+							</div>
+							<div class="stat" data-axm-atom="container" data-axm-enclosure="card">
+								<div class="stat-num">{publishedCount}</div>
+								<div class="stat-label">App-managed</div>
+							</div>
+							<div class="stat" data-axm-atom="container" data-axm-enclosure="card">
+								<div class="stat-num">{runningCount}</div>
+								<div class="stat-label">Running</div>
+							</div>
+							<div class="stat" data-axm-atom="container" data-axm-enclosure="card">
+								<div class="stat-num">{buildingCount}</div>
+								<div class="stat-label">Building</div>
+							</div>
+							<div class="stat" data-axm-atom="container" data-axm-enclosure="card">
+								<div class="stat-num">{stoppedCount}</div>
+								<div class="stat-label">Stopped</div>
+							</div>
+						</div>
+					</div>
+				</axiomatic-layout>
 			</div>
 		</div>
-	</div>
+	</axiomatic-layout>
 
 	<div class="terminal">
 		<div class="terminal-title">Recent activity</div>
@@ -117,34 +144,30 @@
 	}
 
 	.grid {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-		gap: 12px;
+		--axm-start-measure: 17.5rem;
 	}
 
 	.card {
 		background: #09090b;
-		border: 1px solid #27272a;
-		border-radius: 8px;
-		padding: 12px;
-		min-height: 96px;
+		--axm-enclosure-border: #27272a;
+		--axm-enclosure-pad-block: 0.75rem;
+		--axm-enclosure-pad-inline: 0.75rem;
+		min-height: 6rem;
 	}
 
 	.card-header {
-		display: flex;
 		justify-content: space-between;
 		align-items: center;
-		margin-bottom: 8px;
 	}
 
 	.card-title {
-		font-size: 12px;
+		font-size: 0.75rem;
 		font-weight: 600;
 		color: #e4e4e7;
 	}
 
 	.restart-btn {
-		font-size: 11px;
+		font-size: 0.6875rem;
 		padding: 3px 8px;
 		border-radius: 4px;
 		border: 1px solid #3f3f46;
@@ -167,22 +190,20 @@
 
 	.muted {
 		margin-top: 8px;
-		font-size: 12px;
+		font-size: 0.75rem;
 		color: #a1a1aa;
 		line-height: 1.3;
 	}
 
 	.conn {
-		display: flex;
 		align-items: center;
-		gap: 8px;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		color: #d4d4d8;
 	}
 
 	.dot {
-		width: 10px;
-		height: 10px;
+		width: 0.625em;
+		height: 0.625em;
 		border-radius: 999px;
 		background: #52525b; /* Zinc-600 */
 	}
@@ -196,20 +217,18 @@
 	}
 
 	.summary {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
-		gap: 10px;
+		--axm-start-measure: 5.75rem;
 	}
 
 	.stat {
-		border: 1px solid #27272a;
-		border-radius: 8px;
-		padding: 10px;
+		--axm-enclosure-border: #27272a;
+		--axm-enclosure-pad-block: 0.625rem;
+		--axm-enclosure-pad-inline: 0.625rem;
 		background: #09090b;
 	}
 
 	.stat-num {
-		font-size: 18px;
+		font-size: 1.125rem;
 		font-weight: 700;
 		color: #f4f4f5;
 		line-height: 1;
@@ -217,7 +236,7 @@
 
 	.stat-label {
 		margin-top: 4px;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		color: #a1a1aa;
 	}
 
@@ -234,7 +253,7 @@
 
 	.terminal-title {
 		padding: 8px 10px;
-		font-size: 12px;
+		font-size: 0.75rem;
 		font-weight: 600;
 		color: #e4e4e7;
 		background: #18181b;
