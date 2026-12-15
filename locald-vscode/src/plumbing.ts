@@ -14,6 +14,7 @@ const MAX_CAPTURED_LOG_CHARACTERS = 1_000_000;
 
 export type {
   EnsureProjectResult,
+  EnsureProjectSuperseded,
   EnsuredServiceStatus,
   ProjectStatusInfo,
   PublicationStatus,
@@ -21,6 +22,7 @@ export type {
 } from "./generated/wire-types";
 import type {
   EnsureProjectResult,
+  EnsureProjectSuperseded,
   ProjectStatusInfo,
 } from "./generated/wire-types";
 
@@ -152,6 +154,38 @@ export function formatCommandFailure(
   return `${formatBinaryIdentity(binary)} ${args.join(" ")} failed: ${commandFailure}${remediation}`;
 }
 
+export class ProjectEnsureSupersededError extends Error {
+  readonly superseded: EnsureProjectSuperseded;
+
+  constructor(superseded: EnsureProjectSuperseded) {
+    const project = superseded.project_name || superseded.project_path;
+    const detail = superseded.reasons
+      .map((reason) => reason.message)
+      .filter((message) => message.length > 0)
+      .join("; ");
+    const suffix = detail ? ` (${detail})` : "";
+    super(
+      `${project} did not become Ready because its availability is now ${superseded.state}${suffix}`,
+    );
+    this.name = "ProjectEnsureSupersededError";
+    this.superseded = superseded;
+  }
+}
+
+export function unwrapEnsureProjectResponse(
+  response: unknown,
+): EnsureProjectResult {
+  if (response && typeof response === "object") {
+    const record = response as Record<string, unknown>;
+    if ("ProjectEnsureSuperseded" in record) {
+      throw new ProjectEnsureSupersededError(
+        record.ProjectEnsureSuperseded as EnsureProjectSuperseded,
+      );
+    }
+  }
+  return unwrapIpcResponse<EnsureProjectResult>(response, "ProjectEnsured");
+}
+
 export async function ensureEditorProject(
   projectPath: string,
   windowId: string,
@@ -167,7 +201,7 @@ export async function ensureEditorProject(
       },
       { timeoutMs: LIFECYCLE_COMMAND_TIMEOUT_MS },
     );
-    return unwrapIpcResponse<EnsureProjectResult>(response, "ProjectEnsured");
+    return unwrapEnsureProjectResponse(response);
   } catch (error) {
     if (!isDaemonUnavailableError(error)) {
       throw error;

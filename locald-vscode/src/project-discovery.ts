@@ -30,5 +30,23 @@ export async function findProjectConfigPaths(
       byDir.set(dir, fsPath);
     }
   }
-  return [...byDir.values()];
+  // Ignore a nested `Procfile` when an ancestor directory already declares
+  // `locald.toml`, so sub-package Procfiles don't shadow or create ambiguity
+  // against the enclosing locald project.
+  const tomlDirs = [...byDir.entries()]
+    .filter(([, filePath]) => filePath.endsWith("locald.toml"))
+    .map(([dir]) => dir);
+  return [...byDir.entries()]
+    .filter(([dir, filePath]) => {
+      if (filePath.endsWith("locald.toml")) {
+        return true;
+      }
+      return !tomlDirs.some(
+        (parent) =>
+          parent.length > 0 &&
+          dir !== parent &&
+          (dir.startsWith(`${parent}/`) || dir.startsWith(`${parent}\\`)),
+      );
+    })
+    .map(([, filePath]) => filePath);
 }

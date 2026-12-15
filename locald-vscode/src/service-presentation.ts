@@ -4,6 +4,32 @@ import type {
   ServiceStatus,
 } from "./plumbing.js";
 
+export function matchProjectService<
+  T extends { name: string; service_name?: string | null },
+>(services: readonly T[], selector: string): T | undefined {
+  // 1. Exact full-name match (e.g. "alpha:api:worker").
+  const exactFull = services.find((candidate) => candidate.name === selector);
+  if (exactFull) {
+    return exactFull;
+  }
+  // 2. Exact structured local `service_name` match (safe when local names contain colons).
+  const exactLocal = services.find(
+    (candidate) => candidate.service_name === selector,
+  );
+  if (exactLocal) {
+    return exactLocal;
+  }
+  // 3. Fallback for projections without `service_name` (e.g. EnsuredServiceStatus):
+  // split only on the first `:` (the project:service delimiter), not arbitrary suffixes.
+  return services.find((candidate) => {
+    if (candidate.service_name != null) {
+      return false;
+    }
+    const firstColon = candidate.name.indexOf(":");
+    return firstColon >= 0 && candidate.name.slice(firstColon + 1) === selector;
+  });
+}
+
 export function isPublishedService(service: ServiceStatus): boolean {
   return service.service_type === "published";
 }

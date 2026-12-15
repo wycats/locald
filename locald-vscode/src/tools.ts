@@ -10,6 +10,7 @@ import { log } from "./extension.js";
 import {
   defaultServiceWithOrigin,
   managedLifecycleServices,
+  matchProjectService,
   openedServiceMessage,
   restartedServicesMessage,
 } from "./service-presentation.js";
@@ -81,10 +82,9 @@ export function registerTools(
         const projectPath = await resolveRequiredProject(resolveProject);
         const initial = await status(projectPath);
         if (options.input?.service) {
-          const service = initial.service_details.find(
-            (candidate) =>
-              candidate.name === options.input?.service ||
-              candidate.name.endsWith(`:${options.input?.service}`),
+          const service = matchProjectService(
+            initial.service_details,
+            options.input.service,
           );
           if (!service) {
             throw new Error(`service ${options.input.service} was not found`);
@@ -124,10 +124,9 @@ export function registerTools(
         const projectPath = await resolveRequiredProject(resolveProject);
         if (options.input?.service) {
           const info = await status(projectPath);
-          const service = info.service_details.find(
-            (candidate) =>
-              candidate.name === options.input?.service ||
-              candidate.name.endsWith(`:${options.input?.service}`),
+          const service = matchProjectService(
+            info.service_details,
+            options.input.service,
           );
           if (service?.service_type === "published") {
             throw new Error(
@@ -160,11 +159,7 @@ export function registerTools(
           throw new Error("no locald project is selected");
         }
         const service = options.input?.service
-          ? result.services.find(
-              (candidate) =>
-                candidate.name === options.input?.service ||
-                candidate.name.endsWith(`:${options.input?.service}`),
-            )
+          ? matchProjectService(result.services, options.input.service)
           : defaultServiceWithOrigin(result.services);
         if (!service?.url) {
           return textResult("No service URL available.");
