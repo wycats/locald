@@ -9,7 +9,7 @@ Locald manages long-running services with either a draft setup or `locald.toml`.
 
 Use `locald try 'pnpm dev --port "$PORT"'` to start a managed web service in an
 unconfigured checkout. Locald stores a **draft setup**, meaning it hasn’t been
-saved to the repo yet. With Keep available On by default, the project stays
+saved to the repo yet. With **Always On** enabled by default, the project stays
 available until explicit Pause, including across locald restarts. Once Ready,
 it uses the same recovery before and after Save. Save writes `locald.toml` for
 review and sharing; Pause stops the project. There is no save-on-exit prompt. See [Your first project](/getting-started/).
