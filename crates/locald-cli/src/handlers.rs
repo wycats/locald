@@ -183,8 +183,12 @@ pub fn run(cli: Cli) -> CliResult<()> {
             tray::handle_tray(command)?;
         }
         Commands::Ai { command } => match command {
-            crate::cli::AiCommands::Install { hosts, dry_run } => {
-                crate::ai::handle_install(hosts, *dry_run)?;
+            crate::cli::AiCommands::Install {
+                hosts,
+                mcp,
+                dry_run,
+            } => {
+                crate::ai::handle_install(hosts, *mcp, *dry_run)?;
             }
             crate::cli::AiCommands::Setup { path, dry_run } => {
                 crate::ai::handle_setup(path.as_deref(), *dry_run)?;
@@ -196,6 +200,9 @@ pub fn run(cli: Cli) -> CliResult<()> {
                 crate::ai::handle_remove(hosts, *dry_run)?;
             }
         },
+        Commands::Mcp => {
+            crate::mcp::run_stdio()?;
+        }
         Commands::Debug { command } => {
             server::handle_debug(command)?;
         }

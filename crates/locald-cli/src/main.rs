@@ -49,6 +49,7 @@ mod history;
 mod init;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mcp;
 mod monitor;
 #[cfg(feature = "experimental-plugins")]
 mod plugin;
@@ -146,6 +147,9 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
             | cli::Commands::Surface { .. }
             | cli::Commands::Init { .. }
             | cli::Commands::Ai { .. }
+            | cli::Commands::Mcp
+            | cli::Commands::Status { no_start: true, .. }
+            | cli::Commands::Logs { no_start: true, .. }
             | cli::Commands::Config { .. }
             | cli::Commands::Capabilities { .. }
             | cli::Commands::Selfupgrade { .. }
@@ -177,6 +181,9 @@ fn run_main(cli: cli::Cli) -> error::CliResult<()> {
             | cli::Commands::Surface { .. }
             | cli::Commands::Init { .. }
             | cli::Commands::Ai { .. }
+            | cli::Commands::Mcp
+            | cli::Commands::Status { no_start: true, .. }
+            | cli::Commands::Logs { no_start: true, .. }
             | cli::Commands::Config { .. }
             | cli::Commands::Capabilities { .. }
             | cli::Commands::Selfupgrade { .. }

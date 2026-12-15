@@ -240,9 +240,91 @@ fn replace_or_append_marked_block(existing: &str, marked_block: &str) -> String 
     }
 }
 
-pub fn handle_install(hosts: &[AiHost], dry_run: bool) -> CliResult<()> {
+/// Build the native host CLI command to register `locald mcp` for hosts where
+/// shell sandboxing can block `/tmp/locald.sock`.
+#[must_use]
+pub fn mcp_registration_command(
+    host: AiHost,
+    locald_exe: &Path,
+) -> Option<(&'static str, Vec<String>)> {
+    let exe = locald_exe.to_string_lossy().into_owned();
+    match host {
+        AiHost::Codex => Some((
+            "codex",
+            vec![
+                "mcp".to_owned(),
+                "add".to_owned(),
+                "locald".to_owned(),
+                "--".to_owned(),
+                exe,
+                "mcp".to_owned(),
+            ],
+        )),
+        AiHost::Claude => Some((
+            "claude",
+            vec![
+                "mcp".to_owned(),
+                "add".to_owned(),
+                "--scope".to_owned(),
+                "user".to_owned(),
+                "locald".to_owned(),
+                "--".to_owned(),
+                exe,
+                "mcp".to_owned(),
+            ],
+        )),
+        // VS Code Copilot already has native `languageModelTools`; Antigravity
+        // and Pi run unsandboxed shells and do not need an MCP transport bridge.
+        AiHost::Antigravity | AiHost::Copilot | AiHost::Pi => None,
+    }
+}
+
+fn register_mcp_for_host(host: AiHost, locald_exe: &Path, dry_run: bool) -> Result<()> {
+    let Some((program, args)) = mcp_registration_command(host, locald_exe) else {
+        return Ok(());
+    };
+    let rendered = format!("{program} {}", args.join(" "));
+    if dry_run {
+        println!(
+            "{} Would register MCP server for {}: `{rendered}`",
+            style::INFO,
+            host.as_str()
+        );
+        return Ok(());
+    }
+    let output = std::process::Command::new(program)
+        .args(&args)
+        .output()
+        .with_context(|| format!("Failed to run `{rendered}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.to_ascii_lowercase().contains("already exists") {
+            println!(
+                "{} MCP server `locald` already registered for {}",
+                style::CHECK,
+                host.as_str()
+            );
+            return Ok(());
+        }
+        anyhow::bail!("`{rendered}` failed: {detail}");
+    }
+    println!(
+        "{} Registered MCP server `locald` for {}",
+        style::CHECK,
+        host.as_str()
+    );
+    Ok(())
+}
+
+pub fn handle_install(hosts: &[AiHost], mcp: bool, dry_run: bool) -> CliResult<()> {
     let home = home_dir()?;
     let targets = resolve_target_hosts(hosts, &home);
+    let locald_exe = if mcp {
+        Some(std::env::current_exe().context("Could not resolve locald executable path")?)
+    } else {
+        None
+    };
     for host in targets {
         let paths = install_for_host(host, &home, dry_run)?;
         let verb = if dry_run {
@@ -257,6 +339,9 @@ pub fn handle_install(hosts: &[AiHost], dry_run: bool) -> CliResult<()> {
             host.as_str(),
             host.skills_dir(&home).display()
         );
+        if let Some(exe) = locald_exe.as_deref() {
+            register_mcp_for_host(host, exe, dry_run)?;
+        }
     }
     Ok(())
 }
@@ -395,5 +480,45 @@ mod tests {
         upsert_project_agents_md(tmp.path(), false).expect("second upsert");
         let second = std::fs::read_to_string(&agents_md).expect("read second");
         assert_eq!(first, second, "second upsert must be idempotent");
+    }
+
+    #[test]
+    fn mcp_registration_command_targets_codex_and_claude_only() {
+        let exe = Path::new("/Users/me/.local/bin/locald");
+        let (codex_bin, codex_args) =
+            mcp_registration_command(AiHost::Codex, exe).expect("codex command");
+        assert_eq!(codex_bin, "codex");
+        assert_eq!(
+            codex_args,
+            vec![
+                "mcp",
+                "add",
+                "locald",
+                "--",
+                "/Users/me/.local/bin/locald",
+                "mcp"
+            ]
+        );
+
+        let (claude_bin, claude_args) =
+            mcp_registration_command(AiHost::Claude, exe).expect("claude command");
+        assert_eq!(claude_bin, "claude");
+        assert_eq!(
+            claude_args,
+            vec![
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "locald",
+                "--",
+                "/Users/me/.local/bin/locald",
+                "mcp"
+            ]
+        );
+
+        assert!(mcp_registration_command(AiHost::Copilot, exe).is_none());
+        assert!(mcp_registration_command(AiHost::Antigravity, exe).is_none());
+        assert!(mcp_registration_command(AiHost::Pi, exe).is_none());
     }
 }

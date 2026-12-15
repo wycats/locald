@@ -32,6 +32,7 @@ Commands:
   admin         Administrative commands
   tray          Manage the menu bar agent
   ai            Install and manage coding-agent skills and project guidance
+  mcp           Run the allow-listed stdio MCP server for sandboxed coding agents
   debug         Debugging tools
   config        Configuration management
   capabilities  Report compiled build channel, feature capabilities, and schema digest
