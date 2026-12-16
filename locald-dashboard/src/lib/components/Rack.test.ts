@@ -305,4 +305,44 @@ describe('sidebar rows', () => {
 		expect(rowContent(body, 'project', '/work/healthy')).not.toContain('group-state');
 		expect(rowContent(body, 'project', '/work/broken')).toMatch(/class="group-state[^"]*failed"/);
 	});
+
+	it('groups same-named checkouts under one project heading without inline double truncation', () => {
+		const mainPath = '/work/vscode-vercel';
+		const wtPath = '/work/vscode-vercel.worktrees/demo-inplace-edit';
+		const mainWeb = service('web', {
+			name: 'vscode-vercel-studio:web',
+			instance_id: '00000000-0000-0000-0000-000000000010',
+			path: mainPath
+		});
+		const wtWeb = service('web', {
+			name: 'vscode-vercel-studio:web',
+			instance_id: '00000000-0000-0000-0000-000000000011',
+			path: wtPath
+		});
+		services.set([mainWeb, wtWeb]);
+		projectList.set([
+			{
+				project_name: 'vscode-vercel-studio',
+				project_path: mainPath,
+				section: 'Active',
+				is_running: true
+			},
+			{
+				project_name: 'vscode-vercel-studio',
+				project_path: wtPath,
+				section: 'Active',
+				is_running: true
+			}
+		]);
+
+		const { body } = render(Rack, { props: { selectedProject: wtPath } });
+		expect(body.match(/class="rack-checkout-group-heading/g)).toHaveLength(1);
+		expect(body).toContain('aria-label="vscode-vercel-studio"');
+		expect(rowContent(body, 'project', mainPath)).toContain('vscode-vercel');
+		expect(rowContent(body, 'project', mainPath)).not.toContain('vscode-vercel-studio');
+		expect(rowContent(body, 'project', wtPath)).toContain('demo-inplace-edit');
+		expect(rowContent(body, 'project', wtPath)).not.toContain('vscode-vercel-studio');
+		expect(row(body, 'project', wtPath)).toContain('aria-current="page"');
+		expect(row(body, 'project', mainPath)).not.toContain('aria-current');
+	});
 });

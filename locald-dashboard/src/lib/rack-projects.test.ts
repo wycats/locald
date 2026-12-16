@@ -7,6 +7,7 @@ import {
 	checkoutLabel,
 	currentSection,
 	everydayRackEntries,
+	groupRackCheckouts,
 	type ProjectGroup,
 	type ServiceProject
 } from './rack-projects';
@@ -187,5 +188,36 @@ describe('rack project identity', () => {
 			name: 'site',
 			checkoutLabel: null
 		});
+	});
+
+	it('groups same-named checkouts under one heading per section while leaving unique projects flat', () => {
+		const raw = buildRackEntries(
+			[
+				attached('/work/vscode-vercel', 'Active'),
+				attached('/work/vscode-vercel.worktrees/demo-inplace-edit', 'Active'),
+				{ project_name: 'board', project_path: '/work/board', section: 'Active', is_running: true }
+			],
+			[],
+			[],
+			[],
+			[]
+		);
+		const grouped = groupRackCheckouts(everydayRackEntries(raw, []));
+		expect(grouped).toMatchObject([
+			{ kind: 'section', section: 'Running', count: 3 },
+			{ kind: 'project', name: 'board', checkoutLabel: null },
+			{
+				kind: 'checkout-group',
+				name: 'shop',
+				section: 'Running',
+				checkouts: [
+					{ path: '/work/vscode-vercel', checkoutLabel: 'vscode-vercel' },
+					{
+						path: '/work/vscode-vercel.worktrees/demo-inplace-edit',
+						checkoutLabel: 'demo-inplace-edit'
+					}
+				]
+			}
+		]);
 	});
 });
