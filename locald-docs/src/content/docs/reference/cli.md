@@ -1,152 +1,135 @@
 ---
 title: CLI Reference
+description: Everyday, project setup, and host commands for locald.
 ---
 
-`locald` provides a powerful CLI for managing your development environment.
+Run `locald --help` for the grouped command summary, or `locald <command> --help` for full flags.
 
-> **Core focus**: Start everyday development with `locald try` and work on the project. Save when putting the setup in the repo becomes useful; saving is optional. Use `locald up` for a configured project. Optional or experimental commands are secondary.
+## Everyday
 
-For the canonical taught vocabulary (verbs/nouns and stability rules), see RFC 0114 “Surface Contract v1”.
+### `locald up [path]`
 
-## Core Commands
+Ensures the project's managed services are ready and prints their stable HTTPS URLs. Safe to repeat; if the project is already ready, it returns immediately.
 
-For a complete list of commands and flags, run:
-
-```bash
-locald --help
-```
-
-### `locald try`
-
-In this source revision, try one daemon-managed host web command in an
-unconfigured checkout. Older releases used an attached terminal child.
-
-```sh
-locald try 'python3 -m http.server "$PORT"'
-locald try --name preview 'pnpm dev --port "$PORT"'
-```
-
-One quoted argument is shell source; multiple arguments are literal executable
-arguments. Use the quoted form when the command needs `$PORT` expansion.
-Returns after readiness. Locald already manages the project. **Draft setup**
-means its setup is stored by locald and hasn’t been saved to `locald.toml` yet.
-**Always On** starts On, keeping the project available across terminal closure and locald
-restarts until explicit Pause.
-
-Once the service is Ready, it uses the same supervision and recovery before
-and after Save. Commands that finish or fail before becoming Ready retain
-their output and wait for an explicit retry.
-
-### `locald save [--yes]`
-
-Review and write this checkout's setup to `locald.toml` for sharing with the repo.
-Availability and recovery stay the same; Save preserves the current running,
-paused or failed state. It preserves the service name chosen by `try` and
-refuses to overwrite existing configuration. `--yes` confirms non-interactively.
-
-### `locald discard [--yes]`
-
-Stop this project and remove its unsaved setup from locald after confirmation.
-Keeps project files and does not affect other projects. `--yes` confirms non-interactively.
-
-### `locald init`
-
-Initialize a new `locald` project by interactively generating a `locald.toml`.
-
-### `locald up`
-
-Starts the `locald` daemon and the services defined in your `locald.toml`.
-
-It displays a dynamic progress UI that shows the status of builds and service startups.
-
-- **Building**: Shows build progress for services that require it.
-- **Starting**: Shows health check status.
-- **Ready**: Indicates when services are fully up and running.
-
-If a step fails, the UI will persist the error details for debugging.
-
-### `locald stop`
-
-Without a service name, pause the current project, including a project with a draft setup. Pause persists across locald restart and overrides Always On. A named service stop remains a service-level operation.
-
-### `locald server shutdown`
-
-**Internal/advanced**: Shuts down the daemon directly. Most users should not need this.
-
-Shutdown the running daemon.
-
-### `locald status`
-
-List running services.
-
-### `locald logs`
-
-Read captured logs. `--follow` continues observing output; Ctrl+C stops observation without pausing the project. From a checkout with a draft setup, output is scoped to that project.
-
-### `locald restart`
-
-Restart a running service.
-
-### `locald monitor`
-
-Open the terminal UI (TUI) to monitor running services.
-
-### `locald dashboard`
-
-Open the dashboard in your default browser.
-
-## Diagnostics
-
-### `locald doctor`
-
-Diagnose whether your machine is ready to run `locald` (especially features that require the privileged `locald-shim` and cgroup-based cleanup).
-
-Typical output includes:
-
-- Whether a privileged shim is installed and usable
-- Whether cgroup v2 is available and the locald cgroup root is established
-- Suggested next steps (usually `sudo locald admin setup`)
-
-`locald doctor` may also surface **integration availability** (for example, whether a legacy Docker daemon integration is reachable). For details, see [Integrations](/reference/integrations).
-
-Exit code:
-
-- `0` when critical checks pass
-- non-zero when critical checks fail
-
-Flags:
-
-- `--json` prints a machine-readable report (useful in CI)
-- `--verbose` includes additional evidence details
+- `--follow` — stream project logs after readiness (`Ctrl+C` stops following without pausing the project).
+- `--verbose` — stream startup progress events.
+- `--json` — print machine-readable JSON (`EnsureProjectResult` on readiness, `EnsureProjectSuperseded` on supersession, or a classified `project` / `machine` / `no_project` error).
 
 ```bash
-locald doctor
-
-# CI-friendly
-locald doctor --json
+locald up
+locald up --json
 ```
 
-## Advanced & Optional Workflows
+### `locald status [path]`
 
-These commands are useful in specific situations but are not required for the core flow.
+Explains desired vs. actual availability, service health, and active URLs for the current project.
 
-### `locald run`
-
-Run a one-off task within the context of a defined service. This injects the service's environment variables (DB URL, etc.) and network context.
-
-Note: `locald exec` currently exists as an alias for `locald run`, but is reserved for a future “attach to an existing runner” workflow. The docs teach `run` as the canonical spelling.
+- `--all` — list all known projects instead of the current checkout.
+- `--no-start` — observe passively without starting an idle daemon.
+- `--json` — print machine-readable JSON.
 
 ```bash
-# Run a database migration using the 'web' service's environment
+locald status
+locald status --json --no-start
+```
+
+### `locald logs [service]`
+
+Reads recent logs for the current project (or one named service).
+
+- `-f, --follow` — stream live logs.
+- `-n, --lines <N>` — return at most the last `N` lines in snapshot mode.
+- `--no-start` — read passively without starting an idle daemon.
+- `--json` — print a JSON array in snapshot mode or NDJSON when following.
+
+```bash
+locald logs web --lines 100
+locald logs -f
+```
+
+### `locald restart [name]`
+
+Restarts the current project when called with no arguments, or restarts a single named service. Supports `--json`.
+
+### `locald stop [name]`
+
+Without a service name, pauses the current project (including a draft setup). Pause persists across `locald` restarts and overrides **Always On**. With a service name, stops only that service. Supports `--json`.
+
+### `locald run <service> <command...>`
+
+Runs a one-off host command with the named service's injected environment variables. Arguments are passed directly to the target executable without shell re-quoting.
+
+```bash
 locald run web -- rails db:migrate
 ```
 
-Note: This runs the command _locally_ on your machine (as a host process), but with the environment configuration of the service.
+### `locald dashboard` & `locald monitor`
 
-### `locald trust`
+- `locald dashboard` opens the web dashboard (`https://locald.localhost`) in your default browser.
+- `locald monitor` opens the terminal UI (TUI).
 
-Install the local Certificate Authority into the system trust store so HTTPS works cleanly.
+## Project Setup
 
-### `locald admin setup`
+### `locald try [--name <name>] <command...>`
 
-Perform one-time privileged setup (install/configure `locald-shim`, cgroups, etc.).
+Starts a daemon-managed web command in an unconfigured checkout without writing `locald.toml`. **Always On** defaults to enabled, keeping the project available until an explicit `locald stop`.
+
+```bash
+locald try 'pnpm dev --port "$PORT"'
+locald try --name preview 'python3 -m http.server "$PORT"'
+```
+
+### `locald save [--yes]` & `locald discard [--yes]`
+
+- `locald save` writes the current checkout's draft setup to `locald.toml` without restarting running services.
+- `locald discard` stops the project and removes its unsaved draft setup while leaving project files intact.
+
+### `locald init [--name <name>] [--yes]`
+
+Initializes a `locald.toml` in the current directory. When a `Procfile` is present, offers one-step import (`--yes` imports non-interactively).
+
+### `locald config <show|schema|check>`
+
+Offline configuration inspection and validation (no daemon required):
+
+- `locald config show [--provenance]` — display effective global configuration and optional provenance.
+- `locald config schema` — print the channel-accurate JSON Schema for `locald.toml`.
+- `locald config check [path] [--json]` — validate the project's effective configuration (including upstream workspace layers, `Procfile` fallback, and channel feature gates) without starting services.
+
+### `locald add` & `locald service add`
+
+Adds a service (`exec`, `postgres`, or `site` on stable builds) to `locald.toml` and ensures the project. Refuses to silently shadow an existing `Procfile`-only project; run `locald init` first to import it.
+
+### `locald pin [path]` & `locald unpin [path]`
+
+- `locald pin` enables **Always On** for a project so it stays available across restarts without an active demand.
+- `locald unpin` returns a project to automatic demand-based availability.
+
+## This Machine & Integrations
+
+### `locald doctor [--json] [--verbose]`
+
+Diagnoses host readiness (privileged helper/shim, Root CA trust, LaunchAgent/cgroups). Exits `0` when all critical checks pass (`Ready (N checks passed).`) and `1` when critical checks fail.
+
+### `sudo locald admin setup` & `sudo locald admin teardown`
+
+- `sudo locald admin setup` performs one-time privileged setup (helper/shim, Root CA trust, port 80/443 binding). On macOS, if the daemon was already running before setup quiesced it, setup automatically restarts it as your user.
+- `sudo locald admin teardown` cleanly removes the macOS privileged installation.
+
+### `locald ai <install|setup|status|remove>` & `locald mcp`
+
+- `locald ai install [--host claude|codex|antigravity|copilot|pi] [--mcp] [--dry-run]` installs the canonical `locald`, `locald-config`, and explicit-only `locald-doctor` skills at user level (and with `--mcp`, registers `locald mcp` for Codex and Claude Code).
+- `locald ai setup [path] [--dry-run]` adds or updates a marked ambient guidance block in a repository's `AGENTS.md` (opt-in for solo or committed-locald repos).
+- `locald ai status [--json]` and `locald ai remove [--host ...]` inspect or remove user-level skill installations.
+- `locald mcp` runs the allow-listed stdio MCP server (`locald_read` and `locald_action`) for coding agents whose shell sandbox blocks `/tmp/locald.sock`.
+
+### `locald capabilities [--json]`
+
+Reports the binary's build version, release channel, compiled feature IDs, and `locald.toml` schema SHA-256 digest offline.
+
+### `locald server <start|restart|shutdown>`, `locald tray`, `locald selfupgrade`, `locald trust`
+
+- `locald server` starts, restarts, or shuts down the background daemon directly.
+- `locald tray` manages the macOS menu bar agent.
+- `locald selfupgrade [--check] [--version <v>]` checks for or installs a release upgrade.
+- `locald trust` installs the local Root CA into the system trust store.

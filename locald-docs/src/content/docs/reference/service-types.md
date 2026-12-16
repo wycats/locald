@@ -1,52 +1,34 @@
 ---
 title: Process Types & Start Commands
+description: How locald resolves project declarations and service start commands.
 ---
 
-`locald` offers flexible ways to define how your application starts. It attempts to determine the correct start command automatically, but you can always override it.
+`locald` resolves a project's services and start commands in the following order:
 
-## Precedence
+1. **`locald.toml`** — Explicit service definitions in `[services.*]` (takes precedence when present).
+2. **`Procfile`** — Standard Heroku-style `Procfile` in the project root when no `locald.toml` exists.
 
-`locald` determines the start command using the following order of precedence:
+## 1. Explicit `locald.toml`
 
-1.  **Explicit Command**: A `command` defined in `locald.toml`.
-2.  **Procfile**: A `web` process defined in a `Procfile`.
-3.  **CNB Metadata**: The default process type defined by Cloud Native Buildpack (CNB) metadata (when using buildpack-based builds).
-
-## 1. Explicit Command
-
-You can explicitly define the command in your `locald.toml`. This is the most direct way to control execution.
+Define services directly in `locald.toml`:
 
 ```toml
-[service.web]
+[project]
+name = "my-app"
+
+[services.web]
 command = "npm run dev"
 ```
 
-## 2. Procfile
+## 2. `Procfile`
 
-If no explicit command is set, `locald` looks for a `Procfile` in your project root. This is a standard format used by Heroku and other platforms.
+If a project has a `Procfile` and no `locald.toml`, `locald up` parses it automatically and runs each declared process:
 
 ```text
 web: npm start
 worker: npm run worker
 ```
 
-`locald` will use the command associated with the `web` process type by default.
+To convert a `Procfile` into an editable `locald.toml`, run `locald init` (or `locald init --yes`). `locald add` will refuse to create a bare `locald.toml` that would silently shadow an existing `Procfile`.
 
-## 3. CNB Default Process (Buildpack Metadata)
-
-If you are using buildpack-based builds and haven't defined a command or `Procfile`, `locald` can inspect the buildpack metadata to pick a default process.
-
-Buildpacks often detect the project type and define a default start command. For example, a Node.js buildpack might default to `node server.js` or `npm start`.
-
-`locald` reads the `io.buildpacks.build.metadata` label and executes the process marked as `default` (or the `web` process if no default is marked).
-
-### How it works
-
-When `locald` starts a CNB-built service without an explicit command:
-
-1.  It reads the OCI image labels.
-2.  It parses the `io.buildpacks.build.metadata` JSON.
-3.  It finds the process where `default: true` or `type: "web"`.
-4.  It constructs the command line to invoke the CNB launcher with that process's command and arguments.
-
-This ensures that "Zero Config" projects work exactly as the buildpack author intended.
+> **Nightly builds**: When built with `--features experimental-cnb`, Cloud Native Buildpack metadata (`io.buildpacks.build.metadata`) can also supply a default process command when neither `command` nor a `Procfile` is present.
