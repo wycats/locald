@@ -65,17 +65,37 @@
 
 	let rack: HTMLElement;
 	let focusedBeforeUpdate: HTMLElement | null = null;
+	let focusedNavBeforeUpdate: { kind: string; key?: string } | null = null;
 	beforeUpdate(() => {
 		const active = document.activeElement;
 		focusedBeforeUpdate = active instanceof HTMLElement && rack?.contains(active) ? active : null;
+		focusedNavBeforeUpdate =
+			focusedBeforeUpdate?.dataset.rackNav != null
+				? {
+						kind: focusedBeforeUpdate.dataset.rackNav,
+						key: focusedBeforeUpdate.dataset.rackKey
+					}
+				: null;
 	});
 	afterUpdate(() => {
-		// Moving a keyed row between condition groups can blur its focused control.
-		// Restore only that surviving control, never a removed row or another region.
-		if (focusedBeforeUpdate?.isConnected && document.activeElement === document.body) {
-			focusedBeforeUpdate.focus({ preventScroll: true });
+		// Moving a keyed row between condition groups or checkout groups can blur
+		// or recreate its focused control. Restore the surviving or moved control,
+		// never a removed row or another region.
+		if (document.activeElement === document.body) {
+			if (focusedBeforeUpdate?.isConnected) {
+				focusedBeforeUpdate.focus({ preventScroll: true });
+			} else if (focusedNavBeforeUpdate && rack) {
+				const target = focusedNavBeforeUpdate;
+				const moved = rackRows(rack).find(
+					(candidate) =>
+						candidate.dataset.rackNav === target.kind &&
+						(target.key === undefined || candidate.dataset.rackKey === target.key)
+				);
+				moved?.focus({ preventScroll: true });
+			}
 		}
 		focusedBeforeUpdate = null;
+		focusedNavBeforeUpdate = null;
 	});
 	let contextMenu: { x: number; y: number; project: ProjectListEntry } | null = null;
 
@@ -363,6 +383,8 @@
 													? 'app'
 													: 'logs'}
 										{@const current = inSelectedProject}
+										{@const showSingletonServiceState =
+											!showProjectState && (published || condition !== 'ready')}
 										<!-- svelte-ignore a11y-no-static-element-interactions -->
 										<div
 											id="service-{identity}"
@@ -398,8 +420,10 @@
 														/>{/if}</span
 												>
 												<span class="group-title-line">
-													<span class="group-name checkout-child-name" data-testid="checkout-label"
-														>{displayLabel}</span
+													<span
+														class="group-name checkout-child-name"
+														data-testid="checkout-label"
+														title={project.path ?? undefined}>{displayLabel}</span
 													>
 													{#if project.entry?.draft}<span
 															class="group-state"
@@ -411,6 +435,12 @@
 															>{projectStateLabel(availability, inAttention)}</span
 														>
 													{/if}
+													<span
+														class="service-state"
+														class:publication-state={published}
+														class:visually-hidden={!showSingletonServiceState}
+														>{serviceStatusLabel(singleService)}</span
+													>
 													{#if availability?.always_on}<span
 															class="policy-pin"
 															aria-label="{KEEP_AVAILABLE_SUMMARY}: On"
@@ -463,8 +493,10 @@
 													</span>
 												{/if}
 												<span class="group-title-line">
-													<span class="group-name checkout-child-name" data-testid="checkout-label"
-														>{displayLabel}</span
+													<span
+														class="group-name checkout-child-name"
+														data-testid="checkout-label"
+														title={project.path ?? undefined}>{displayLabel}</span
 													>
 													{#if project.entry?.draft}<span
 															class="group-state"
@@ -593,6 +625,8 @@
 							{@const mark =
 								condition === 'problem' || projectIssue ? 'problem' : published ? 'app' : 'logs'}
 							{@const current = inSelectedProject}
+							{@const showSingletonServiceState =
+								!showProjectState && (published || condition !== 'ready')}
 							<!-- svelte-ignore a11y-no-static-element-interactions -->
 							<div
 								id="service-{identity}"
@@ -646,6 +680,12 @@
 												>{projectStateLabel(availability, inAttention)}</span
 											>
 										{/if}
+										<span
+											class="service-state"
+											class:publication-state={published}
+											class:visually-hidden={!showSingletonServiceState}
+											>{serviceStatusLabel(singleService)}</span
+										>
 										{#if availability?.always_on}<span
 												class="policy-pin"
 												aria-label="{KEEP_AVAILABLE_SUMMARY}: On"
@@ -1100,22 +1140,18 @@
 	.rack-group-header.checkout-row {
 		padding-inline: 24px 6px;
 	}
-	.rack-group-header:hover {
-		background: rgba(255, 255, 255, 0.04);
-	}
-	.rack-group-header:has(.group-title[aria-current]),
-	.rack-group-header.current {
-		background: rgba(255, 255, 255, 0.07);
-	}
-	/* Focus is temporary and separate from the gutter's persistent selection. */
-	.rack-group-header:has(.group-title:focus-visible),
-	.rack-item:has(.service-select:focus-visible) {
+	/* Hovering or selecting changes type and the gutter mark, never a row box.
+	   Focus is temporary and separate from the gutter's persistent selection. */
+	.rack-group-header:has(.group-title:focus-visible) {
 		outline: 2px solid #a5adff;
 		outline-offset: -2px;
 	}
-	.group-title:focus-visible,
-	.service-select:focus-visible {
+	.group-title:focus-visible {
 		outline: none;
+	}
+	.service-select:focus-visible {
+		outline: 2px solid #a5adff;
+		outline-offset: 2px;
 	}
 	.group-title {
 		display: flex;
@@ -1184,7 +1220,12 @@
 		width: 16px;
 		color: #757580;
 	}
-	.group-state + .policy-pin {
+	.group-title-line .service-state:not(.visually-hidden) {
+		margin-left: auto;
+		flex-shrink: 0;
+	}
+	.group-state + .policy-pin,
+	.group-title-line .service-state:not(.visually-hidden) + .policy-pin {
 		margin-left: 0;
 	}
 	.checkout-label {
@@ -1225,12 +1266,6 @@
 		border: 1px solid transparent;
 		border-radius: 5px;
 		background-clip: padding-box;
-	}
-	.rack-item:hover {
-		background: rgba(255, 255, 255, 0.04);
-	}
-	.rack-item.current {
-		background: rgba(255, 255, 255, 0.07);
 	}
 	.item-content {
 		display: grid;

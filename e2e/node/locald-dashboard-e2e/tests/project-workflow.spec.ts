@@ -128,7 +128,7 @@ test.describe("choosing a service", () => {
     const web = sidebarService(page, shopA.service("web:preview"));
     const api = sidebarService(page, shopA.service("api"));
     const docs = sidebarService(page, shopA.service("docs"));
-    const failed = sidebarService(page, reader.service("reader"));
+    const failed = sidebarProject(page, reader);
     const app = sidebarService(page, shopB.service("workbench"));
     await expect(page.locator(".service-dot")).toHaveCount(0);
     await expect(web.locator("svg.lucide-terminal")).toBeVisible();
@@ -142,11 +142,11 @@ test.describe("choosing a service", () => {
     await expect(docs.locator("svg")).toHaveCSS("color", "rgb(217, 187, 118)");
     await expect(docs.locator(".service-state")).toHaveText("Building");
     await expect(failed.locator("svg.lucide-circle-alert")).toBeVisible();
-    await expect(failed.locator("svg")).toHaveCSS("color", red);
+    await expect(failed.locator("svg.lucide-circle-alert")).toHaveCSS("color", red);
     await expect(failed.locator(".service-state")).toHaveText("Failed");
     await expect(app.locator("svg.lucide-app-window")).toBeVisible();
     await expect(app.locator("svg")).toHaveCount(1);
-    const labels = await Promise.all([web, api, docs, failed, app].map(control => control.locator(".service-label").boundingBox()));
+    const labels = await Promise.all([web, api, docs, app].map(control => control.locator(".service-label").boundingBox()));
     expect(new Set(labels.map(box => box!.x)).size).toBe(1);
     await web.locator("svg").click();
     await expect(web).toHaveAttribute("aria-current", "true");
@@ -474,7 +474,13 @@ test.describe("monitoring", () => {
 
   for (const [project, service] of [[shopA, "api"], [plan, "whiteboard"]] as const) test(`a disappearing ${service} returns to its unavailable scope without widening`, async ({ page }) => {
     const identity = project.service(service);
-    await sidebarService(page, identity).click();
+    if (project === plan) {
+      // Single-service checkouts compact onto one row; load the explicit service URL
+      // so the disappearing-scope invariant is still exercised for singletons too.
+      await page.goto(`/?project=${encodeURIComponent(project.path)}&service=${encodeURIComponent(identity)}`);
+    } else {
+      await sidebarService(page, identity).click();
+    }
     await expandLogs(page).click();
     await terminalsReady(page, 1);
     const removed = await page.request.post(`/__fixture/remove-service?instance=${identity.slice(0, 36)}&service=${service}`);
@@ -626,6 +632,7 @@ test.describe("opening the app", () => {
     const opened = page.waitForEvent("popup");
     await origin.click();
     const tab = await opened;
+    await expect(tab).toHaveTitle("Isolated fixture destination");
     expect(tab.url()).toBe("http://web.feature-b.locald-fixture.invalid:54406/");
     await tab.close();
     expect(await lifecycleRequests(page)).toEqual([]);

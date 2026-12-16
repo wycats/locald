@@ -340,9 +340,37 @@ describe('sidebar rows', () => {
 		expect(body).toContain('aria-label="vscode-vercel-studio"');
 		expect(rowContent(body, 'project', mainPath)).toContain('vscode-vercel');
 		expect(rowContent(body, 'project', mainPath)).not.toContain('vscode-vercel-studio');
+		expect(rowContent(body, 'project', mainPath)).toContain(`title="${mainPath}"`);
 		expect(rowContent(body, 'project', wtPath)).toContain('demo-inplace-edit');
 		expect(rowContent(body, 'project', wtPath)).not.toContain('vscode-vercel-studio');
+		expect(rowContent(body, 'project', wtPath)).toContain(`title="${wtPath}"`);
 		expect(row(body, 'project', wtPath)).toContain('aria-current="page"');
 		expect(row(body, 'project', mainPath)).not.toContain('aria-current');
+	});
+
+	it('retains service status wording in compacted single-service rows', () => {
+		const waiting = service('storybook', {
+			service_type: 'published',
+			status: 'externally_managed',
+			publication: {
+				state: 'waiting_for_publisher',
+				origin: 'https://storybook.shop.localhost',
+				explanation: ''
+			}
+		});
+		services.set([waiting]);
+		projectList.set([attached]);
+
+		const waitingHtml = render(Rack, { props: { selectedProject: null } }).body;
+		const waitingButton = rowContent(waitingHtml, 'project', path);
+		expect(waitingButton).toContain('Waiting for app');
+		expect(waitingButton).toMatch(/<span class="service-state [^"]*publication-state[^"]*"/);
+		expect(waitingButton).not.toMatch(/service-state[^"]*visually-hidden/);
+
+		const healthy = service('web');
+		services.set([healthy]);
+		const healthyHtml = render(Rack, { props: { selectedProject: null } }).body;
+		const healthyButton = rowContent(healthyHtml, 'project', path);
+		expect(healthyButton).toMatch(/<span class="service-state[^"]*visually-hidden[^"]*">Running</);
 	});
 });

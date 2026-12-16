@@ -124,15 +124,24 @@ for (const viewport of [{ width: 945, height: 963 }, { width: 1440, height: 1000
 for (const width of [1027, 390]) {
   test(`project hierarchy keeps services closer to their parent than to the next project at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1203 });
-    // "plan" and feature-a's "shop" are neighbours in the Running group.
-    const parent = await page.locator('.rack-group-header[data-project-path="/fixture/plan"]').boundingBox();
-    const service = await row(page, 2, "whiteboard").boundingBox();
-    const next = await header(page, 0).boundingBox();
-    const title = await page.locator('.rack-group-header[data-project-path="/fixture/plan"] .group-title').boundingBox();
-    const serviceName = await row(page, 2, "whiteboard").locator(".service-name").boundingBox();
+    // Single-service "plan" compacts to one row; multi-service "shop" expands under
+    // its grouped project heading with its services indented inside its checkout.
+    const singletonRow = page.locator('.rack-group-header.singleton-row[data-project-path="/fixture/plan"]');
+    await expect(singletonRow).toBeVisible();
+    await expect(singletonRow).toHaveAttribute("data-service-key", `${ids[2]}/whiteboard`);
+    const shopGroup = page.locator('.rack-checkout-group[aria-label="shop"]', { has: header(page, 0) });
+    const groupHeading = shopGroup.locator(".rack-checkout-group-heading");
+    await expect(groupHeading).toBeVisible();
+    const parent = await header(page, 0).boundingBox();
+    const service = await row(page, 0, "web:preview").boundingBox();
+    const title = await heading(page, 0).boundingBox();
+    const serviceName = await row(page, 0, "web:preview").locator(".service-name").boundingBox();
+    const groupBox = await groupHeading.boundingBox();
+    const planBox = await singletonRow.boundingBox();
+    expect(title!.x).toBeGreaterThan(groupBox!.x);
     expect(serviceName!.x).toBeGreaterThan(title!.x);
     const withinProjectGap = service!.y - (parent!.y + parent!.height);
-    const betweenProjectsGap = next!.y - (service!.y + service!.height);
+    const betweenProjectsGap = groupBox!.y - (planBox!.y + planBox!.height);
     expect(withinProjectGap).toBeGreaterThanOrEqual(0);
     expect(betweenProjectsGap).toBeGreaterThan(withinProjectGap);
     await expect(heading(page, 0)).toHaveCSS("text-transform", "none");
@@ -226,8 +235,10 @@ for (const width of [945, 390]) {
     await page.setViewportSize({ width, height: 963 });
     const projects = await (await request.get("/api/projects")).json();
     const failed = projects.find((project: { availability: { last_error?: string } }) => project.availability.last_error);
-    // A healthy project is named and qualified, with nothing else to read.
-    await expect(header(page, 0)).toHaveText(/^\s*shop\s+feature-a\/shop\s*$/);
+    // Same-named checkouts sit under their project heading and carry their own qualifier row.
+    const shopGroup = page.locator('.rack-checkout-group[aria-label="shop"]', { has: header(page, 0) });
+    await expect(shopGroup.locator(".rack-checkout-group-heading")).toHaveText(/^\s*shop\s*$/);
+    await expect(header(page, 0)).toHaveText(/^\s*feature-a\/shop\s*$/);
     await expect(header(page, 0).getByRole("button")).toHaveCount(1);
     // A failed project says so in one word. Its diagnostic stays out of navigation.
     const failing = page.locator(`.rack-group-header[data-project-path="${failed.project_path}"]`);
