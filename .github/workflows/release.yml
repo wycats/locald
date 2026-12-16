@@ -123,7 +123,7 @@ jobs:
           pnpm -C locald-dashboard install --frozen-lockfile
           pnpm -C locald-dashboard build
           pnpm -C locald-docs install --frozen-lockfile
-          pnpm -C locald-docs build
+          LOCALD_DOCS_CHANNEL=stable pnpm -C locald-docs build
 
       - name: Build locald
         run: cargo build --locked --release -p locald-cli --bin locald --features channel-stable --target ${{ matrix.target }}
@@ -256,7 +256,7 @@ jobs:
           pnpm -C locald-dashboard install --frozen-lockfile
           pnpm -C locald-dashboard build
           pnpm -C locald-docs install --frozen-lockfile
-          pnpm -C locald-docs build
+          LOCALD_DOCS_CHANNEL=stable pnpm -C locald-docs build
 
       - name: Configure ephemeral signing Keychain and notary key
         env:
