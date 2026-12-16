@@ -16,6 +16,7 @@
 		Pin,
 		Search,
 		Layers,
+		Folder,
 		ChevronRight,
 		ChevronDown,
 		RefreshCw,
@@ -326,7 +327,7 @@
 							class:disabled={allDisabled}
 							title={group.name}
 						>
-							<span class="group-mark" aria-hidden="true"><Layers size={14} /></span>
+							<span class="group-mark" aria-hidden="true"><Folder size={14} /></span>
 							<span class="group-name">{group.name}</span>
 						</div>
 						<div class="checkout-children">
@@ -1027,7 +1028,7 @@
 		padding-inline: 8px;
 		color: #d4d4da;
 		font-size: 0.78125rem;
-		font-weight: 550;
+		font-weight: 500;
 		line-height: 1.3;
 	}
 	.rack-checkout-group-heading.disabled {
@@ -1063,7 +1064,7 @@
 	}
 	.checkout-child-name {
 		font-size: 0.75rem;
-		font-weight: 450;
+		font-weight: 400;
 		color: #c2c2cc;
 	}
 	.rack-group-header.checkout-row:hover .checkout-child-name,
@@ -1072,7 +1073,7 @@
 		color: #fafafa;
 	}
 	.rack-group-header.checkout-row .group-title[aria-current] .checkout-child-name {
-		font-weight: 550;
+		font-weight: 500;
 	}
 	.project-services.nested-services .rack-item {
 		padding-inline: 36px 8px;
@@ -1129,13 +1130,13 @@
 		color: #d4d4da;
 		font: inherit;
 		font-size: 0.78125rem;
-		font-weight: 550;
+		font-weight: 500;
 		line-height: 1.3;
 		text-align: left;
 		cursor: pointer;
 	}
 	.group-title.singleton-title {
-		font-weight: 520;
+		font-weight: 400;
 	}
 	.group-title-line {
 		display: flex;
@@ -1162,7 +1163,7 @@
 		color: #fafafa;
 	}
 	.group-title[aria-current] {
-		font-weight: 620;
+		font-weight: 500;
 	}
 	.group-state {
 		margin-left: auto;
