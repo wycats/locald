@@ -133,7 +133,11 @@ project_path = "chat/.microfrontends.locald.json"
 
 ```toml
 health_check = { type = "http", path = "/healthz" }
-# Or shorthand command check:
+```
+
+A bare string is shorthand for a `command` check:
+
+```toml
 health_check = "curl -f http://localhost:$PORT/health"
 ```
 
