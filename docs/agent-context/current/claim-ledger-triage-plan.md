@@ -8,7 +8,7 @@ Decision checkpoint (triage): **Option A approved** (bucket model + priorities) 
 
 - **Target boundary:** `dotlocal` repo
 - **Primary surface:** `locald` user-facing CLI + user-facing documentation (docs site + manual)
-- **Audit artifact:** [docs/rfcs/stage-0/0112-user-programming-model-audit-and-doc-plan.md](../../rfcs/stage-0/0112-user-programming-model-audit-and-doc-plan.md)
+- **Audit artifact:** [docs/rfcs/0112-user-programming-model-audit-and-doc-plan.md](../../rfcs/0112-user-programming-model-audit-and-doc-plan.md)
 - **Claim ledger location:** Claim Ledger table in the audit artifact (CL-001 … CL-061)
 - **Conflict cards / decision logs:** “Conflicts Requiring Decision (STOP List)” in the audit artifact (C-001 … C-013)
 

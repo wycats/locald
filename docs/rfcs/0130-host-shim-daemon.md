@@ -1025,8 +1025,8 @@ fn test_host_exec_template_substitution() {
 
 - [Research: Host/Container Privilege Split](../research/host-container-privilege-split.md)
 - [RFC 0026: Configuration Hierarchy](0026-configuration-hierarchy.md) (pinned apps concept)
-- [RFC 0096: Leaf Node Axiom](../stage-4/0096-leaf-node-axiom.md)
-- [RFC 0097: Strict Discovery](../stage-4/0097-strict-discovery.md)
+- [RFC 0096: Leaf Node Axiom](0096-leaf-node-axiom.md)
+- [RFC 0097: Strict Discovery](0097-strict-discovery.md)
 - RFC 0131: Windows/WSL Privileged Operations (future, see "WSL Support" section)
 - [Distrobox host-exec](https://distrobox.it/useful_tips/#using-host-executables-inside-the-container)
 - [flatpak-spawn documentation](https://docs.flatpak.org/en/latest/flatpak-command-reference.html#flatpak-spawn)

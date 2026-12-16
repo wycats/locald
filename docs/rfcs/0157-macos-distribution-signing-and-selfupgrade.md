@@ -6,7 +6,7 @@ stage: recommended
 
 ## Summary
 
-This RFC establishes a dependable distribution, signing, and upgrade model for `locald` on macOS (`aarch64` and `x86_64`). It preserves the single-binary architecture from [RFC 0025](../stage-3/0025-single-binary.md) by embedding pre-signed and Apple-notarized payloads for `locald-agent.app` and `locald-helper` inside release builds of `locald`, while leaving offline local `cargo build` workflows unchanged.
+This RFC establishes a dependable distribution, signing, and upgrade model for `locald` on macOS (`aarch64` and `x86_64`). It preserves the single-binary architecture from [RFC 0025](0025-single-binary.md) by embedding pre-signed and Apple-notarized payloads for `locald-agent.app` and `locald-helper` inside release builds of `locald`, while leaving offline local `cargo build` workflows unchanged.
 
 Rather than treating installation, code signing, bundle packaging, and `selfupgrade` as separate chores, the design organizes them around one macOS requirement: identity continuity across upgrades. Packaging the menu bar launcher as a signed user-owned application bundle (`~/Library/Application Support/locald/locald-agent.app`) and signing all three binaries under one Developer ID Application certificate gives Gatekeeper, macOS Transparency, Consent, and Control (TCC), and `com.locald.helper` a durable identity that survives new releases.
 
@@ -112,7 +112,7 @@ However, `crates/locald-cli/src/macos_setup.rs` currently enforces two stricter 
 
 ### Single-binary two-pass packaging (`crates/locald-cli/build.rs`)
 
-[RFC 0025](../stage-3/0025-single-binary.md) and [RFC 0078](../stage-3/0078-embedded-shim.md) make `locald` a single self-contained executable by embedding its companion binaries at compile time. On macOS, `crates/locald-cli/build.rs` currently compiles `locald-agent` and `locald-helper`, runs ad-hoc `codesign -s - -f` on `locald-helper`, and exports `LOCALD_EMBEDDED_AGENT_PATH` and `LOCALD_EMBEDDED_HELPER_PATH` for `include_bytes!`.
+[RFC 0025](0025-single-binary.md) and [RFC 0078](0078-embedded-shim.md) make `locald` a single self-contained executable by embedding its companion binaries at compile time. On macOS, `crates/locald-cli/build.rs` currently compiles `locald-agent` and `locald-helper`, runs ad-hoc `codesign -s - -f` on `locald-helper`, and exports `LOCALD_EMBEDDED_AGENT_PATH` and `LOCALD_EMBEDDED_HELPER_PATH` for `include_bytes!`.
 
 Apple's notarization service creates a structural constraint on that flow: `xcrun notarytool` inspects archives, disk images, packages, and bundles, not opaque Mach-O bytes stored inside a Rust binary's `.rodata` section. If `locald` embedded unsigned or unnotarized copies of `locald-agent.app` and `locald-helper`, extracting them later during `locald admin setup` would place unnotarized executables onto the user's machine.
 
@@ -256,7 +256,7 @@ Cross-compiling `x86_64-apple-darwin` on Apple Silicon `macos-latest` runners av
 
 ### Multi-file macOS release tarball
 
-We considered shipping `locald`, `locald-agent.app`, and `locald-helper` as sibling files inside `locald-macos-<arch>.tar.gz`. That would allow single-pass signing and notarization in CI without embedding a tar archive inside `locald`. However, it breaks [RFC 0025](../stage-3/0025-single-binary.md) and forces `install.sh`, `selfupgrade`, `locald admin setup`, and `locald doctor` to coordinate three loosely coupled files on disk, reintroducing version-drift failures whenever a user copies or moves `locald`. The two-pass `LOCALD_PREBUILT_AGENT_BUNDLE` / `LOCALD_PREBUILT_SIGNED_HELPER_PATH` hook in `build.rs` keeps single-binary integrity intact at modest CI complexity.
+We considered shipping `locald`, `locald-agent.app`, and `locald-helper` as sibling files inside `locald-macos-<arch>.tar.gz`. That would allow single-pass signing and notarization in CI without embedding a tar archive inside `locald`. However, it breaks [RFC 0025](0025-single-binary.md) and forces `install.sh`, `selfupgrade`, `locald admin setup`, and `locald doctor` to coordinate three loosely coupled files on disk, reintroducing version-drift failures whenever a user copies or moves `locald`. The two-pass `LOCALD_PREBUILT_AGENT_BUNDLE` / `LOCALD_PREBUILT_SIGNED_HELPER_PATH` hook in `build.rs` keeps single-binary integrity intact at modest CI complexity.
 
 ### Native `.pkg` installer
 
@@ -280,7 +280,7 @@ We considered keeping early colleagues on GitHub prereleases (`v0.1.0-beta.1`) a
 
 ## Prior art and relationship to existing RFCs
 
-This RFC preserves and extends [RFC 0025](../stage-3/0025-single-binary.md) and [RFC 0078](../stage-3/0078-embedded-shim.md) by carrying the embedded-companion model onto signed macOS bundles. It implements the macOS half of [RFC 0039](../stage-1/0039-installation-and-updates.md) (`install.sh`, GitHub Releases, and `locald selfupgrade`) using the lifecycle ownership and fail-closed verification primitives established after [RFC 0104](../stage-1/0104-macos-platform-support.md), [RFC 0109](../stage-3/0109-locald-doctor.md), and [RFC 0134](../stage-0/0134-macos-domain-cert-requirements.md). It does not alter RFC 0039's opt-in rule for background update checks.
+This RFC preserves and extends [RFC 0025](0025-single-binary.md) and [RFC 0078](0078-embedded-shim.md) by carrying the embedded-companion model onto signed macOS bundles. It implements the macOS half of [RFC 0039](0039-installation-and-updates.md) (`install.sh`, GitHub Releases, and `locald selfupgrade`) using the lifecycle ownership and fail-closed verification primitives established after [RFC 0104](0104-macos-platform-support.md), [RFC 0109](0109-locald-doctor.md), and [RFC 0134](0134-macos-domain-cert-requirements.md). It does not alter RFC 0039's opt-in rule for background update checks.
 
 ## Unresolved questions
 
