@@ -326,6 +326,7 @@
 							class:disabled={allDisabled}
 							title={group.name}
 						>
+							<span class="group-mark" aria-hidden="true"><Layers size={14} /></span>
 							<span class="group-name">{group.name}</span>
 						</div>
 						<div class="checkout-children">
@@ -924,13 +925,13 @@
 		--selection-offset: -8px;
 	}
 	.group-title.checkout-title {
-		--selection-offset: -20px;
+		--selection-offset: -24px;
 	}
 	.service-select {
 		--selection-offset: -20px;
 	}
 	.nested-services .service-select {
-		--selection-offset: -32px;
+		--selection-offset: -36px;
 	}
 	.rack-list {
 		--row-min-block: 24px;
@@ -1020,6 +1021,7 @@
 	.rack-checkout-group-heading {
 		display: flex;
 		align-items: center;
+		gap: 8px;
 		min-block-size: var(--row-min-block);
 		min-inline-size: 0;
 		padding-inline: 8px;
@@ -1031,6 +1033,11 @@
 	.rack-checkout-group-heading.disabled {
 		color: #a1a1aa;
 	}
+	.group-mark {
+		display: flex;
+		flex-shrink: 0;
+		color: #7c7c88;
+	}
 	.checkout-children {
 		position: relative;
 		display: flex;
@@ -1038,12 +1045,13 @@
 		row-gap: 0;
 		min-inline-size: 0;
 	}
-	/* Paint the vertical guide rail when 2+ checkouts share the project heading. */
+	/* Paint the vertical guide rail directly beneath the 14px heading icon (8px + 7px = 15px)
+	   when 2+ checkouts share the project heading. */
 	.checkout-children:has(> .rack-checkout-item:nth-child(2))::before {
 		content: '';
 		position: absolute;
 		inset-block: 3px;
-		inset-inline-start: 11px;
+		inset-inline-start: 15px;
 		inline-size: 1px;
 		background: rgba(255, 255, 255, 0.12);
 		pointer-events: none;
@@ -1052,9 +1060,6 @@
 		display: flex;
 		flex-direction: column;
 		min-inline-size: 0;
-	}
-	.rack-group-header.checkout-row {
-		padding-inline: 20px 6px;
 	}
 	.checkout-child-name {
 		font-size: 0.75rem;
@@ -1070,10 +1075,10 @@
 		font-weight: 550;
 	}
 	.project-services.nested-services .rack-item {
-		padding-inline: 32px 8px;
+		padding-inline: 36px 8px;
 	}
 	.project-services.nested-services:has(> .rack-item:nth-child(2))::before {
-		inset-inline-start: 23px;
+		inset-inline-start: 27px;
 	}
 	.rack-group-header {
 		display: grid;
@@ -1089,6 +1094,10 @@
 	}
 	.rack-group-header.singleton-row {
 		padding-inline: 8px 6px;
+	}
+	/* Must follow .singleton-row so grouped 1-service checkouts keep their tree indent. */
+	.rack-group-header.checkout-row {
+		padding-inline: 24px 6px;
 	}
 	.rack-group-header:hover {
 		background: rgba(255, 255, 255, 0.04);
