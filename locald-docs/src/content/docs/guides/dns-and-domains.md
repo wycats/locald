@@ -5,7 +5,7 @@ description: How to configure local domains and SSL for your services.
 
 `locald` gives every workspace a stable domain and HTTPS by default, so your local environment behaves like production.
 
-> **Platform note**: The OS that runs your browser must trust the local CA. On WSL, that usually means using a browser inside WSL (WSLg). End-to-end Windows browser support is tracked as a roadmap item.
+> **Platform note**: `locald` supports macOS and Linux. The OS running your browser must trust the `locald` Root CA (installed once by `sudo locald admin setup`). Native Windows support is not implemented yet.
 
 ## Configuration
 
