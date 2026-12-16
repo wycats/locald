@@ -614,7 +614,10 @@ mod tests {
             rfc_root.join("0001-legacy.md"),
             "# RFC 1: Legacy\n\nBody mentions stage: accepted in prose.\n",
         )?;
-        std::fs::write(rfc_root.join("0002-frontmatter.md"), "---\nstage: accepted\n---\n\n# RFC\n")?;
+        std::fs::write(
+            rfc_root.join("0002-frontmatter.md"),
+            "---\nstage: accepted\n---\n\n# RFC\n",
+        )?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 1);
         Ok(())
@@ -627,8 +630,14 @@ mod tests {
 
         // RFCs migrated to the flat /rfc-flow layout use named stages, but a stale
         // numbered checkout should still be counted rather than reported as zero.
-        std::fs::write(rfc_root.join("0001-legacy.md"), "---\nstage: 2\n---\n\n# RFC\n")?;
-        std::fs::write(rfc_root.join("0002-named.md"), "---\nstage: accepted\n---\n\n# RFC\n")?;
+        std::fs::write(
+            rfc_root.join("0001-legacy.md"),
+            "---\nstage: 2\n---\n\n# RFC\n",
+        )?;
+        std::fs::write(
+            rfc_root.join("0002-named.md"),
+            "---\nstage: accepted\n---\n\n# RFC\n",
+        )?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 2);
         Ok(())
