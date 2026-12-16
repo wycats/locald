@@ -65,6 +65,7 @@ export default defineConfig({
             },
             { label: "DNS & Domains", link: "/guides/dns-and-domains/" },
             { label: "Ad-hoc Tasks", link: "/guides/adhoc-tasks/" },
+            { label: "Coding Agents", link: "/guides/coding-agents/" },
           ],
         },
         {

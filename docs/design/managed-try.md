@@ -202,11 +202,11 @@ The recorded intent supports this direction, but current documentation is split:
 | Source | What it currently tells a reader | Required treatment |
 | --- | --- | --- |
 | Preserved local `docs/PROJECT.md` | `try` is first use; `up` follows configuration. Its operational checkpoint predates the current dashboard. | Carry the direction and refreshed evidence into a maintained project guide; preserve the original local file. |
-| [Recorded launch-review answers](../research/review/questions.md) and [RFC 116](../rfcs/stage-0/0116-minimum-awesome-product-map--scope-quarantine-and-enforcement.md) | `try` demonstrates trusted domains and managed service availability. | Retain as design history and distinguish proposed platform promises from tested delivery. |
+| [Recorded launch-review answers](../research/review/questions.md) and [RFC 116](../rfcs/0116-minimum-awesome-product-map--scope-quarantine-and-enforcement.md) | `try` demonstrates trusted domains and managed service availability. | Retain as design history and distinguish proposed platform promises from tested delivery. |
 | [Getting started](../../locald-docs/src/content/docs/getting-started/index.mdx) | Claims `try` is supervised today; uses the old repository/build path; introduces HTTPS setup after the trial; teaches unquoted `$PORT`. | Rewrite with the implemented setup → try → inspect/pause → save → up path, safe quoting and current dashboard. |
 | [CLI reference](../../locald-docs/src/content/docs/reference/cli.md) | Places `try` under Advanced & Optional. | Make it a core entry point and explain the same lifetime as the CLI and dashboard. |
 | [Ad-hoc guide](../../locald-docs/src/content/docs/guides/adhoc-tasks.md) | Mixes scratch commands, one-off tasks and containers. | Teach managed service drafting separately from tasks in existing services and experimental containers. |
-| [RFC 32](../rfcs/stage-3/0032-adhoc-execution.md) | Records the implemented attached-child and save-on-exit behavior. | Preserve the historical decision; link a new accepted design when one exists. Do not rewrite it as though managed trials already shipped. |
+| [RFC 32](../rfcs/0032-adhoc-execution.md) | Records the implemented attached-child and save-on-exit behavior. | Preserve the historical decision; link a new accepted design when one exists. Do not rewrite it as though managed trials already shipped. |
 | Generated agent-context completion records | Mark the older draft mode complete. | Reconcile through Exosuit after its write/commit destination is established, not by editing generated projections. |
 
 CLI help, setup/doctor's “Next: run locald up” hint, README and the public guide

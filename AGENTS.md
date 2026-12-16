@@ -56,13 +56,19 @@ These protocols are derived from the Mental Model. Follow them to ensure consist
 
 ### Protocol: The RFC Process (The Law)
 
-1.  **Idea (Stage 0)**: Create \`docs/rfcs/stage-0/xxx-idea.md\`.
-2.  **Proposal (Stage 1)**: Move to \`stage-1\`. Requires user approval.
-3.  **Draft (Stage 2)**: Detailed spec. Requires user approval.
-4.  **Candidate (Stage 3)**: Implemented.
-5.  **Stable (Stage 4)**: Shipped.
+RFCs live flat in `docs/rfcs/` as `XXXX-slug.md` with a `stage:` frontmatter key. Unnumbered ideas live in `docs/rfcs/ideas/<slug>.md`. `docs/rfcs/INDEX.md` is generated; see `docs/rfcs/README.md` for the architecture map.
 
-**Rule**: Never promote Stage 0->1 or 1->2 without explicit instruction.
+1.  **Idea (`stage: idea`)**: `docs/rfcs/ideas/<slug>.md`. Worth capturing, not yet worth investing in.
+2.  **Proposal (`stage: proposal`)**: Promoted to `docs/rfcs/XXXX-slug.md`, where `XXXX` is a permanent 4-digit ID. Requires user approval.
+3.  **Accepted (`stage: accepted`)**: The active contract being built. Requires user approval.
+4.  **Available (`stage: available`)**: Built, documented, and usable.
+5.  **Recommended (`stage: recommended`)**: Settled practice; the body is frozen.
+
+Any pre-`recommended` RFC may move to `stage: withdrawn` with a short withdrawal note so dead ends are not rediscovered.
+
+**Rule**: Every promotion (`idea→proposal`, `proposal→accepted`, `accepted→available`, `available→recommended`), demotion, and withdrawal requires explicit user confirmation. A merged PR, a passing test suite, or a finished PER cycle supplies evidence for a gate, never an automatic transition. Never promote without explicit instruction.
+
+**Canon**: user-facing documentation lives in `locald-docs/src/content/docs/`. `docs/rfcs/` records design history and does not override the canon.
 
 ### Protocol: The Context Check
 
@@ -96,4 +102,4 @@ The standard path is: `sudo locald admin setup` once, then everything works — 
 
 The only alternative is **sandbox mode** — a deliberately constrained mode for CI, containers, or testing the daemon itself. Sandbox skips privileged ports and cert trust. It's an explicit "I know what I'm doing" flag, not a default.
 
-**Implication for agents**: never add silent fallback from privileged to unprivileged. If `admin setup` was run and privileged features don't work, that's a fatal error with a clear fix message — not a graceful degradation to high ports. The server either starts on the ports it promises, or it doesn't start. See [docs/design/axioms/environment/09-managed-networking.md](docs/design/axioms/environment/09-managed-networking.md) and [docs/rfcs/stage-4/0010-privileged-ports.md](docs/rfcs/stage-4/0010-privileged-ports.md).
+**Implication for agents**: never add silent fallback from privileged to unprivileged. If `admin setup` was run and privileged features don't work, that's a fatal error with a clear fix message — not a graceful degradation to high ports. The server either starts on the ports it promises, or it doesn't start. See [docs/design/axioms/environment/09-managed-networking.md](docs/design/axioms/environment/09-managed-networking.md) and [docs/rfcs/0010-privileged-ports.md](docs/rfcs/0010-privileged-ports.md).

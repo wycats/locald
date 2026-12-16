@@ -148,6 +148,6 @@ The Kano analysis confirms: all **Must-Be** features are complete. Further inves
 
 ## References
 
-- [RFC 0028: Plugin System](../rfcs/stage-3/0028-plugin-system.md)
-- [RFC 0129: Plugin Contract](../rfcs/stage-2/0129-plugin-contract.md)
+- [RFC 0028: Plugin System](../rfcs/0028-plugin-system.md)
+- [RFC 0129: Plugin Contract](../rfcs/0129-plugin-contract.md)
 - [Phase 29 Implementation Plan](../agent-context/current/implementation-plan.toml)
