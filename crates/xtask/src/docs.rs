@@ -76,20 +76,44 @@ fn count_active_rfcs(rfc_dir: &std::path::Path) -> Result<usize> {
                 )
             {
                 let content = std::fs::read_to_string(&path)?;
-                if content.lines().any(|l| {
-                    let trimmed = l.trim();
-                    trimmed.starts_with("stage: 2")
-                        || matches!(
-                            trimmed,
-                            "stage: proposal" | "stage: accepted" | "stage: available"
-                        )
-                }) {
+                if is_active_rfc(&content) {
                     active_rfcs += 1;
                 }
             }
         }
     }
     Ok(active_rfcs)
+}
+
+fn is_active_rfc(content: &str) -> bool {
+    let mut lines = content.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+
+    if first.trim() == "---" {
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                return false;
+            }
+            if is_active_stage_line(trimmed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Legacy files without YAML frontmatter delimiters used a bare `stage: 2` line.
+    is_active_stage_line(first.trim()) || lines.any(|l| l.trim().starts_with("stage: 2"))
+}
+
+fn is_active_stage_line(trimmed: &str) -> bool {
+    trimmed.starts_with("stage: 2")
+        || matches!(
+            trimmed,
+            "stage: proposal" | "stage: accepted" | "stage: available"
+        )
 }
 
 fn verify_docs_screenshots(sh: &Shell) -> Result<()> {
@@ -579,9 +603,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let rfc_root = dir.path();
 
-        std::fs::write(rfc_root.join("0001-accepted.md"), "stage: accepted\n")?;
-        std::fs::write(rfc_root.join("0002-proposal.md"), "stage: proposal\n")?;
-        std::fs::write(rfc_root.join("0003-available.md"), "stage: available\n")?;
+        std::fs::write(
+            rfc_root.join("0001-accepted.md"),
+            "---\nstage: accepted\n---\n",
+        )?;
+        std::fs::write(
+            rfc_root.join("0002-proposal.md"),
+            "---\nstage: proposal\n---\n",
+        )?;
+        std::fs::write(
+            rfc_root.join("0003-available.md"),
+            "---\nstage: available\n---\n",
+        )?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 3);
         Ok(())
@@ -593,29 +626,48 @@ mod tests {
         let rfc_root = dir.path();
         std::fs::create_dir_all(rfc_root.join("ideas"))?;
 
-        std::fs::write(rfc_root.join("0001-recommended.md"), "stage: recommended\n")?;
-        std::fs::write(rfc_root.join("0002-withdrawn.md"), "stage: withdrawn\n")?;
-        std::fs::write(rfc_root.join("ideas/9999-idea.md"), "stage: idea\n")?;
-        std::fs::write(rfc_root.join("README.md"), "stage: accepted\n")?;
-        std::fs::write(rfc_root.join("INDEX.md"), "stage: accepted\n")?;
-        std::fs::write(rfc_root.join("0000-template.md"), "stage: idea\n")?;
-        std::fs::write(rfc_root.join("0003-notes.txt"), "stage: accepted\n")?;
+        std::fs::write(
+            rfc_root.join("0001-recommended.md"),
+            "---\nstage: recommended\n---\n",
+        )?;
+        std::fs::write(
+            rfc_root.join("0002-withdrawn.md"),
+            "---\nstage: withdrawn\n---\n",
+        )?;
+        std::fs::write(
+            rfc_root.join("ideas/9999-idea.md"),
+            "---\nstage: idea\n---\n",
+        )?;
+        std::fs::write(rfc_root.join("README.md"), "---\nstage: accepted\n---\n")?;
+        std::fs::write(rfc_root.join("INDEX.md"), "---\nstage: accepted\n---\n")?;
+        std::fs::write(
+            rfc_root.join("0000-template.md"),
+            "---\nstage: accepted\n---\n",
+        )?;
+        std::fs::write(
+            rfc_root.join("0003-notes.txt"),
+            "---\nstage: accepted\n---\n",
+        )?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 0);
         Ok(())
     }
 
     #[test]
-    fn count_active_rfcs_skips_files_without_frontmatter() -> Result<()> {
+    fn count_active_rfcs_ignores_stage_lines_outside_frontmatter() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let rfc_root = dir.path();
 
         std::fs::write(
-            rfc_root.join("0001-legacy.md"),
-            "# RFC 1: Legacy\n\nBody mentions stage: accepted in prose.\n",
+            rfc_root.join("0001-body-only.md"),
+            "# RFC 1: Example\n\n```yaml\nstage: accepted\n```\n",
         )?;
         std::fs::write(
-            rfc_root.join("0002-frontmatter.md"),
+            rfc_root.join("0002-recommended-with-example.md"),
+            "---\nstage: recommended\n---\n\n```yaml\nstage: accepted\n```\n",
+        )?;
+        std::fs::write(
+            rfc_root.join("0003-frontmatter.md"),
             "---\nstage: accepted\n---\n\n# RFC\n",
         )?;
 
@@ -624,20 +676,16 @@ mod tests {
     }
 
     #[test]
-    fn count_active_rfcs_still_counts_legacy_numeric_stage_2() -> Result<()> {
+    fn count_active_rfcs_checks_root_and_legacy_stage_2_dir() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let rfc_root = dir.path();
+        std::fs::create_dir_all(rfc_root.join("stage-2"))?;
+        std::fs::create_dir_all(rfc_root.join("stage-1"))?;
 
-        // RFCs migrated to the flat /rfc-flow layout use named stages, but a stale
-        // numbered checkout should still be counted rather than reported as zero.
-        std::fs::write(
-            rfc_root.join("0001-legacy.md"),
-            "---\nstage: 2\n---\n\n# RFC\n",
-        )?;
-        std::fs::write(
-            rfc_root.join("0002-named.md"),
-            "---\nstage: accepted\n---\n\n# RFC\n",
-        )?;
+        std::fs::write(rfc_root.join("0001-root.md"), "---\nstage: accepted\n---\n")?;
+        std::fs::write(rfc_root.join("stage-2/0002-active.md"), "stage: 2\n")?;
+        std::fs::write(rfc_root.join("stage-1/0003-draft.md"), "stage: 2\n")?;
+        std::fs::write(rfc_root.join("stage-2/0004-notes.txt"), "stage: 2\n")?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 2);
         Ok(())
@@ -655,10 +703,6 @@ mod tests {
         std::fs::write(
             rfc_root.join("0002-indented.md"),
             "---\n  stage: proposal\n---\n\n# RFC\n",
-        )?;
-        std::fs::write(
-            rfc_root.join("0003-mid-prose.md"),
-            "# RFC\n\nThe value stage: accepted appears mid-sentence, not as frontmatter.\n",
         )?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 2);

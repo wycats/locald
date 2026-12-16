@@ -127,8 +127,9 @@ RFC 0069 already established host-first execution as the default. This RFC compl
 | `docs/manual/development/container-environments.md`                  | Update to remove "run locald inside containers" workflow; replace with "run on host" + export/host-usage patterns |
 | `docs/manual/features/doctor.md`                                     | Update container-specific checks and guidance                                                                     |
 | `docs/research/host-container-privilege-split.md`                    | Archive or update to reflect removal decision                                                                     |
-| `docs/rfcs/0130-host-shim-daemon.md`                         | Mark as withdrawn (see RFC Withdrawal Process)                                                                    |
-| `docs/rfcs/0134-host-spawn-crate-guest-to-host-execution.md` | Mark as withdrawn (see RFC Withdrawal Process)                                                                    |
+| `docs/rfcs/stage-1/0130-host-shim-daemon.md`                         | Mark as withdrawn (see RFC Withdrawal Process)                                                                    |
+| `docs/rfcs/stage-2/0130-host-shim-daemon.md`                         | Mark as withdrawn (see RFC Withdrawal Process)                                                                    |
+| `docs/rfcs/stage-2/0134-host-spawn-crate-guest-to-host-execution.md` | Mark as withdrawn (see RFC Withdrawal Process)                                                                    |
 | README and other docs                                                | Remove container workflow references                                                                              |
 
 ### Simplifications Enabled
@@ -302,15 +303,16 @@ Keep container workflow but document distrobox-export as preferred.
 
 If this RFC is accepted, the following RFCs should be marked **WITHDRAWN** with a short notice at the top of the document pointing to RFC 0138:
 
-- `docs/rfcs/0130-host-shim-daemon.md`
-- `docs/rfcs/0134-host-spawn-crate-guest-to-host-execution.md`
+- `docs/rfcs/stage-1/0130-host-shim-daemon.md`
+- `docs/rfcs/stage-2/0130-host-shim-daemon.md`
+- `docs/rfcs/stage-2/0134-host-spawn-crate-guest-to-host-execution.md`
 
-Note: there is also an unrelated RFC numbered 0134 at `docs/rfcs/0134-macos-domain-cert-requirements.md`; it is not affected.
+Note: there is also an unrelated RFC numbered 0134 at `docs/rfcs/stage-0/0134-macos-domain-cert-requirements.md`; it is not affected.
 
 ## References
 
 - RFC 0069: Host-First Execution Strategy (`docs/rfcs/0069-host-first-execution.md`)
-- RFC 0110: Privileged Capability Acquisition (`docs/rfcs/0110-privileged-capability-acquisition.md`)
+- RFC 0110: Privileged Capability Acquisition (`docs/rfcs/stage-1/0110-privileged-capability-acquisition.md`)
 - RFC 0130: Host Shim Daemon (to be withdrawn)
 - RFC 0134: Host-Spawn Crate: Guest-to-Host Execution (to be withdrawn)
 - [Distrobox documentation on exporting binaries](https://distrobox.it/usage/distrobox-export/)

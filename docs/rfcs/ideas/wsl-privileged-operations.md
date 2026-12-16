@@ -200,7 +200,7 @@ netsh advfirewall firewall add rule name="locald-3000" dir=in action=allow proto
 
 ## References
 
-- [RFC 0130: Host Shim Daemon for Container Development Environments](0130-host-shim-daemon.md)
+- [RFC 0130: Host Shim Daemon for Container Development Environments](../0130-host-shim-daemon.md)
 - [Microsoft WSL Documentation](https://docs.microsoft.com/en-us/windows/wsl/)
 - [WSL2 Networking](https://docs.microsoft.com/en-us/windows/wsl/networking)
 - [Windows Named Pipes](https://docs.microsoft.com/en-us/windows/win32/ipc/named-pipes)
