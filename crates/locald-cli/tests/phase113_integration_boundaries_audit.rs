@@ -3,10 +3,10 @@
 use std::process::Command;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "experimental-cnb"))]
 fn phase113_doctor_mentions_buildpacks_cnb_optional_integration() {
-    // Goal: `locald doctor` should surface that Buildpacks/CNB support exists and
-    // clearly communicate its dependency on the privileged shim (not Docker).
+    // Goal: on nightly builds with experimental-cnb, `locald doctor` should
+    // surface Buildpacks/CNB support and its dependency on the privileged shim.
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("locald"));
     cmd.arg("doctor");
 
@@ -26,10 +26,8 @@ fn phase113_doctor_mentions_buildpacks_cnb_optional_integration() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
-fn phase113_doctor_mentions_virtualization_kvm_optional_integration() {
-    // Goal: `locald doctor` should surface virtualization availability, since some
-    // workflows depend on KVM (/dev/kvm) on Linux.
+#[cfg(all(target_os = "linux", not(feature = "experimental-cnb")))]
+fn stable_doctor_omits_experimental_cnb_and_retired_kvm_probes() {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("locald"));
     cmd.arg("doctor");
 
@@ -37,12 +35,12 @@ fn phase113_doctor_mentions_virtualization_kvm_optional_integration() {
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(
-        stdout.contains("Virtualization") || stdout.contains("KVM"),
-        "Expected doctor output to mention virtualization/KVM, but got:\n{stdout}"
+        !stdout.contains("Buildpacks (CNB)"),
+        "Stable doctor must not advertise experimental CNB:\n{stdout}"
     );
     assert!(
-        stdout.contains("/dev/kvm") || stdout.to_lowercase().contains("kvm"),
-        "Expected doctor output to reference /dev/kvm or KVM availability, but got:\n{stdout}"
+        !stdout.contains("Virtualization (KVM)"),
+        "Doctor must not probe retired KVM/VMM:\n{stdout}"
     );
 }
 

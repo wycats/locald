@@ -132,13 +132,10 @@ fn collect_extra_remediations(report: &DoctorReport) -> BTreeMap<Vec<String>, Ve
     extra_command_lists
 }
 
-#[allow(clippy::missing_const_for_fn)] // Non-const on Linux where filesystem/shim probes run.
+#[allow(clippy::missing_const_for_fn)] // Non-const on Linux nightly where shim probes run.
 fn probe_optional_integrations() -> Vec<OptionalIntegration> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "experimental-cnb"))]
     {
-        use std::fs::OpenOptions;
-        use std::path::Path;
-
         let mut integrations = Vec::new();
 
         // Buildpacks (CNB) runs through the privileged shim (OCI), not the Docker daemon.
@@ -193,41 +190,10 @@ fn probe_optional_integrations() -> Vec<OptionalIntegration> {
             });
         }
 
-        let kvm_path = Path::new("/dev/kvm");
-        if kvm_path.exists() {
-            match OpenOptions::new().read(true).write(true).open(kvm_path) {
-                Ok(_) => integrations.push(OptionalIntegration {
-                    name: "Virtualization (KVM)",
-                    status: IntegrationStatus::Available,
-                    dependency: None,
-                    impact: "VM-based workflows enabled",
-                    if_needed: None,
-                    checked: Some("/dev/kvm".to_string()),
-                }),
-                Err(error) => integrations.push(OptionalIntegration {
-                    name: "Virtualization (KVM)",
-                    status: IntegrationStatus::Unavailable,
-                    dependency: None,
-                    impact: "VM-based workflows will be unavailable",
-                    if_needed: Some("enable KVM (/dev/kvm access)"),
-                    checked: Some(format!("/dev/kvm; {error}")),
-                }),
-            }
-        } else {
-            integrations.push(OptionalIntegration {
-                name: "Virtualization (KVM)",
-                status: IntegrationStatus::Unavailable,
-                dependency: None,
-                impact: "VM-based workflows will be unavailable",
-                if_needed: Some("enable KVM (/dev/kvm access)"),
-                checked: Some("/dev/kvm: not found".to_string()),
-            });
-        }
-
         integrations
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", feature = "experimental-cnb")))]
     {
         Vec::new()
     }
