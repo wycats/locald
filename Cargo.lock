@@ -8398,6 +8398,7 @@ dependencies = [
  "sysinfo",
  "tar",
  "tempfile",
+ "toml 0.9.10+spec-1.1.0",
  "walkdir",
  "xshell",
 ]
