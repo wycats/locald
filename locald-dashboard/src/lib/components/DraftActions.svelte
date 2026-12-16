@@ -89,7 +89,7 @@
 		border-top: 1px solid var(--border-color, #333);
 		padding-top: 12px;
 		margin-top: 12px;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.draft-line {
 		display: flex;
@@ -132,7 +132,7 @@
 		max-width: 680px;
 	}
 	h2 {
-		font-size: 13px;
+		font-size: 0.8125rem;
 		margin: 0 0 8px;
 	}
 	p {
@@ -141,7 +141,7 @@
 	}
 	pre {
 		font-family: 'Geist Mono Variable', monospace;
-		font-size: 12px;
+		font-size: 0.75rem;
 		line-height: 1.6;
 		overflow-x: auto;
 		padding: 12px 0;

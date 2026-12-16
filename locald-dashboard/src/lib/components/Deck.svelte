@@ -220,7 +220,7 @@
 		background: #1a1a21;
 		color: #c8c8d2;
 		font: inherit;
-		font-size: 12px;
+		font-size: 0.75rem;
 		cursor: pointer;
 	}
 	.return:hover {
@@ -233,12 +233,12 @@
 	.return .checkout {
 		color: #9898a3;
 		font-family: var(--font-mono, monospace);
-		font-size: 11px;
+		font-size: 0.6875rem;
 	}
 	h1 {
 		margin: 0;
 		color: #f0f0f3;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		font-weight: 600;
 		line-height: 20px;
 	}
@@ -252,7 +252,7 @@
 		background: #1a1a21;
 		color: #c8c8d2;
 		font: inherit;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	.return:focus-visible,
 	.add-service:focus-visible,
@@ -312,7 +312,7 @@
 		gap: 8px;
 		color: #e4e4e7; /* Zinc-200 */
 		min-width: 0;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		font-weight: 500;
 	}
 	.term-title {
@@ -352,7 +352,7 @@
 		background: none;
 		color: #a1a1aa;
 		font: inherit;
-		font-size: 12px;
+		font-size: 0.75rem;
 		text-decoration: none;
 		cursor: pointer;
 	}
@@ -377,7 +377,7 @@
 		color: #a1a1aa;
 	}
 	.publication-panel span {
-		font-size: 10px;
+		font-size: 0.625rem;
 		font-weight: 700;
 		letter-spacing: 0.08em;
 		text-transform: uppercase;

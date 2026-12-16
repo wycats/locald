@@ -17,6 +17,59 @@ export type EverydayRackEntry =
 	| { kind: 'section'; section: EverydaySection; count: number }
 	| ProjectGroup;
 
+export type CheckoutGroup = {
+	kind: 'checkout-group';
+	key: string;
+	name: string;
+	section: EverydaySection;
+	checkouts: ProjectGroup[];
+};
+
+export type RackDisplayEntry =
+	| { kind: 'section'; section: EverydaySection; count: number }
+	| ProjectGroup
+	| CheckoutGroup;
+
+/**
+ * Group same-named checkouts under one project heading within each section so
+ * long project names and worktree qualifiers never compete for one row's width.
+ */
+export function groupRackCheckouts(entries: EverydayRackEntry[]): RackDisplayEntry[] {
+	const result: RackDisplayEntry[] = [];
+	let currentSectionKind: EverydaySection = 'Running';
+
+	for (const entry of entries) {
+		if (entry.kind === 'section') {
+			currentSectionKind = entry.section;
+			result.push(entry);
+			continue;
+		}
+		if (entry.checkoutLabel === null) {
+			result.push(entry);
+			continue;
+		}
+		const prev = result[result.length - 1];
+		if (
+			prev &&
+			prev.kind === 'checkout-group' &&
+			prev.section === currentSectionKind &&
+			prev.name === entry.name
+		) {
+			prev.checkouts.push(entry);
+		} else {
+			result.push({
+				kind: 'checkout-group',
+				key: `${currentSectionKind}:${entry.name}`,
+				name: entry.name,
+				section: currentSectionKind,
+				checkouts: [entry]
+			});
+		}
+	}
+
+	return result;
+}
+
 /** Current condition determines placement; Always On remains a separate policy. */
 export function currentSection(project: ProjectGroup): EverydaySection {
 	const availability = project.entry?.availability;

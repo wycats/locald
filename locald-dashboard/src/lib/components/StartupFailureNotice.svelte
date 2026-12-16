@@ -73,7 +73,7 @@
 		border-radius: 6px;
 		background: #1c1514;
 		color: #cbb4ae;
-		font-size: 12px;
+		font-size: 0.75rem;
 		line-height: 1.5;
 	}
 	.failure-heading {
@@ -84,12 +84,12 @@
 	}
 	.failure-headline {
 		color: #f0c4bc;
-		font-size: 13px;
+		font-size: 0.8125rem;
 		font-weight: 500;
 	}
 	.failure-retry {
 		margin-left: auto;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		color: #b89c97;
 		white-space: nowrap;
 		font-variant-numeric: tabular-nums;
@@ -140,7 +140,7 @@
 		border-top: 1px solid #e9a79e29;
 	}
 	dt {
-		font-size: 11px;
+		font-size: 0.6875rem;
 		color: #b39a95;
 		margin-bottom: 4px;
 	}

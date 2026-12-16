@@ -156,7 +156,7 @@
 		background: #222331;
 		border: 1px solid #494b66;
 		color: #d6daff;
-		font-size: 11px;
+		font-size: 0.6875rem;
 	}
 	.options-panel {
 		position: fixed;
@@ -171,7 +171,7 @@
 		background: #18181b;
 		color: #e4e4e7;
 		box-shadow: 0 8px 28px #0008;
-		font-size: 12px;
+		font-size: 0.75rem;
 	}
 	label,
 	.download {
@@ -195,7 +195,7 @@
 	.option-hint {
 		display: block;
 		margin-top: 3px;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		color: #9696a5;
 	}
 	.download {
@@ -215,7 +215,7 @@
 		border-top: 1px solid #303039;
 		padding: 9px 6px 3px;
 		color: #9696a5;
-		font-size: 11px;
+		font-size: 0.6875rem;
 		line-height: 1.5;
 	}
 	:is(button, input):focus-visible {
