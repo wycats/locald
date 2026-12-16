@@ -68,9 +68,22 @@ fn count_active_rfcs(rfc_dir: &std::path::Path) -> Result<usize> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+            if path.is_file()
+                && path.extension().is_some_and(|ext| ext == "md")
+                && !matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("README.md" | "INDEX.md" | "0000-template.md")
+                )
+            {
                 let content = std::fs::read_to_string(&path)?;
-                if content.lines().any(|l| l.starts_with("stage: 2")) {
+                if content.lines().any(|l| {
+                    let trimmed = l.trim();
+                    trimmed.starts_with("stage: 2")
+                        || matches!(
+                            trimmed,
+                            "stage: proposal" | "stage: accepted" | "stage: available"
+                        )
+                }) {
                     active_rfcs += 1;
                 }
             }
@@ -568,10 +581,11 @@ mod tests {
         std::fs::create_dir_all(rfc_root.join("stage-2"))?;
         std::fs::create_dir_all(rfc_root.join("stage-1"))?;
 
-        std::fs::write(rfc_root.join("0001-root.md"), "stage: 2\n")?;
+        std::fs::write(rfc_root.join("0001-root.md"), "stage: accepted\n")?;
         std::fs::write(rfc_root.join("stage-2/0002-active.md"), "stage: 2\n")?;
         std::fs::write(rfc_root.join("stage-1/0003-draft.md"), "stage: 2\n")?;
         std::fs::write(rfc_root.join("stage-2/0004-notes.txt"), "stage: 2\n")?;
+        std::fs::write(rfc_root.join("0005-frozen.md"), "stage: recommended\n")?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 2);
         Ok(())

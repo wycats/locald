@@ -1,64 +1,29 @@
 ---
-title: "Template"
-stage: 0 # 0: Strawman, 1: Accepted, 2: Available, 3: Recommended, 4: Stable
-feature: Feature Name
+stage: idea
 ---
 
 # RFC: [Title]
 
-## 1. Summary
+## Summary
 
-A brief explanation of the feature and the problem it solves.
+One paragraph explaining the change and what it makes possible.
 
-## 2. Motivation
+## Motivation
 
-Why are we doing this? What use cases does it support? What is the expected outcome?
+Why this matters now, what fails or is awkward today, and what constraints shape the solution.
 
-## 3. Detailed Design
+## Guide-level Explanation
 
-This is the bulk of the RFC. Explain the design in enough detail for somebody familiar with the project to understand, and for somebody familiar with the implementation to implement.
+How a user or maintainer encounters and uses this capability in practice.
 
-### Terminology
+## Reference-level Explanation
 
-Define any new terms.
+Exact contracts, types, invariants, failure modes, and boundaries.
 
-### User Experience (UX)
+## Rationale and Alternatives
 
-How will the user interact with this feature? (CLI commands, Config files, UI changes).
+What other designs were considered, why they were rejected, and what evidence informed the choice.
 
-### Architecture
+## Unresolved Questions
 
-How does this fit into the existing architecture? What components need to change?
-
-### Implementation Details
-
-Specifics about structs, traits, algorithms, or libraries.
-
-## 4. Implementation Plan (Stage 2)
-
-- [ ] Task 1
-- [ ] Task 2
-
-## 5. Context Updates (Stage 3)
-
-List the changes required to `docs/manual/` to reflect this feature as "current reality".
-
-- [ ] Create/Update `docs/manual/features/xxx.md`
-- [ ] Update `docs/manual/architecture/xxx.md`
-- [ ] Update `docs/agent-context/plan-outline.md`
-
-## 6. Drawbacks
-
-Why should we _not_ do this?
-
-## 6. Alternatives
-
-What other designs have been considered?
-
-## 7. Unresolved Questions
-
-What parts of the design do you expect to resolve through the RFC process before this gets merged?
-
-## 8. Future Possibilities
-
-Think about what the natural extension and evolution of this proposal would be.
+Load-bearing questions to settle before promoting to `stage: accepted`.
