@@ -53,6 +53,7 @@ pub fn verify_docs(sh: &Shell) -> Result<()> {
 
     verify_docs_screenshots(sh)?;
     verify_docs_sidebar(sh)?;
+    verify_docs_toml(sh)?;
     verify_docs_cli(sh)?;
 
     println!("Documentation checks passed.");
@@ -234,6 +235,130 @@ fn verify_docs_sidebar(sh: &Shell) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn verify_docs_toml(sh: &Shell) -> Result<()> {
+    println!("Checking documentation TOML blocks...");
+    let docs_root = sh.current_dir().join("locald-docs/src/content/docs");
+    if !docs_root.exists() {
+        println!("Skipping TOML block check (docs dir not found)");
+        return Ok(());
+    }
+
+    let checked = validate_docs_toml_tree(&docs_root)?;
+    println!("Checked {} TOML block(s).", checked);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TomlBlock {
+    start_line: usize,
+    content: String,
+    requires_full_config: bool,
+}
+
+fn validate_docs_toml_tree(docs_root: &std::path::Path) -> Result<usize> {
+    let mut errors = Vec::new();
+    let mut total_blocks = 0usize;
+
+    for entry in walkdir::WalkDir::new(docs_root) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.to_string_lossy().contains("/internals/rfcs") {
+            continue;
+        }
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("md" | "mdx")
+        ) {
+            continue;
+        }
+
+        let contents = std::fs::read_to_string(path)?;
+        for block in extract_toml_blocks(&contents) {
+            total_blocks += 1;
+            let toml_str = block.content.trim();
+            if toml_str.is_empty() {
+                continue;
+            }
+
+            if let Err(err) = toml::from_str::<toml::Value>(toml_str) {
+                errors.push(format!(
+                    "{}:{}: TOML parse failed: {err}\n{toml_str}",
+                    path.display(),
+                    block.start_line
+                ));
+                continue;
+            }
+
+            if block.requires_full_config {
+                if let Err(err) = toml::from_str::<locald_core::config::LocaldConfig>(toml_str) {
+                    errors.push(format!(
+                        "{}:{}: LocaldConfig parse failed: {err}\n{toml_str}",
+                        path.display(),
+                        block.start_line
+                    ));
+                }
+            }
+        }
+    }
+
+    if total_blocks == 0 {
+        errors.push(format!(
+            "No TOML blocks found under {}",
+            docs_root.display()
+        ));
+    }
+
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "Documentation TOML validation failed:\n{}",
+            errors.join("\n\n")
+        );
+    }
+
+    Ok(total_blocks)
+}
+
+fn extract_toml_blocks(contents: &str) -> Vec<TomlBlock> {
+    let mut blocks = Vec::new();
+    let mut in_toml = false;
+    let mut start_line = 0usize;
+    let mut buffer = Vec::new();
+
+    for (index, line) in contents.lines().enumerate() {
+        let trimmed = line.trim_start();
+
+        if !in_toml && trimmed.starts_with("```toml") {
+            in_toml = true;
+            start_line = index + 1;
+            buffer.clear();
+            continue;
+        }
+
+        if in_toml && trimmed.starts_with("```") {
+            let content = buffer.join("\n");
+            let requires_full_config =
+                content.contains("[project]") || content.contains("project =");
+            blocks.push(TomlBlock {
+                start_line,
+                content,
+                requires_full_config,
+            });
+            in_toml = false;
+            buffer.clear();
+            continue;
+        }
+
+        if in_toml {
+            buffer.push(line.to_string());
+        }
+    }
+
+    blocks
 }
 
 fn verify_docs_cli(sh: &Shell) -> Result<()> {
@@ -706,6 +831,59 @@ mod tests {
         )?;
 
         assert_eq!(count_active_rfcs(rfc_root)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_docs_toml_tree_accepts_valid_snippets_and_full_configs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let docs_root = dir.path();
+        std::fs::create_dir_all(docs_root.join("reference"))?;
+        std::fs::create_dir_all(docs_root.join("internals/rfcs"))?;
+
+        std::fs::write(
+            docs_root.join("reference/sample.md"),
+            "# Sample\n\n```toml\n[project]\nname = \"demo\"\n\n[services.web]\ncommand = \"npm run dev\"\n```\n\n```toml\nhealth_check = { type = \"http\", path = \"/healthz\" }\n```\n",
+        )?;
+        // RFC design sketches under internals/rfcs are intentionally skipped.
+        std::fs::write(
+            docs_root.join("internals/rfcs/sketch.md"),
+            "```toml\n[service \"frontend\"]\ncommand = \"npm run dev\"\n```\n",
+        )?;
+
+        assert_eq!(validate_docs_toml_tree(docs_root)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_docs_toml_tree_rejects_duplicate_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let docs_root = dir.path();
+        std::fs::write(
+            docs_root.join("dup.md"),
+            "```toml\nhealth_check = { type = \"http\", path = \"/healthz\" }\nhealth_check = \"curl -f http://localhost:$PORT/health\"\n```\n",
+        )?;
+
+        let err = validate_docs_toml_tree(docs_root).unwrap_err().to_string();
+        assert!(err.contains("TOML parse failed"), "unexpected error: {err}");
+        assert!(err.contains("duplicate key"), "unexpected error: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn validate_docs_toml_tree_rejects_invalid_locald_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let docs_root = dir.path();
+        std::fs::write(
+            docs_root.join("bad-config.md"),
+            "```toml\n[project]\nname = 123\n```\n",
+        )?;
+
+        let err = validate_docs_toml_tree(docs_root).unwrap_err().to_string();
+        assert!(
+            err.contains("LocaldConfig parse failed"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }
