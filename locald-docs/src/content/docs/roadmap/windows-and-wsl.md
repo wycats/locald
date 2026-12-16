@@ -7,7 +7,7 @@ description: What works today, what’s coming, and what “self-contained WSL�
 
 ## Summary
 
-`locald` targets Linux and macOS first. Windows is **coming**, and WSL is supported in a **self-contained** mode.
+`locald` currently supports **macOS** and **Linux**. Native Windows support is not implemented yet, and running `locald` inside WSL2 (with a browser inside WSLg) is currently community/untested in CI.
 
 ## Self-contained WSL (in-scope)
 

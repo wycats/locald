@@ -14,8 +14,8 @@ description: How to set up the development environment for locald.
 
 ```bash
 # Clone the repository
-git clone https://github.com/ykatz/dotlocal.git
-cd dotlocal
+git clone https://github.com/wycats/locald.git
+cd locald
 
 # Build all crates
 cargo build
