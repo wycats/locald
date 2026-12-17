@@ -541,6 +541,13 @@ impl ProcessManager {
         if configured == "@" {
             return Ok(DomainPattern::exact(instance_root.clone()));
         }
+        if configured == "*" {
+            anyhow::ensure!(
+                instance_root.as_str().ends_with(".localhost"),
+                "bare `*` wildcard service domains require a project `<name>.localhost` namespace and cannot claim `*.localhost`"
+            );
+            return Ok(DomainPattern::wildcard(instance_root.clone()));
+        }
         if let Some(relative_suffix) = configured.strip_prefix("*.") {
             anyhow::ensure!(
                 !relative_suffix.contains('*'),

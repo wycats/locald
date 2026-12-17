@@ -769,6 +769,31 @@ type = "postgres"
         .expect_err("wildcard-only services have no canonical origin");
     assert!(error.to_string().contains("declares no exact domain"));
 
+    let bare_wildcard_config: LocaldConfig = toml::from_str(
+        r#"
+[project]
+name = "app"
+
+[services.hub]
+command = "hub"
+domains = ["*"]
+
+[services.worker]
+type = "worker"
+command = "worker"
+"#,
+    )
+    .expect("parse bare wildcard service");
+    let bare_wildcard_origin =
+        HashMap::from([("ORIGIN".to_owned(), "${services.hub.origin}".to_owned())]);
+    let error = ConfigLoader::validate_env_references(
+        &bare_wildcard_origin,
+        &bare_wildcard_config,
+        "worker",
+    )
+    .expect_err("bare wildcard-only services have no canonical origin");
+    assert!(error.to_string().contains("declares no exact domain"));
+
     let worker_origin =
         HashMap::from([("ORIGIN".to_owned(), "${services.worker.origin}".to_owned())]);
     let error = ConfigLoader::validate_env_references(&worker_origin, &config, "web")

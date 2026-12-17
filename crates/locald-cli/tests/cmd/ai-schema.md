@@ -22,7 +22,7 @@ $ locald config schema
           "type": "array"
         },
         "domains": {
-          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, `*` claims one direct subdomain/nlabel beneath a `<name>.localhost` project-instance root, plain values/nclaim exact relative names, and a leftmost `*.` claims exactly one/nrelative DNS label. When omitted, locald preserves its conventional/nservice-domain mapping. The first exact claim is the service's/ncanonical semantic origin.",
           "items": {
             "type": "string"
           },
@@ -154,7 +154,7 @@ $ locald config schema
           "type": "array"
         },
         "domains": {
-          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, `*` claims one direct subdomain/nlabel beneath a `<name>.localhost` project-instance root, plain values/nclaim exact relative names, and a leftmost `*.` claims exactly one/nrelative DNS label. When omitted, locald preserves its conventional/nservice-domain mapping. The first exact claim is the service's/ncanonical semantic origin.",
           "items": {
             "type": "string"
           },
@@ -401,7 +401,7 @@ $ locald config schema
           "type": "array"
         },
         "domains": {
-          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, `*` claims one direct subdomain/nlabel beneath a `<name>.localhost` project-instance root, plain values/nclaim exact relative names, and a leftmost `*.` claims exactly one/nrelative DNS label. When omitted, locald preserves its conventional/nservice-domain mapping. The first exact claim is the service's/ncanonical semantic origin.",
           "items": {
             "type": "string"
           },
@@ -577,7 +577,7 @@ $ locald config schema
           "type": "array"
         },
         "domains": {
-          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, plain values claim exact relative/nnames, and a leftmost `*.` claims exactly one relative DNS label. When/nomitted, locald preserves its conventional service-domain mapping. The/nfirst exact claim is the service's canonical semantic origin.",
+          "description": "Relative domain claims for this service./n/n`@` claims the project-instance root, `*` claims one direct subdomain/nlabel beneath a `<name>.localhost` project-instance root, plain values/nclaim exact relative names, and a leftmost `*.` claims exactly one/nrelative DNS label. When omitted, locald preserves its conventional/nservice-domain mapping. The first exact claim is the service's/ncanonical semantic origin.",
           "items": {
             "type": "string"
           },
