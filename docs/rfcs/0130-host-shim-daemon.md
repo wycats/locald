@@ -1,12 +1,15 @@
 ---
 stage: withdrawn
+superseded_by: "0138"
 ---
 
 <!-- exo:130 ulid:01krkpxdx2t7q846zzj04r1gq4 -->
 
 # RFC 130: Host Shim Daemon for Container Development Environments
 
+## Withdrawal Note
 
+Withdrawn: running `locald` inside containers via a host shim daemon was superseded by RFC 0138 (Remove Container Workflow Support).
 
 # RFC 0130: Host Shim Daemon for Container Development Environments
 

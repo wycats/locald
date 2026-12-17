@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: isolated OCI/CNB/VMM execution is superseded by `guest-sandbox` and quarantined out of `locald`'s stable host-orchestration scope.
-
+Withdrawn: VMM maturity and networking was retired when `crates/locald-vmm` was removed in PR #219 (`ac284e88`). Isolated microVM workloads belong in `guest-sandbox`, composing with `locald` via RFC 0155.
 
 # RFC 0102: VMM Maturity and Networking
 

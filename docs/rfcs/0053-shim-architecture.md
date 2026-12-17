@@ -1,5 +1,6 @@
 ---
 stage: recommended
+amended_by: ["0078", "0091", "0096", "0097", "0098", "0099"]
 ---
 
 <!-- exo:53 ulid:01krkpxdw048pp1nwncpbmvm6g -->

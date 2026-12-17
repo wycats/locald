@@ -8,7 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: isolated OCI/CNB/VMM execution is superseded by `guest-sandbox` and quarantined out of `locald`'s stable host-orchestration scope.
+Withdrawn: Arc 2 runtime isolation driver pattern was retired when `crates/locald-vmm` was removed in PR #219 (`ac284e88`). Isolated workloads are being explored via external `guest-sandbox` composition over `locald-publisher-protocol` (RFC 0155).
 
 # RFC 0101: Arc 2 - Runtime Isolation (The Driver Pattern)
 

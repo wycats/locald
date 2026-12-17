@@ -1,11 +1,14 @@
 ---
-stage: proposal
+stage: withdrawn
 ---
 
 <!-- exo:86 ulid:01krkpxdtzgmza6tamtwxvqscg -->
 
 # RFC 86: CLI Surface Overhaul & Dashboard Integration
 
+## Withdrawal Note
+
+Withdrawn: grouped `--help` (PR #256), context-aware `locald up`, and `locald dashboard` shipped, but this RFC's headline decision (renaming `run` to `exec`) was explicitly reversed (`run` is canonical; `exec` is an alias). Authoritative CLI truth lives in `locald-docs/src/content/docs/reference/cli.md`.
 
 # RFC: CLI Surface Overhaul & Dashboard Integration
 

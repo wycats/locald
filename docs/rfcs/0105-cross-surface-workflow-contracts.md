@@ -8,9 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
-
+Withdrawn: implemented via `data-testid` anchors, Playwright screenshot baselines, and `cargo xtask verify docs` checks; ongoing cross-surface verification policy lives in contributor docs rather than a numbered RFC.
 
 # RFC 0105: Cross-Surface Workflow Contracts
 

@@ -6,6 +6,10 @@ stage: withdrawn
 
 # RFC 151: Rust Implementation of CNB Launcher
 
+## Withdrawal Note
+
+Withdrawn: custom Rust CNB launcher was abandoned; nightly `experimental-cnb` uses the upstream CNB lifecycle. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
+
 - Feature Name: `rust_cnb_launcher`
 - Start Date: 2025-12-08
 - RFC PR: (leave empty)

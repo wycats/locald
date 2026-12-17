@@ -1,11 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:61 ulid:01krkpxdw5j3ajbmnsk1mkxp0n -->
 
 # RFC 61: Cross-Platform Host Architecture
 
+## Withdrawal Note
+
+Withdrawn: zero Lima/WSL2 `HostProvider` code was ever implemented. Overturned by host-first execution (RFC 0069), native macOS support (RFC 0157), and external `guest-sandbox` composition (RFC 0155).
 
 # RFC 0061: Cross-Platform Host Architecture
 

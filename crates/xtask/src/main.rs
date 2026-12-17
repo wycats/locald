@@ -18,6 +18,7 @@ mod e2e;
 mod fast;
 mod fix;
 mod package_macos;
+mod rfcs;
 mod sandbox;
 mod util;
 mod verify;
@@ -116,6 +117,23 @@ enum Commands {
     AgentBundle {
         #[command(subcommand)]
         command: AgentBundleCommands,
+    },
+    /// Generate and verify the docs/rfcs/ corpus
+    Rfcs {
+        #[command(subcommand)]
+        command: RfcsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RfcsCommands {
+    /// Regenerate docs/rfcs/INDEX.md from RFC frontmatter
+    Index,
+    /// Validate RFC frontmatter, cross-references, layout, and INDEX.md freshness
+    Check {
+        /// Fail if Stage 0 ideas exceed the 8-10 WIP cap
+        #[arg(long)]
+        strict_wip: bool,
     },
 }
 
@@ -321,6 +339,10 @@ fn main() -> Result<()> {
                 build_version,
             } => agent_bundle::assemble(&binary, &output, &version, build_version.as_deref())?,
             AgentBundleCommands::Pack { bundle, output } => agent_bundle::pack(&bundle, &output)?,
+        },
+        Commands::Rfcs { command } => match command {
+            RfcsCommands::Index => rfcs::generate_index(&sh)?,
+            RfcsCommands::Check { strict_wip } => rfcs::check(&sh, strict_wip)?,
         },
     }
 

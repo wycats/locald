@@ -1,11 +1,14 @@
 ---
-stage: proposal
+stage: withdrawn
 ---
 
 <!-- exo:146 ulid:01krkpxdv12syfc0z9ced8dypy -->
 
 # RFC 146: UX Polish: User-Visible Improvements
 
+## Withdrawal Note
+
+Withdrawn: completed tactical UX polish punch-list (`DATABASE_URL` auto-injection, `connection_url`, `service_type`, `CliError`, `locald add postgres`, CLI docs in PR #258). Present-tense contracts live in `locald-docs/src/content/docs/reference/`.
 
 # RFC 0146: UX Polish: User-Visible Improvements
 

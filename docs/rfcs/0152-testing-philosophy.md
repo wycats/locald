@@ -1,10 +1,14 @@
 ---
-stage: proposal
+stage: withdrawn
 ---
 
 <!-- exo:152 ulid:01krkpxdtv6es0px056mkwhkh7 -->
 
 # RFC 152: Testing Philosophy: No Mocks, Just Fakes
+
+## Withdrawal Note
+
+Withdrawn: targeted boundary traits and fakes (`UpgradePlatform`, `SetupPlatform`, `FakeClock`, `FakeDiscovery`, zero `mockall`) are practiced in the codebase, while the proposed `FakeFileSystem` / `locald-test-support` crate was not adopted (`tempfile` is preferred). Present-tense testing guidance lives in `locald-docs/src/content/docs/internals/architecture/testing.md`.
 
 ## 1. Context
 

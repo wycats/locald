@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
+Withdrawn: implemented as CI path filtering, `Mainline Health`, and `lefthook` pre-push tiers in `.github/workflows/ci.yml` and `lefthook.yml`; CI infrastructure is not a product RFC.
 
 # RFC 0132: CI Acceleration: Stop-the-Line for Main
 

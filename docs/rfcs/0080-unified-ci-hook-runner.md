@@ -8,7 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
+Withdrawn: strawman superseded by `lefthook.yml` and `cargo xtask check`.
 
 # RFC 0080: Unified CI/Hook Runner (Strawman)
 

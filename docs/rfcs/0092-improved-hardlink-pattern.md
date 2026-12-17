@@ -1,11 +1,14 @@
 ---
-stage: proposal
+stage: withdrawn
 ---
 
 <!-- exo:92 ulid:01krkpxdv0e62drz0b8sf402m5 -->
 
 # RFC 92: Improved Hardlink Pattern
 
+## Withdrawal Note
+
+Withdrawn: hardlink optimization for OCI layer extraction was never implemented (`locald-builder` still uses `std::fs::copy`). Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC: Improved Hardlink Pattern for Image Unpacking
 

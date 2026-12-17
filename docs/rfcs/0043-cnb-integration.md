@@ -1,11 +1,15 @@
 ---
-stage: recommended
+stage: withdrawn
+amended_by: ["0068", "0069", "0098"]
 ---
 
 <!-- exo:43 ulid:01krkpxdvxx6105gr4ea65xgjk -->
 
 # RFC 43: Cloud Native Buildpacks (CNB) Integration
 
+## Withdrawal Note
+
+Withdrawn: Cloud Native Buildpacks integration was demoted by host-first execution (RFC 0069) and quarantined to nightly (`experimental-cnb`). Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC 0043: Cloud Native Buildpacks (CNB) Integration
 

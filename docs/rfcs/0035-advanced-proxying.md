@@ -1,11 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:35 ulid:01krkpxdvt9mmantn6ac7hs8wb -->
 
 # RFC 35: Advanced Proxying Strategy
 
+## Withdrawal Note
+
+Withdrawn: never built (`locald-server` routes by Host header over HTTP/1.1 without path-based routing, HTTP/2 ALPN, or HTTP/3). Preserved as historical context if path-based routing is ever proposed fresh.
 
 # RFC: Advanced Proxying Strategy
 

@@ -1,11 +1,15 @@
 ---
 stage: withdrawn
+superseded_by: "0087"
 ---
 
 <!-- exo:84 ulid:01krkpxdwzf2d99qjp9eaknskb -->
 
 # RFC 84: Dashboard Redesign v2: The Immersive Workspace
 
+## Withdrawal Note
+
+Withdrawn: early dashboard redesign was superseded by the Cybernetic Workspace (RFC 0087) and subsequent everyday dashboard work.
 
 # RFC 0084: Dashboard Redesign v2 - The Immersive Workspace
 

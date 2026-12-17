@@ -8,9 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
-
+Withdrawn: implemented as the CLI surface contract (`locald __surface cli-manifest` -> `docs/surface/cli-manifest.json`, enforced in CI and `cargo xtask verify docs`); ongoing maintenance lives in `locald-docs/src/content/docs/internals/`.
 
 # RFC 0114: Surface Contract Program (Keep UX Coherent)
 

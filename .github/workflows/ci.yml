@@ -92,6 +92,7 @@ jobs:
               - '.npmrc'
               - '.pnpmfile.cjs'
               - 'docs/design/**'
+              - 'docs/rfcs/**'
               - 'locald-docs/**'
               - '.github/workflows/ci.yml'
             vscode:

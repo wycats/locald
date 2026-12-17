@@ -1,11 +1,14 @@
 ---
-stage: proposal
+stage: withdrawn
 ---
 
 <!-- exo:47 ulid:01krkpxdtxm20pzrbn05yvmejx -->
 
 # RFC 47: Cross-Platform Container Runtime Strategy
 
+## Withdrawal Note
+
+Withdrawn: proposed a Lima VM on macOS and a WSL2 proxy. Neither was built; macOS uses native host execution + `locald-helper` (RFC 0157), host execution is the default (RFC 0069), and Windows/WSL support is being reconsidered freshly as a Stage 0 idea (`ideas/windows-and-wsl-support.md`).
 
 # RFC 0047: Cross-Platform Container Runtime Strategy
 

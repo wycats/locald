@@ -2,13 +2,7 @@
 stage: idea
 ---
 
-<!-- exo:106 ulid:01krkpxdt47fj3zvdp3cczt5m4 -->
-
-# RFC 106: Remote Host/IP Domain Mapping
-
-
-
-# RFC 0106: Remote Host/IP Domain Mapping
+# Remote Host/IP Domain Mapping
 
 ---
 title: Remote Host/IP Domain Mapping

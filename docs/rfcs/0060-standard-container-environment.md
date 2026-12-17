@@ -1,11 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:60 ulid:01krkpxdw43hd1ks4h6xe4d0fv -->
 
 # RFC 60: Standard Container Environment
 
+## Withdrawal Note
+
+Withdrawn: standard container environment (`experimental-cnb` / OCI) is retired from `locald`'s active contract. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC 0060: Standard Container Environment
 

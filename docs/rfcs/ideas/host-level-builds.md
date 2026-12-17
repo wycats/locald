@@ -2,12 +2,7 @@
 stage: idea
 ---
 
-<!-- exo:72 ulid:01krkpxdths19c4mqqgefrr3g5 -->
-
-# RFC 72: Host-Level Build Commands
-
-
-# RFC: Host-Level Build Commands
+# Host-Level Build Commands
 
 ## Summary
 

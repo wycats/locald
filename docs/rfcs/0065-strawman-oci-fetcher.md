@@ -1,10 +1,15 @@
 ---
-stage: recommended
+stage: withdrawn
+superseded_by: "0068"
 ---
 
 <!-- exo:65 ulid:01krkpxdw72x1tce2t5b7kcjdv -->
 
 # RFC 65: Strawman: Standalone OCI Fetcher Crate
+
+## Withdrawal Note
+
+Withdrawn: strawman OCI fetcher crate was superseded by `crates/locald-oci` (RFC 0068) and subsequently retired from `locald`'s active scope. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 ## 1. Summary
 

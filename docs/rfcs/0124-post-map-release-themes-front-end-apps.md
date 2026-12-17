@@ -8,9 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
-
+Withdrawn: exploratory post-MAP brainstorming collection rather than a single architectural RFC. Still-interesting themes (such as provider-derived frontend/backend routing) can be proposed individually as Stage 0 ideas when prioritized.
 
 # RFC 0124: Post-MAP Release Themes: Front End Apps
 

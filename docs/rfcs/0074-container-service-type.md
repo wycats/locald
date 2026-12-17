@@ -1,10 +1,15 @@
 ---
-stage: recommended
+stage: withdrawn
+amended_by: ["0142"]
 ---
 
 <!-- exo:74 ulid:01krkpxdwcq4zjx9bdr42sttwj -->
 
 # RFC 74: Explicit Container Service Type
+
+## Withdrawal Note
+
+Withdrawn: explicit `type = "container"` service (behind nightly `experimental-containers`) is retired from `locald`'s active contract. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # Explicit Container Service Type
 

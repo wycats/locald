@@ -8,7 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
+Withdrawn: multi-project Workspace/Constellation UI grouping was removed in PR #243 in favor of `Always On` and direct project management. Parent `.locald.toml` / `locald.workspace.toml` config layering remains supported under RFC 0026.
 
 # RFC 0085: Workspace Support (Multi-Project Configuration)
 

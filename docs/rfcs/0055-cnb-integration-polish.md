@@ -1,11 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:55 ulid:01krkpxdw1kgwajy3gs3tc445a -->
 
 # RFC 55: CNB Integration Polish
 
+## Withdrawal Note
+
+Withdrawn: CNB polish items (`needs_rebuild` hashing, build deduplication) were never built. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC: CNB Integration Polish
 

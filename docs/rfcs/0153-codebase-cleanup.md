@@ -1,10 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:153 ulid:01krkpxdv40mqb4fgndn83g28g -->
 
 # RFC 153: Codebase Cleanup
+
+## Withdrawal Note
+
+Withdrawn: one-off tactical codebase cleanup checklist whose surviving items were completed or retired during Pass 2–4 distillation (including removal of `locald-vmm`); tactical cleanups do not belong in `docs/rfcs/`.
 
 ## Status
 

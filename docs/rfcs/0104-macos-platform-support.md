@@ -1,11 +1,15 @@
 ---
-stage: proposal
+stage: withdrawn
+superseded_by: "0157"
 ---
 
 <!-- exo:104 ulid:01krkpxdv1v9zxe358vtvcxe9f -->
 
 # RFC 104: macOS Platform Support Strategy
 
+## Withdrawal Note
+
+Withdrawn: §3.1 (Lima VM) was rejected, while native Keychain trust and `launchd` helper support shipped beyond this proposal and are codified in RFC 0157.
 
 # RFC 0104: macOS Platform Support Strategy
 

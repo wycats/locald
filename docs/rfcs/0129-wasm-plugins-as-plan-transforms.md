@@ -1,5 +1,5 @@
 ---
-stage: recommended
+stage: available
 ---
 
 <!-- exo:129 ulid:01krkpxdvcjazwz86ytz2tn03k -->

@@ -36,6 +36,7 @@ pre-push:
         - "README.md"
         - "locald-docs/**"
         - "docs/design/**"
+        - "docs/rfcs/**"
         - "docs/surface/cli-manifest.json"
         - "pnpm-lock.yaml"
         - "pnpm-workspace.yaml"

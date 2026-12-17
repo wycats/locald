@@ -1,10 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:67 ulid:01krkpxdw8t1kz6qs0mp41627k -->
 
 # RFC 67: CNB Output Parsing Strategy
+
+## Withdrawal Note
+
+Withdrawn: CNB output parsing (`experimental-cnb`) is retired from `locald`'s active contract. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC 0067: CNB Output Parsing Strategy
 
