@@ -43,7 +43,7 @@ the app available until explicit Pause, including across locald restarts. Its **
 until you choose to write it to `locald.toml` with `locald save`. Availability and
 recovery work the same before and after saving; Save makes the setup available
 for review and sharing in the repo. See [the first-project guide](locald-docs/src/content/docs/getting-started/index.mdx)
-and [the accepted design](docs/design/managed-try.md).
+and [the accepted design](docs/per/managed-try.md).
 
 ## Start here
 
@@ -59,9 +59,10 @@ and [the accepted design](docs/design/managed-try.md).
 
 Design/architecture references:
 
-- `docs/design/vision.md` and `docs/design/managed-try.md` — product vision, everyday workflow, and accepted design
-- `docs/design/` (axioms, architecture)
-- `docs/rfcs/` (decision history)
+- `locald-docs/src/content/docs/` — living Reference and Subsystem Architecture canon
+- `docs/design/` — product vision and design axioms (synced into `locald-docs/`)
+- `docs/rfcs/` — staged architectural decision records (`/rfc-flow`)
+- `docs/per/` — tactical execution records and accepted feature designs (including `docs/per/managed-try.md`)
 
 ## Validate like CI
 

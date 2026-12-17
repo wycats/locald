@@ -32,6 +32,7 @@ const experimentalSidebar = isNightlyDocs
             label: "Ephemeral Containers",
             link: "/experimental/ephemeral-containers/",
           },
+          { label: "WASM Plugins", link: "/experimental/plugins/" },
         ],
       },
     ]
@@ -84,6 +85,7 @@ export default defineConfig({
             { label: "CLI", link: "/reference/cli/" },
             { label: "Service Types", link: "/reference/service-types/" },
             { label: "Health Checks", link: "/reference/health-checks/" },
+            { label: "Doctor & Diagnostics", link: "/reference/doctor/" },
             { label: "Execution Modes", link: "/reference/execution-modes/" },
             { label: "Integrations", link: "/reference/integrations/" },
           ],
@@ -146,6 +148,11 @@ export default defineConfig({
                   label: "Editor & Availability",
                   link: "/internals/architecture/editor-and-availability/",
                 },
+                {
+                  label: "Resource Management",
+                  link: "/internals/architecture/resource-management/",
+                },
+                { label: "Testing Strategy", link: "/internals/architecture/testing/" },
                 ...experimentalArchitectureItems,
               ],
             },

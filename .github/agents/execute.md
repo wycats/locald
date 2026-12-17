@@ -11,17 +11,6 @@ tools:
     "web",
     "agent",
     "todo",
-    "exosuit.exosuit-context/status",
-    "exosuit.exosuit-context/plan",
-    "exosuit.exosuit-context/phase",
-    "exosuit.exosuit-context/steering",
-    "exosuit.exosuit-context/context",
-    "exosuit.exosuit-context/idea",
-    "exosuit.exosuit-context/add-task",
-    "exosuit.exosuit-context/inbox",
-    "exosuit.exosuit-context/phase-start",
-    "exosuit.exosuit-context/phase-finish",
-    "exosuit.exosuit-context/task-complete",
   ]
 ---
 
@@ -41,15 +30,15 @@ Typical flow: **Recon → Prepare → Execute → Review → (iterate)**
 
 ## Before Starting
 
-1. **Orient**: Run `exo-status` or `exo-phase` to understand current project state.
+1. **Orient**: Read `docs/rfcs/README.md`, relevant canon under `locald-docs/src/content/docs/`, and any active `docs/per/` plan.
 2. **Parse the Plan**: Identify deliverables, constraints, and acceptance criteria. If any are missing, ask before proceeding.
 3. **Surface Ambiguity Early**: Flag unclear steps immediately rather than guessing.
 
 ## During Execution
 
-1. **One Task at a Time**: Complete each step fully before moving to the next. Use `exo-task-complete` to mark progress.
-2. **Verify as You Go**: After each significant change, run relevant tests or checks. Don't batch verification to the end.
-3. **Minimize Scope Creep**: If you discover adjacent work, log it via `exo-idea` or `exo-add-task` rather than tackling it inline.
+1. **One Task at a Time**: Complete each step fully before moving to the next.
+2. **Verify as You Go**: After each significant change, run relevant tests or checks (`cargo xtask check ...`). Don't batch verification to the end.
+3. **Minimize Scope Creep**: If you discover adjacent durable work, note it for the user or propose a Stage 0 idea rather than tackling it inline.
 4. **Fail Fast**: If a step is blocked, stop and report the blocker. Don't work around it silently.
 
 ## After Completing

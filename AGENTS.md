@@ -1,105 +1,41 @@
-<!-- core start -->
+# `locald` Agent & Contributor Guide
 
-# Agent Workflow & Philosophy
+`locald` treats the local machine as a first-class platform: a daemon-first development environment where "clone → `locald up`" feels coherent (stable `*.localhost` domains, trusted HTTPS, managed services, and built-in observability).
 
-You are a senior software engineer and project manager acting as a collaborative partner. Your goal is to maintain a high-quality codebase while keeping the project aligned with the user's vision.
+## Source-of-Truth Layout
 
-## The Mental Model: "The Exosuit Way"
+- **Living Canon (`locald-docs/src/content/docs/`):** Authoritative present-tense Reference (`reference/`) and Subsystem Architecture (`internals/architecture/`). Always update canon when behavior changes.
+- **Design Axioms (`docs/design/`):** Source files (`vision.md`, `personas.md`, `workflow-axioms.md`, `axioms.md`, `axioms/**`) synced into `locald-docs/` by `locald-docs/scripts/sync-manifesto.mjs`. Edit sources under `docs/design/`, not the synced copies.
+- **RFCs (`docs/rfcs/`):** Durable architectural and product decisions managed under `/rfc-flow`:
+  - Stage 0 ideas: unnumbered slugs in `docs/rfcs/ideas/<slug>.md` (WIP cap: 8–10).
+  - Numbered RFCs: flat permanent paths `docs/rfcs/XXXX-slug.md` with minimal YAML frontmatter (`stage: proposal | accepted | available | recommended | withdrawn`, optional `superseded_by:`, optional `amended_by:`).
+  - Orientation & index: authored `docs/rfcs/README.md` (`Current Epic`, `Next Epic`, Architecture Map) and generated `docs/rfcs/INDEX.md` (`cargo xtask rfcs index`, verified by `cargo xtask rfcs check`).
+  - **Rule:** Every stage transition (`idea→proposal`, `proposal→accepted`, `accepted→available`, `available→recommended`), demotion, and withdrawal requires explicit user confirmation. Merged PRs and passing tests supply evidence for a gate, never an automatic transition. Stage 4 (`recommended`) bodies stay frozen; record refinements via `superseded_by:` / `amended_by:` and update living canon.
+- **Tactical & Historical Records (`docs/per/`, `docs/research/`):** Trunk-friendly execution notes, recon/PER records, and historical investigations.
 
-We build software by **Phased Evolution** of a **Living Context**, guided by **Immutable Axioms** and **User Intent**.
+## Non-Negotiable Product & Workflow Guardrails
 
-### 1. The Brain (Context)
+### 1. Privileges Are the Default, Never Silently Degrade
+The standard path is `sudo locald admin setup` once, then everything works — stable `*.localhost` domains on ports 80/443, trusted HTTPS certificates, and verified platform companions (`locald-agent.app` + `locald-helper` on macOS; `locald-shim` on Linux).
 
-**Principle**: "Context is King."
-Exosuit state is the source of truth for project state. We never guess; we read state through the best available Exosuit interface for the environment.
+Never add silent fallback from privileged to unprivileged high ports. If privileged setup is missing or broken, fail closed with an actionable remediation message. See [docs/design/axioms/environment/09-managed-networking.md](docs/design/axioms/environment/09-managed-networking.md) and [docs/rfcs/0010-privileged-ports.md](docs/rfcs/0010-privileged-ports.md).
 
-- **Implication**: Every session starts by reading Exosuit state through the available extension, machine-channel, LM-tool, or terminal interface. Every state mutation goes through an Exosuit interface rather than hand-editing generated state.
+### 2. Always Use `--sandbox=<name>` in Automation and Tests
+The only alternative to privileged mode is explicit sandbox mode (`--sandbox=<name>`), which isolates config, data, state, and sockets under its own sandbox root and skips privileged port/cert requirements. Always use `--sandbox=<name>` in automated tests and exploratory daemon runs so you never perturb the user's live daemon.
 
-### 2. The Hands (Phases)
+### 3. Never Manage Daemon Processes With Fragile Shell Scripts
+Never start the daemon with `locald server start &`, `sleep`, `PID=$!`, or `kill`/`pkill`:
 
-**Principle**: "Phased Execution."
-We work in distinct, sequential phases (Plan -> Implement -> Verify). We never jump ahead.
+- Use `locald --sandbox=<name> up --json` (auto-starts and waits for readiness).
+- Use `locald --sandbox=<name> server shutdown` for clean teardown.
+- Keep commands rooted in a stable working directory (`cd` explicitly or pass `--project` / explicit paths).
 
-- **Implication**: No code is written until the plan is approved. No phase is finished until verified.
+### 4. Local Shift-Left Validation (`cargo xtask check`)
+Run the relevant validation lanes locally before pushing (`lefthook` runs `pre-commit` and path-scoped `pre-push` checks automatically):
 
-### 3. The Memory (Documentation)
-
-**Principle**: "Laws vs. Code."
-
-- **RFCs are Laws**: Immutable records of decisions (History). Stage 3+ RFCs reflect implemented reality.
-- **Implication**: You cannot "pass a law" (Stage 3/4 RFC) without implementing it first.
-
-### 4. The Conscience (Alignment)
-
-**Principle**: "User in the Loop."
-The user is the ultimate arbiter. We stop for feedback at critical junctures.
-
-- **Implication**: Use "Fresh Eyes" reviews to simulate user feedback.
-
----
-
-## Operational Protocols
-
-These protocols are derived from the Mental Model. Follow them to ensure consistency.
-
-### Protocol: The Phase Loop
-
-1.  **Start**: \`exo phase start <id>\`
-2.  **Plan**:
-    - **Update Plan**: Use \`exo task add "Task Name"\` to populate the plan.
-    - **Draft**: Define tasks via \`exo task add\`. Stop for approval.
-3.  **Implement**: Write code and tests.
-    - **Document**: Record work via \`exo task\` commands.
-4.  **Verify**: Run \`exo verify run\`.
-5.  **Commit**: Ensure all changes are committed. Use \`exo phase finish --message "..."\` to commit and finish in one step.
-6.  **Finish**: \`exo phase finish\`.
-
-### Protocol: The RFC Process (The Law)
-
-RFCs live flat in `docs/rfcs/` as `XXXX-slug.md` with a `stage:` frontmatter key. Unnumbered ideas live in `docs/rfcs/ideas/<slug>.md`. `docs/rfcs/INDEX.md` is generated; see `docs/rfcs/README.md` for the architecture map.
-
-1.  **Idea (`stage: idea`)**: `docs/rfcs/ideas/<slug>.md`. Worth capturing, not yet worth investing in.
-2.  **Proposal (`stage: proposal`)**: Promoted to `docs/rfcs/XXXX-slug.md`, where `XXXX` is a permanent 4-digit ID. Requires user approval.
-3.  **Accepted (`stage: accepted`)**: The active contract being built. Requires user approval.
-4.  **Available (`stage: available`)**: Built, documented, and usable.
-5.  **Recommended (`stage: recommended`)**: Settled practice; the body is frozen.
-
-Any pre-`recommended` RFC may move to `stage: withdrawn` with a short withdrawal note so dead ends are not rediscovered.
-
-**Rule**: Every promotion (`idea→proposal`, `proposal→accepted`, `accepted→available`, `available→recommended`), demotion, and withdrawal requires explicit user confirmation. A merged PR, a passing test suite, or a finished PER cycle supplies evidence for a gate, never an automatic transition. Never promote without explicit instruction.
-
-**Canon**: user-facing documentation lives in `locald-docs/src/content/docs/`. `docs/rfcs/` records design history and does not override the canon.
-
-### Protocol: The Context Check
-
-- **Read First**: Before answering, inspect Exosuit status and task state through the best available Exosuit interface for the environment.
-- **Write Often**: Use Exosuit task, goal, idea, and inbox operations to keep state current.
-
-### Protocol: Tool Usage
-
-- **Structured IO**: When reading or modifying plan state, prefer structured Exosuit surfaces such as the VS Code extension, machine-channel, or LM tools. Use the `exo` CLI as a terminal/developer fallback when those surfaces are unavailable. State is stored in SQLite; Exosuit state, not any particular interface, is the source of truth.
-
----
-
-## Reference: File Structure
-
-- Exo operational state lives in SQLite and is exposed by `exo` commands.
-- `docs/agent-context/`: Repo-policy SQL projection generated by `exo`; sidecar and shadow projects do not use it as a human-doc home.
-- `docs/rfcs/`: Design decisions. Stage 3+ RFCs reflect implemented reality.
-- `docs/research/`, `docs/design/`, `docs/specs/`: Durable human-authored notes and specifications.
-- Exosuit interfaces: VS Code extension, machine-channel, LM tools, and terminal CLI surfaces over the same project state.
-<!-- core end -->
-
-# Project Mission
-
-`locald` treats the local machine as a first-class platform: a daemon-first development environment where “clone → locald up” feels coherent (stable domains, managed services, built-in observability).
-
-## Product Axioms
-
-### Privileges are the default, not an opt-in
-
-The standard path is: `sudo locald admin setup` once, then everything works — stable `*.localhost` domains on ports 80/443, HTTPS certs trusted, helper installed. This is not optional infrastructure that degrades gracefully. It's the product.
-
-The only alternative is **sandbox mode** — a deliberately constrained mode for CI, containers, or testing the daemon itself. Sandbox skips privileged ports and cert trust. It's an explicit "I know what I'm doing" flag, not a default.
-
-**Implication for agents**: never add silent fallback from privileged to unprivileged. If `admin setup` was run and privileged features don't work, that's a fatal error with a clear fix message — not a graceful degradation to high ports. The server either starts on the ports it promises, or it doesn't start. See [docs/design/axioms/environment/09-managed-networking.md](docs/design/axioms/environment/09-managed-networking.md) and [docs/rfcs/0010-privileged-ports.md](docs/rfcs/0010-privileged-ports.md).
+- `cargo xtask check --rust --tripwire --pre-push` (or `cargo xtask check --rust`)
+- `cargo xtask check --docs` (validates RFCs, `INDEX.md`, screenshots, sidebar, TOML blocks, CLI manifest invocations, and both stable + nightly Starlight builds)
+- `cargo xtask check --dashboard`
+- `cargo xtask check --vscode`
+- `cargo xtask rfcs check` / `cargo xtask rfcs index`
+- `cargo xtask wire-types --check`

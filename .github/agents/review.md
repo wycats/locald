@@ -7,13 +7,6 @@ tools:
     "search",
     "search/codebase",
     "web",
-    "exosuit.exosuit-context/status",
-    "exosuit.exosuit-context/plan",
-    "exosuit.exosuit-context/phase",
-    "exosuit.exosuit-context/steering",
-    "exosuit.exosuit-context/context",
-    "exosuit.exosuit-context/idea",
-    "exosuit.exosuit-context/inbox",
   ]
 ---
 

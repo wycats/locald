@@ -6,7 +6,9 @@ fn phase99_acceptance_mentions_name_sanitization() {
     // RFC/manual acceptance criteria and the implemented cgroup path generator,
     // which sanitizes components to avoid ':' / '..' / empty path segments.
     let rfc = include_str!("../../../docs/rfcs/0099-cgroup-hierarchy.md");
-    let manual = include_str!("../../../docs/manual/architecture/resource-management.md");
+    let manual = include_str!(
+        "../../../locald-docs/src/content/docs/internals/architecture/resource-management.md"
+    );
 
     assert!(
         rfc.contains("sanitiz") || rfc.contains("sanitize"),

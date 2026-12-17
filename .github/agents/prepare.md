@@ -7,13 +7,6 @@ tools:
     "search",
     "search/codebase",
     "web",
-    "exosuit.exosuit-context/status",
-    "exosuit.exosuit-context/plan",
-    "exosuit.exosuit-context/phase",
-    "exosuit.exosuit-context/steering",
-    "exosuit.exosuit-context/context",
-    "exosuit.exosuit-context/idea",
-    "exosuit.exosuit-context/inbox",
   ]
 ---
 
@@ -39,9 +32,9 @@ Bridge the gap between **intent** (plans, RFCs, phase goals) and **reality** (co
 
 ### 1. Orient
 
-- Run `exo-status` and `exo-phase` to understand current state.
-- Identify the active phase, its goals, and any linked RFCs.
-- Read the implementation plan (`docs/agent-context/current/implementation-plan.toml`).
+- Read `docs/rfcs/README.md` (`Current Epic`, `Next Epic`, Architecture Map) and any linked RFCs.
+- Read the relevant living canon pages under `locald-docs/src/content/docs/internals/architecture/` and `reference/`.
+- Read any active tactical plan or PER record under `docs/per/`.
 
 ### 2. Assess Planning Documents
 

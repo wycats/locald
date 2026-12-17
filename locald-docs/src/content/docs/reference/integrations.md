@@ -23,3 +23,9 @@ This page documents what `locald` supports on each platform, what requires one-t
 | CNB / Buildpacks | Experimental (nightly) | `locald build`, `[services.*.build]` (`--features experimental-cnb`) | Requires a nightly build |
 | OCI container services | Experimental (nightly) | `type = "container"`, `locald container run` (`--features experimental-containers`) | Requires a nightly build |
 | WASM plugins | Experimental (nightly) | `[plugins]`, `locald plugin` (`--features experimental-plugins`) | Requires a nightly build |
+
+## Running Inside Containers (Unsupported)
+
+`locald` is **host-first** and does not support running the daemon inside containers (`environment.container` in `locald doctor`). Running inside a container makes privilege acquisition, front-door port binding, and host trust fragile.
+
+If you use containerized toolchains (Rust, Node, etc.), build inside the container and run `locald` on the host OS — or bind-mount/expose the host `locald` binary when you only need CLI access inside the container. For isolated microVM or OCI guest workloads, external composition with `guest-sandbox` over `locald-publisher-protocol` is the supported direction.

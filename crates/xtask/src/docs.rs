@@ -38,11 +38,6 @@ pub fn verify_docs(sh: &Shell) -> Result<()> {
     // Validate docs/rfcs/ frontmatter, layout, pointer integrity, and INDEX.md freshness.
     crate::rfcs::check(sh, false)?;
 
-    // Check plan-outline.md
-    if !sh.path_exists("docs/agent-context/plan-outline.md") {
-        println!("Warning: docs/agent-context/plan-outline.md not found.");
-    }
-
     verify_docs_screenshots(sh)?;
     verify_docs_sidebar(sh)?;
     verify_docs_toml(sh)?;
@@ -202,9 +197,6 @@ fn validate_docs_toml_tree(docs_root: &std::path::Path) -> Result<usize> {
             continue;
         }
         let path = entry.path();
-        if path.to_string_lossy().contains("/internals/rfcs") {
-            continue;
-        }
         if !matches!(
             path.extension().and_then(|ext| ext.to_str()),
             Some("md" | "mdx")
@@ -663,16 +655,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let docs_root = dir.path();
         std::fs::create_dir_all(docs_root.join("reference"))?;
-        std::fs::create_dir_all(docs_root.join("internals/rfcs"))?;
 
         std::fs::write(
             docs_root.join("reference/sample.md"),
             "# Sample\n\n```toml\n[project]\nname = \"demo\"\n\n[services.web]\ncommand = \"npm run dev\"\n```\n\n```toml\nhealth_check = { type = \"http\", path = \"/healthz\" }\n```\n",
-        )?;
-        // RFC design sketches under internals/rfcs are intentionally skipped.
-        std::fs::write(
-            docs_root.join("internals/rfcs/sketch.md"),
-            "```toml\n[service \"frontend\"]\ncommand = \"npm run dev\"\n```\n",
         )?;
 
         assert_eq!(validate_docs_toml_tree(docs_root)?, 2);
