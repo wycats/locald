@@ -27,6 +27,7 @@
 #![allow(clippy::map_unwrap_or)]
 #![allow(clippy::unnecessary_debug_formatting)]
 use clap::Parser;
+use std::io::Write as _;
 
 mod ai;
 #[cfg(feature = "experimental-cnb")]
@@ -98,7 +99,7 @@ fn main() {
 
     if let Err(e) = run_main(cli) {
         if e.is_expected() {
-            eprintln!("{e}");
+            let _ = writeln!(std::io::stderr().lock(), "{e}");
             std::process::exit(1);
         }
         crash::handle_crash(miette::Report::new(e));

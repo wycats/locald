@@ -795,7 +795,8 @@ fn handle_editor_action(
     let project_path = resolve_project_locator(path)?;
     let editor = EditorSession::new(window_id.to_owned(), host_pid)
         .map_err(|error| CliError::message(format!("{error:#}")))?;
-    client::send_ok(&build_request(project_path, editor), None)?;
+    client::send_ok(&build_request(project_path, editor), None)
+        .map_err(|err| CliError::expected(err.to_string()))?;
     if json {
         println!(
             "{}",

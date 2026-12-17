@@ -169,6 +169,9 @@ impl Prepared {
             .create_new(true)
             .mode(0o600)
             .open(&log)?;
+        // Best-effort bounded retention for older launch logs once the current
+        // launch file exists (never removes the newly created log).
+        prune_old_launch_logs(&lease.dir, &log, MAX_RETAINED_LAUNCH_LOGS);
         Record::completed(b"launch.reserve", reserving_us)
             .text(b"launch", id.as_bytes())
             .write(Some(output.as_raw_fd()));
@@ -603,5 +606,49 @@ impl Handoff {
             Err(error) if error.kind() == ConnectionReset => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+/// Maximum number of `launch-*.log` files retained in `<data>/daemon/`.
+const MAX_RETAINED_LAUNCH_LOGS: usize = 20;
+
+/// Best-effort bounded retention for daemon launch logs: keeps `keep_path` plus
+/// the newest older `launch-*.log` files up to `max_retained` total.
+pub(super) fn prune_old_launch_logs(dir: &Path, keep_path: &Path, max_retained: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_path {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("launch-")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log")))
+        {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        others.push((modified, path));
+    }
+
+    let keep_others = max_retained.saturating_sub(1);
+    if others.len() <= keep_others {
+        return;
+    }
+
+    // Sort newest first; break ties deterministically by path.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, stale) in others.into_iter().skip(keep_others) {
+        drop(std::fs::remove_file(stale));
     }
 }

@@ -117,6 +117,31 @@ mod privileged_startup_tests {
         );
         validate_macos_standard_preflight(true, Ok(())).expect("complete installation is ready");
     }
+
+    #[test]
+    fn default_env_filter_allows_locald_info_and_drops_noisy_trace_and_debug() {
+        use tracing_subscriber::prelude::*;
+
+        let filter = super::super::build_default_env_filter();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        let subscriber = tracing_subscriber::registry()
+            .with(filter)
+            .with(crate::logging::BroadcastLayer { sender: tx });
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "mio::poll", "noisy trace");
+            tracing::debug!(target: "hyper_util::client", "noisy debug");
+            tracing::debug!(target: "locald_server::manager", "server debug");
+            tracing::info!(target: "locald_server::manager", "server info");
+            tracing::warn!(target: "hyper_util::client", "hyper warn");
+        });
+
+        let mut seen = Vec::new();
+        while let Ok(entry) = rx.try_recv() {
+            seen.push(entry.message);
+        }
+        assert_eq!(seen, vec!["server info", "hyper warn"]);
+    }
 }
 
 mod catalog_writer_lock_tests {

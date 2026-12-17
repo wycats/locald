@@ -195,7 +195,7 @@ fn handle_debug_identity(json: bool) -> CliResult<()> {
 
 pub(super) fn handle_dashboard() -> CliResult<()> {
     utils::ensure_daemon_running()?;
-    let url = "http://locald.localhost";
+    let url = "https://locald.localhost";
     println!("Opening dashboard at {}", url);
 
     #[cfg(target_os = "linux")]
