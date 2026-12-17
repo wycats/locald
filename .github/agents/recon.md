@@ -7,10 +7,6 @@ tools:
     "search",
     "search/codebase",
     "agent",
-    "exosuit.exosuit-context/status",
-    "exosuit.exosuit-context/plan",
-    "exosuit.exosuit-context/phase",
-    "exosuit.exosuit-context/context",
   ]
 ---
 

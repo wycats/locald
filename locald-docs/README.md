@@ -3,7 +3,7 @@
 The `locald` documentation site, built with Astro + Starlight.
 
 This site is intended to be the public, persona-driven entry point for documentation.
-Operational truth for contributors lives in `docs/manual/`.
+Operational and architectural truth for contributors lives directly in `locald-docs/src/content/docs/internals/` (with design axioms synced from `docs/design/`).
 
 ## Develop
 
