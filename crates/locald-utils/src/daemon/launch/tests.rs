@@ -1103,3 +1103,44 @@ fn an_exec_that_fails_is_reported_and_releases_the_launch() {
         "{log}"
     );
 }
+
+#[test]
+fn prune_old_launch_logs_retains_current_and_newest_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("launch-current.log");
+    std::fs::write(&keep, b"current").unwrap();
+
+    // Non-launch files must be untouched.
+    let unrelated = dir.path().join("owner.lock");
+    std::fs::write(&unrelated, b"lock").unwrap();
+
+    let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for i in 0..8u64 {
+        let path = dir.path().join(format!("launch-old-{i:02}.log"));
+        std::fs::write(&path, format!("log-{i}")).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(base + Duration::from_secs(i * 10))
+            .unwrap();
+    }
+
+    super::prune_old_launch_logs(dir.path(), &keep, 4);
+
+    assert!(keep.exists(), "active launch log must always be retained");
+    assert!(unrelated.exists(), "non-launch files must not be pruned");
+
+    let mut remaining: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("launch-"))
+        .collect();
+    remaining.sort();
+    assert_eq!(
+        remaining,
+        vec![
+            "launch-current.log",
+            "launch-old-05.log",
+            "launch-old-06.log",
+            "launch-old-07.log",
+        ]
+    );
+}

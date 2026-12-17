@@ -69,8 +69,10 @@ fn run_with_runtime(
         sender: log_tx.clone(),
     };
     let fmt_layer = tracing_subscriber::fmt::layer();
+    let env_filter = default_env_filter();
 
     let _ = tracing_subscriber::registry()
+        .with(env_filter)
         .with(fmt_layer)
         .with(broadcast_layer)
         .try_init();
@@ -145,4 +147,16 @@ fn is_already_running() -> bool {
         )
         .is_ok()
     })
+}
+
+/// Default daemon tracing filter: keep `locald` and `locald_startup` at `info`
+/// while suppressing noisy third-party `TRACE`/`DEBUG` events (`mio`, `hyper`,
+/// `tower_http`, `rustls`) unless `RUST_LOG` explicitly overrides it.
+fn default_env_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| build_default_env_filter())
+}
+
+fn build_default_env_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new("info,mio=warn,hyper=warn,hyper_util=warn,rustls=warn")
 }

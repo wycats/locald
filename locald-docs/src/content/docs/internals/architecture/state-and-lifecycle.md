@@ -25,7 +25,7 @@ Inside `<data_dir>`:
   daemon/
     owner.lock                 # Exclusive flock daemon lifetime lease (0600)
     control.sock               # Early authenticated lifecycle control socket (0600)
-    launch-<id>.log            # Retained structured startup/timing log per launch attempt
+    launch-<id>.log            # Structured startup/timing & daemon log per launch (newest 20 retained)
   run/
     publisher-v1.sock          # External publisher UDS (0600 inside 0700 run/)
     publisher-v1.sock.owner    # Persistent flock + recorded SocketFileIdentity

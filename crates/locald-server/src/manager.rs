@@ -135,7 +135,6 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 #[cfg(test)]
 use std::time::SystemTime;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast};
-use tracing::info;
 
 const LOG_BUFFER_SIZE: usize = 2000;
 // Service commands commonly perform a cold application build before binding
@@ -746,7 +745,7 @@ impl ProcessManager {
         #[cfg(test)]
         self.wait_at_hook(HookPoint::BroadcastLogValidation).await;
 
-        info!("Broadcasting log for {}: {}", entry.service, entry.message);
+        tracing::trace!("Broadcasting log for {}: {}", entry.service, entry.message);
         self.logs.record_and_emit_event(&key, &entry);
         drop(services);
 

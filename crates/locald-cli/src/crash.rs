@@ -1,6 +1,7 @@
 use crossterm::style::Stylize;
 use miette::Report;
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use crate::hints;
@@ -54,24 +55,27 @@ pub fn handle_crash(err: Report) {
     let _ = writeln!(report, "\nError:");
     let _ = writeln!(report, "{:?}", err); // Debug format includes stack trace if RUST_BACKTRACE is set
 
-    // 3. Write to file
+    // 3. Write to file (ignoring broken-pipe stderr errors so crash reporting never panics)
+    let mut stderr = std::io::stderr().lock();
     if let Err(e) = write_crash_file(&crash_path, &report) {
         // Fallback: Nuclear Option
-        eprintln!("{:?}", err);
-        eprintln!();
-        eprintln!("{}", "✖ An unexpected error occurred.".red().bold());
-        eprintln!("{}", "✖ Failed to write crash log.".red());
-        eprintln!("Details:\n{}", report);
-        eprintln!("Original Error writing log: {}", e);
+        let _ = writeln!(stderr, "{:?}", err);
+        let _ = writeln!(stderr);
+        let _ = writeln!(stderr, "{}", "✖ An unexpected error occurred.".red().bold());
+        let _ = writeln!(stderr, "{}", "✖ Failed to write crash log.".red());
+        let _ = writeln!(stderr, "Details:\n{}", report);
+        let _ = writeln!(stderr, "Original Error writing log: {}", e);
     } else {
+        prune_old_crash_files(&crash_dir, &crash_path, MAX_RETAINED_CRASH_LOGS);
         // Respectful Notification
-        eprintln!("{:?}", err);
-        eprintln!();
-        eprintln!("{}", "✖ An unexpected error occurred.".red().bold());
+        let _ = writeln!(stderr, "{:?}", err);
+        let _ = writeln!(stderr);
+        let _ = writeln!(stderr, "{}", "✖ An unexpected error occurred.".red().bold());
         if let Some(advice) = shim_setup_advice(&err) {
-            eprintln!("  {}", advice.yellow());
+            let _ = writeln!(stderr, "  {}", advice.yellow());
         }
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "  Details written to: {}",
             crash_path.display().to_string().bold()
         );
@@ -100,10 +104,94 @@ fn get_crash_dir() -> PathBuf {
     PathBuf::from("/tmp/locald-crashes")
 }
 
+const MAX_RETAINED_CRASH_LOGS: usize = 50;
+
 fn write_crash_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, content)?;
     Ok(())
+}
+
+fn prune_old_crash_files(dir: &std::path::Path, keep_path: &std::path::Path, max_retained: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_path {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("crash-")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log")))
+        {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        others.push((modified, path));
+    }
+
+    let keep_others = max_retained.saturating_sub(1);
+    if others.len() <= keep_others {
+        return;
+    }
+
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, stale) in others.into_iter().skip(keep_others) {
+        drop(std::fs::remove_file(stale));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn prune_old_crash_files_keeps_newest_and_preserves_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("crash-20261217-101010.log");
+        std::fs::write(&keep, b"latest").unwrap();
+
+        let note = dir.path().join("README.txt");
+        std::fs::write(&note, b"keep").unwrap();
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for i in 0..6u64 {
+            let path = dir.path().join(format!("crash-20261217-00000{i}.log"));
+            std::fs::write(&path, format!("crash-{i}")).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(base + Duration::from_secs(i * 10))
+                .unwrap();
+        }
+
+        prune_old_crash_files(dir.path(), &keep, 3);
+
+        assert!(keep.exists());
+        assert!(note.exists());
+        let mut remaining: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("crash-"))
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec![
+                "crash-20261217-000004.log",
+                "crash-20261217-000005.log",
+                "crash-20261217-101010.log",
+            ]
+        );
+    }
 }

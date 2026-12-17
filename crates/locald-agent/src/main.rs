@@ -21,7 +21,7 @@ mod macos {
     use std::time::Duration;
     use tray_icon::{Icon, TrayIconBuilder};
 
-    const DASHBOARD_URL: &str = "http://locald.localhost";
+    const DASHBOARD_URL: &str = "https://locald.localhost";
     const LOCALD_DAEMON_PATH_ENV: &str = "LOCALD_DAEMON_PATH";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
