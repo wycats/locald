@@ -1,10 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:148 ulid:01krkpxdx50ac7q9kmz102p7g3 -->
 
 # RFC 148: VirtIO MMIO Constants and Sources
+
+## Withdrawal Note
+
+Withdrawn: `crates/locald-vmm` and all VirtIO MMIO code were deleted from the repository in PR #219 (`ac284e88`).
 
 ## Summary
 

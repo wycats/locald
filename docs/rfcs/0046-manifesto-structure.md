@@ -6,6 +6,9 @@ stage: withdrawn
 
 # RFC 46: The Manifesto Structure
 
+## Withdrawal Note
+
+Withdrawn: the 3-pillar axioms layout was adopted directly in `docs/design/axioms/`; a documentation folder reorganization is not a durable product RFC.
 
 # RFC: The Manifesto Structure
 

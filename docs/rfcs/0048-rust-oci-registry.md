@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: isolated OCI/CNB/VMM execution is superseded by `guest-sandbox` and quarantined out of `locald`'s stable host-orchestration scope.
-
+Withdrawn: standalone OCI registry strawman was never adopted. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC 0048: Rust-based OCI Registry (Strawman)
 

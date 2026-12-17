@@ -1,10 +1,15 @@
 ---
 stage: withdrawn
+superseded_by: "0138"
 ---
 
 <!-- exo:154 ulid:01krkpxdwve8pz8gwd9cspzsb3 -->
 
 # RFC 154: Host-Spawn Crate (Guest-to-Host Execution)
+
+## Withdrawal Note
+
+Withdrawn: guest-to-host execution (`host-spawn`, originally drafted as RFC 0134 and renumbered to 0154) was superseded by RFC 0138 (Remove Container Workflow Support).
 
 - **Superseded by**: RFC 0138
 

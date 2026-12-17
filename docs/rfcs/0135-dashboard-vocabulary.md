@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
+Withdrawn: `Monitor` vs `Pin` for the Deck shipped, while `enabled/disabled` evolved into `Always On` and demand-based availability (PR #243). Living dashboard vocabulary lives in `locald-docs/src/content/docs/concepts/workspace.md` and `internals/architecture/dashboard.md`.
 
 # RFC 0135: Dashboard Vocabulary and User Mental Model ✅ RESOLVED
 

@@ -1,11 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:56 ulid:01krkpxdw2j62gem9hmdz42t96 -->
 
 # RFC 56: Extract Build Environment & DevContainers
 
+## Withdrawal Note
+
+Withdrawn: CNB build-environment extraction (`locald dev`, `locald tunnel`, DevContainer/SSH workflows) was never built. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC: Extract Build Environment & DevContainers
 

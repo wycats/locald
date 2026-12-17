@@ -8,9 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
-
+Withdrawn: privileged Linux E2E runner lane was an internal CI/infrastructure proposal rather than a product contract; Linux CI and parity work are tracked under `ideas/linux-lifecycle-parity.md`.
 
 # RFC 0113: Privileged Linux E2E Runner Lane
 

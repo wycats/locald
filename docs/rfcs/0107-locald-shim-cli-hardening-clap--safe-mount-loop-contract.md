@@ -8,9 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
-
+Withdrawn: split outcome — `clap` CLI hardening shipped in `crates/locald-shim`, while the `mount-loop` subcommand was dropped when `crates/locald-vmm` was removed in PR #219 (`ac284e88`).
 
 # RFC 0107: locald-shim CLI Hardening (clap) + Safe Mount-Loop Contract
 

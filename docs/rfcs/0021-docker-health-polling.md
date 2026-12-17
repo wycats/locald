@@ -1,11 +1,15 @@
 ---
 stage: withdrawn
+superseded_by: "0142"
 ---
 
 <!-- exo:21 ulid:01krkpxdwwxskh0zj1fmpbtt8g -->
 
 # RFC 21: Docker Health: Polling
 
+## Withdrawal Note
+
+Withdrawn: Docker health polling was retired when Docker runtime support was removed in RFC 0142.
 
 # RFC: Docker Health: Polling
 

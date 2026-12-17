@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
+Withdrawn (reconciled into canon): this Stage 0 proposal shipped in evolved form across three contracts — persistent `<slug>.on.<project-domain>` worktree identity, demand-based availability (`DemandLease` + `Always On` + explicit `Pause`), and `locald-vscode` (`EditorAvailabilityController`, direct UDS IPC, and 5 LM tools). Present-tense truth lives in `locald-docs/src/content/docs/internals/architecture/editor-and-availability.md`.
 
 # RFC 0147: Attachments, Worktrees, and Editor Integration
 

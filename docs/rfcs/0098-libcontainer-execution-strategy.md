@@ -1,11 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:98 ulid:01krkpxdwnv15z079ngz5st648 -->
 
 # RFC 98: Libcontainer Execution Strategy
 
+## Withdrawal Note
+
+Withdrawn: `libcontainer` execution strategy (which superseded `runc` in RFCs 0052/0075/0077 and lives behind nightly `experimental-containers`) is retired from `locald`'s active contract. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC 0098: Libcontainer Execution Strategy
 

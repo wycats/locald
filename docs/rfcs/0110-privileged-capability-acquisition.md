@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: recommended
 ---
 
 <!-- exo:110 ulid:01krkpxdttjz5kbagakfyhqva6 -->

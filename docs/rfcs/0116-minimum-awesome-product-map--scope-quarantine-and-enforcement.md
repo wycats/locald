@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
+Withdrawn: Minimum Awesome Product scope quarantine shipped via `features.toml` channel gating and PRs #244/#248/#256–#259 (moving containers/CNB/plugins to nightly and `locald ai`/`locald mcp` to stable).
 
 # RFC 0116: Minimum AWESOME Product (MAP): scope, quarantine, and enforcement
 

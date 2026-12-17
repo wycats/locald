@@ -1,11 +1,15 @@
 ---
 stage: withdrawn
+superseded_by: "0098"
 ---
 
 <!-- exo:52 ulid:01krkpxdwy0by8tha5hrj1n2zx -->
 
 # RFC 52: Runc Execution Strategy
 
+## Withdrawal Note
+
+Withdrawn: `runc` execution strategy was superseded by `libcontainer` (RFC 0098), and container execution itself was subsequently retired from `locald`'s stable scope.
 
 > **Note**: This RFC has been superseded by [RFC 0098: Libcontainer Execution Strategy](0098-libcontainer-execution-strategy.md). The `runc` strategy was implemented but later replaced by the embedded `libcontainer` strategy.
 

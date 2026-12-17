@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: isolated OCI/CNB/VMM execution is superseded by `guest-sandbox` and quarantined out of `locald`'s stable host-orchestration scope.
-
+Withdrawn: Firecracker hardened images via `locald-init` were retired when `crates/locald-vmm` was removed in PR #219 (`ac284e88`). MicroVM image lifecycle belongs in `guest-sandbox`.
 
 # RFC 0108: Firecracker Hardened Images via locald-init (Template + Inject)
 

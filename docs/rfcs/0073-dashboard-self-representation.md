@@ -1,5 +1,6 @@
 ---
 stage: recommended
+superseded_by: "0100"
 ---
 
 <!-- exo:73 ulid:01krkpxdv6332x1mw9zjg3fd2e -->

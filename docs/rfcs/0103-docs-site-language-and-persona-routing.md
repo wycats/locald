@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
+Withdrawn: implemented as the Starlight persona/jargon IA (refined through PR #257); ongoing docs standards live in `locald-docs/` rather than a numbered RFC.
 
 # RFC 0103: Docs Site: Persona Routing + Jargon Budget
 

@@ -1,10 +1,14 @@
 ---
-stage: proposal
+stage: withdrawn
 ---
 
 <!-- exo:150 ulid:01krkpxdtvf3fm647sjyxras18 -->
 
 # RFC 150: Dependency Management Policy
+
+## Withdrawal Note
+
+Withdrawn: implemented as `cargo xtask deps update` (`crates/xtask/src/deps.rs`); routine dependency policy belongs in `locald-docs/src/content/docs/internals/development.md`, not in `docs/rfcs/`.
 
 ## 1. Summary
 

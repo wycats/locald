@@ -1,10 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:95 ulid:01krkpxdwkwwd5c3fjnqvrtyfj -->
 
 # RFC 95: The Garbage Collector Protocol
+
+## Withdrawal Note
+
+Withdrawn: Mark-Sweep TTL garbage collection and `registry audit` were never built. Preserved as historical rationale if disk/image GC is ever needed.
 
 # RFC 0095: The Garbage Collector Protocol
 

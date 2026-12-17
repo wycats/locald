@@ -6,6 +6,9 @@ stage: withdrawn
 
 # RFC 30: Gitignore: Automated Management
 
+## Withdrawal Note
+
+Withdrawn: automatic `.gitignore` mutation was dropped; RFC 0094 moved durable runtime state into the global state directory so projects stay clean without mutating repository files.
 
 # RFC: Gitignore: Automated Management
 

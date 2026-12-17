@@ -1,5 +1,6 @@
 ---
 stage: withdrawn
+superseded_by: "0157"
 ---
 
 <!-- exo:134 ulid:01krkpxdtdapc2q2w3wwm9bm6b -->
@@ -8,8 +9,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
+Withdrawn: macOS domain and certificate requirements were superseded and fulfilled by RFC 0157 (`locald-helper`, System Keychain trust, and `locald doctor` checks).
 
 # RFC 0134: macOS Domain and Certificate Requirements
 

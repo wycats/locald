@@ -1,11 +1,14 @@
 ---
-stage: recommended
+stage: withdrawn
 ---
 
 <!-- exo:59 ulid:01krkpxdw464h5b5dv88xvdb0r -->
 
 # RFC 59: Live Bind Mounts for Development
 
+## Withdrawal Note
+
+Withdrawn: container Volume Overlay live bind mounts were never built. Existing code remains in git history (and behind `features.toml` nightly flags while present) as reference material, not as an active commitment; future isolated execution is being re-evaluated as external composition with `guest-sandbox` over `locald-publisher-protocol` (RFC 0155), and any future in-tree container/buildpack work would be rebuilt from fresh requirements.
 
 # RFC 0059: Live Bind Mounts for Development
 

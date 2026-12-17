@@ -8,8 +8,7 @@ stage: withdrawn
 
 ## Withdrawal Note
 
-Withdrawn during the v0.2 `/rfc-flow` distillation pass: superseded by completed Pass 3/4 distillation, channel gating, or current canon in `locald-docs`.
-
+Withdrawn: completed user programming model audit whose drift items were resolved across PRs #256–#259; living CLI and config truth now lives in `locald-docs/src/content/docs/reference/`.
 
 # User Programming Model Audit and Doc Plan
 

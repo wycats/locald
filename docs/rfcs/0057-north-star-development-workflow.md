@@ -1,11 +1,14 @@
 ---
-stage: proposal
+stage: withdrawn
 ---
 
 <!-- exo:57 ulid:01krkpxdtyrwqv1dweqq56x1kw -->
 
 # RFC 57: North Star: The Zero-Friction Development Workflow
 
+## Withdrawal Note
+
+Withdrawn: proposed CNB devcontainers, `locald tunnel`, and VS Code `RemoteAuthorityResolver`. Superseded by host-first `locald try`/`locald up`, host-native `locald-vscode` demand/LM tools, and `locald ai`/`locald mcp`.
 
 # RFC 0057: North Star - The Zero-Friction Development Workflow
 
