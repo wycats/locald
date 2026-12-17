@@ -4,10 +4,9 @@
   "version": "0.0.1",
   "packageManager": "pnpm@10.25.0",
   "scripts": {
-    "dev": "pnpm sync-axioms && pnpm sync-manifesto && astro dev",
-    "start": "pnpm sync-axioms && pnpm sync-manifesto && astro dev",
-    "build": "pnpm sync-axioms && pnpm sync-manifesto && astro build && node -e \"const fs=require('fs'); fs.writeFileSync('dist/.locald-docs-channel', process.env.LOCALD_DOCS_CHANNEL === 'nightly' ? 'nightly' : 'stable');\"",
-    "sync-axioms": "node ./scripts/sync-axioms.mjs",
+    "dev": "pnpm sync-manifesto && astro dev",
+    "start": "pnpm sync-manifesto && astro dev",
+    "build": "pnpm sync-manifesto && astro build && node -e \"const fs=require('fs'); fs.writeFileSync('dist/.locald-docs-channel', process.env.LOCALD_DOCS_CHANNEL === 'nightly' ? 'nightly' : 'stable');\"",
     "sync-manifesto": "node ./scripts/sync-manifesto.mjs",
     "preview": "astro preview",
     "astro": "astro"

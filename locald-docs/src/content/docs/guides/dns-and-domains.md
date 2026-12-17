@@ -34,7 +34,7 @@ locald trust
 
 This command (which may require `sudo`) generates a root certificate and adds it to your system's trust store (and Firefox's if installed).
 
-For the Windows/WSL story, see [Windows & WSL (Roadmap)](/roadmap/windows-and-wsl/).
+For current platform support (including Windows/WSL status), see [Integrations & Platform Support](/reference/integrations/).
 
 ## Setup
 

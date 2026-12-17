@@ -1,82 +1,103 @@
 ---
-title: Smart Health Checks
-description: How locald determines when your services are ready.
+title: Health Checks
+description: How locald determines when your services are ready and how to configure explicit probes.
 ---
 
-`locald` uses a "Smart Health Check" system to determine when a service is ready to accept traffic or when dependent services can be started. This allows for a "Zero-Config" experience where `locald` infers the best strategy for your service.
+`locald` uses an authoritative readiness contract for every service so `depends_on` ordering, CLI startup output, and dashboard status reflect real availability instead of guessing.
 
-## The Readiness Hierarchy
+## Readiness Precedence
 
-`locald` checks for readiness signals in the following order of precedence:
+For `locald`-managed services, readiness follows a strict two-level order:
 
-1.  **Docker Healthcheck**: If your service is a Docker container and the image has a `HEALTHCHECK` defined, `locald` will poll the container's health status.
-2.  **sd_notify**: If your service sends a `READY=1` notification via the systemd `sd_notify` protocol, `locald` will mark it as healthy immediately upon receipt.
-3.  **TCP Probe**: If neither of the above applies, but your service exposes a port (either via `port` config or `container_port`), `locald` will attempt to connect to that TCP port. Once a connection is established, the service is considered healthy.
+1. **Explicit `health_check` in `locald.toml`** (always wins when configured): `http`, `tcp`, or `command`.
+2. **Service-type default** (used when `health_check` is omitted):
+   - **`exec` and `postgres`**: TCP probe on `localhost:$PORT` (accepts IPv4 or IPv6 loopback).
+   - **`worker`**: Process liveness (`Running` with a live PID) when no port is configured; TCP probe on `localhost:$PORT` if the worker declares a `port`.
+   - **`site`**: Controller health **and** TCP probe on `localhost:$PORT`.
 
-## Strategies in Detail
+`type = "published"` services are probed separately by `locald`'s publisher authority using an HTTP-only probe (see [Published Services](#published-services) below).
 
-### 1. Docker Healthcheck
+## Configuring Explicit Health Checks
 
-This is the preferred method for containerized services. It relies on the `HEALTHCHECK` instruction in your `Dockerfile`.
+Add `health_check` under any managed service in `locald.toml`. Structured probes support `interval` (default `1` second) and `timeout` (default `5` seconds).
 
-**Example `Dockerfile`:**
+### HTTP Probe
 
-```dockerfile
-FROM nginx
-HEALTHCHECK --interval=5s --timeout=3s \
-  CMD curl -f http://localhost/ || exit 1
+Sends `GET http://localhost:$PORT<path>` (bypassing ambient proxy variables) and waits for any `2xx` status code.
+
+```toml
+[project]
+name = "my-app"
+
+[services.api]
+command = "pnpm dev --port $PORT"
+health_check = { type = "http", path = "/healthz", interval = 1, timeout = 5 }
 ```
 
-`locald` uses the Docker API to inspect the container. When the status reports `healthy`, `locald` proceeds.
+If `path` is omitted, it defaults to `/`.
 
-### 2. sd_notify (Systemd Notification)
+### TCP Probe
 
-For services that run as native processes (or containers that support it), `locald` implements the `sd_notify` protocol.
+Attempts a TCP connection to `localhost:$PORT` (succeeding if the service listens on either `127.0.0.1` or `::1`). This is already the default for `exec` and `postgres` services, but you can set it explicitly to customize `interval` or `timeout`, or to require a listening port on a `worker`:
 
-When `locald` starts a process, it sets the `NOTIFY_SOCKET` environment variable. Your application can send a datagram to this socket to signal readiness.
+```toml
+[project]
+name = "my-app"
 
-**Example (Node.js):**
-
-```javascript
-const net = require("net");
-
-const server = net.createServer((socket) => {
-  socket.end("Hello World\n");
-});
-
-server.listen(process.env.PORT, () => {
-  console.log("Server listening");
-
-  // Signal readiness
-  if (process.env.NOTIFY_SOCKET) {
-    const socket = net.createConnection(process.env.NOTIFY_SOCKET);
-    socket.write("READY=1");
-    socket.end();
-  }
-});
+[services.metrics-worker]
+type = "worker"
+command = "node worker.js"
+health_check = { type = "tcp", interval = 2, timeout = 5 }
 ```
 
-This is ideal for services that need to perform complex initialization (e.g., database migrations, cache warming) before they are actually ready, which a simple TCP probe might miss.
+### Command Probe
 
-### 3. TCP Probe (Fallback)
+Runs a shell command (`/bin/sh -c <command>`) in the service's working directory with the service's resolved environment (including `$PORT`). Exit code `0` marks the service healthy.
 
-If no other method is detected, `locald` falls back to a TCP probe. It repeatedly attempts to open a TCP connection to the service's configured port on `127.0.0.1`.
+You can use either table syntax or a bare string shorthand:
 
-**Limitations:**
+```toml
+[project]
+name = "my-app"
 
-- A service might accept a TCP connection before it is fully initialized (e.g., a web server might bind the port but return 503s while loading).
-- Requires the service to listen on a TCP port.
+[services.api]
+command = "pnpm dev --port $PORT"
+health_check = { type = "command", command = "curl -fsS http://localhost:$PORT/ready", interval = 2, timeout = 5 }
 
-### 4. Builtin Services
+[services.worker]
+type = "worker"
+command = "bundle exec sidekiq"
+health_check = "test -f tmp/worker.ready"
+```
 
-For builtin services like `postgres`, `locald` automatically configures the appropriate health check strategy (usually a TCP probe on the assigned port) so you don't have to do anything.
+## Published Services
 
-## Dependency Management
+Services with `type = "published"` are fulfilled by an external process over `locald-publisher-protocol`. `locald` continuously probes their private loopback endpoint over HTTP (`GET`)—defaulting to `path = "/"`, `interval = 1` (1–60 s), and `timeout = 5` (1–10 s). Redirects are not followed; only `2xx` responses mark the route `ready`.
 
-The primary use of Health Checks is to coordinate startup order. If Service B `depends_on` Service A, `locald` will:
+```toml
+[project]
+name = "my-app"
 
-1.  Start Service A.
-2.  Wait for Service A to become **Healthy** (using one of the strategies above).
-3.  Start Service B.
+[services.workbench]
+type = "published"
 
-This ensures that Service B doesn't crash because Service A wasn't actually ready yet.
+[services.workbench.health_check]
+type = "http"
+path = "/health"
+interval = 1
+timeout = 5
+```
+
+TCP and command health checks are not accepted on `published` services.
+
+## Port-Mismatch Warnings
+
+For managed services with an assigned `$PORT`, `locald` periodically inspects the service's process tree every 5 seconds. If your process listens on a different TCP port than the one `locald` assigned, `locald` surfaces a warning in `locald status` and the dashboard showing the actual listening port(s) alongside the expected port.
+
+## `sd_notify` Note
+
+On Linux, `locald` exposes `NOTIFY_SOCKET` and logs `READY=1` datagrams for compatibility, but `sd_notify` does **not** override or short-circuit a service's configured or inferred readiness check. On macOS, `NOTIFY_SOCKET` is not provided.
+
+## Dependency Ordering (`depends_on`)
+
+When Service B declares `depends_on = ["db"]`, `locald` starts `db` first and waits until `db`'s readiness check passes before starting Service B. Published services cannot be referenced by or declare `depends_on`.

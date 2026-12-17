@@ -1,63 +1,45 @@
 ---
-title: "Vision: Local Development as a Platform"
+title: Philosophy
+description: Core design principles and the 12-Factor mental model behind locald.
 ---
 
-**"Treat the local machine as a first-class platform."**
+> **Optional background:** For the broader product thesis, see [Vision](/concepts/vision/). This page explains the day-to-day design principles that shape how `locald` behaves on your machine.
 
-> **Optional background**: This page provides context and philosophy; it is not required to use the core workflow.
+`locald` is built around four practical commitments: zero-friction start, host-first execution, a quiet background daemon, and respectful output.
 
-`locald` bridges the gap between the **immediacy** of local coding and the **rigor** of cloud deployment. It provides a structured, robust, and interactive environment where services are not just processes, but managed citizens of a cohesive workspace.
+## 1. Zero-Friction Start
 
-## Core Philosophy
+Local development slows down when every repository requires hand-managed port tables, copy-pasted `.env` overrides, or bespoke wrapper scripts. `locald` treats starting a checkout as a single repeatable verb:
 
-We are not building a task runner (like `make`) or a process manager (like `supervisord`). We are building a **Platform for Local Development**.
+- **Configured checkouts:** Clone a repo with a `locald.toml` or `Procfile`, run `locald up`, and open the semantic HTTPS URL it prints (`https://my-app.localhost`). Repeating `locald up` is always safe.
+- **Unconfigured checkouts:** Run `locald try '<command>'` to put an ad-hoc web server behind `*.localhost` immediately, and promote it with `locald save` only if you want to keep it.
+- **Automatic worktree isolation:** Linked Git worktrees receive persistent `<slug>.on.<project-domain>` hostnames automatically, so parallel branches never fight over ports or domains.
 
-### 1. The Immediacy of Local
+## 2. Host-First Execution
 
-Local development must be fast. Friction kills flow. `locald` prioritizes **Zero-Friction Start**: clone a repo, run `locald up`, and it works. No complex manifests, no container builds (unless you want them), no manual port management.
+Containers are useful when you genuinely need OS isolation, not as a tax on every keystroke. `locald` runs ordinary development services directly as native host processes so editors, language servers, debuggers, file watchers, and native toolchains work at full speed without volume mounts or duplicate runtimes.
 
-### 2. The Rigor of Cloud
+At the same time, `locald` enforces strict separation between unprivileged everyday work and the small surface that requires elevated permissions (ports 80/443, `/etc/hosts`, Root CA trust)—delegating only narrow privileged operations to `locald-helper` on macOS or `locald-shim` on Linux.
 
-Local development shouldn't be a "wild west" of unmanaged processes and random ports. `locald` brings cloud-native discipline to the desktop:
+## 3. A Quiet, Honest Daemon
 
-- **Service Discovery**: `app.localhost` instead of `localhost:3456`.
-- **Isolation**: Processes run in managed groups with injected environments.
-- **Observability**: Logs are captured, buffered, and streamed, not lost in a terminal scrollback.
+You should not have to keep a wall of terminal tabs open to keep your services alive, nor should orphaned processes linger after you close a project:
 
-### 3. The Workspace
+- **Demand-based availability:** `locald` starts services when a CLI command, open VS Code window, or coding agent needs them, cools down after demands end, and lets you opt specific projects into **Always On** or stop them explicitly with **Pause**.
+- **Captured observability:** Process stdout and stderr are captured in memory by the daemon and streamed to `locald logs` and the embedded dashboard (`locald.localhost`), so output stays inspectable without terminal-scrollback archaeology.
+- **Process ownership honesty:** Services declared in `locald.toml` are owned and supervised by `locald`; externally published services remain owned by their launching tool, and `locald` routes traffic to them without pretending to manage their processes.
 
-The dashboard is not a passive monitor; it is an active **Workspace**. It persists context, remembers your preferences, and allows you to interact with your services as if they were local terminals.
+## 4. Respectful Output
 
-## Relationship to Axioms
+Command-line tools share a terminal with humans, scripts, and coding agents:
 
-This vision is realized through our [Design Axioms](axioms.md), which define the specific architectural and experience constraints we accept to achieve this goal.
+- **Calm by default:** `locald` suppresses noisy ceremony, respects `NO_COLOR` and non-TTY streams, and groups `--help` around everyday intent rather than internal plumbing.
+- **Actionable diagnostics:** Expected operational states (such as incomplete host setup or a paused project) report a concise fix line and exit cleanly without dumping crash stack traces; `locald doctor` consolidates related checks into minimal remediation steps.
+- **Structured automation:** Everyday inspection and lifecycle commands expose `--json` and passive `--no-start` flags so scripts and agents never scrape ANSI prose or accidentally wake an idle daemon.
 
-## 12-Factor Alignment
+## 5. 12-Factor Mental Model
 
-`locald` is opinionated. It is built on the [12-Factor App](https://12factor.net/) methodology, specifically regarding **Port Binding** and **Concurrency**.
+`locald` builds directly on the [12-Factor App](https://12factor.net/) conventions for **Port Binding (Factor VII)** and **Processes (Factor VIII)**:
 
-### Port Binding (Factor VII)
-
-> The twelve-factor app is completely self-contained and does not rely on runtime injection of a webserver into the execution environment to create a web-facing service. The web app exports HTTP as a service by binding to a port, and listening to requests coming in on that port.
-
-In `locald`, your app is the **Service**. It must listen on a port provided by the environment (`$PORT`).
-
-- **Your App**: "I listen on `$PORT`."
-- **locald**: "I assign you a random port (e.g., 45231) and route traffic to you."
-
-This separation of concerns allows `locald` to act as the **Platform**. The Platform handles routing, domains, and SSL (eventually), while your app remains simple and portable.
-
-### Domains vs. Ports
-
-Because of this philosophy, we distinguish between **Service Ports** and **Public Domains**.
-
-- **Service Port**: The ephemeral, random port your app binds to. You rarely need to know this number.
-- **Public Domain**: The stable, semantic URL (`https://my-app.localhost`) that you use to access the app.
-
-`locald`'s reverse proxy bridges the gap. It listens on the standard HTTP port (80) and forwards requests to the correct Service Port based on the `Host` header.
-
-### Process Model (Factor VIII)
-
-> In the twelve-factor app, processes are a first-class citizen. Processes take strong cues from the unix process model for running service daemons.
-
-`locald` treats every service as a process. It manages their lifecycle (start, stop, restart) and captures their output (stdout/stderr). This ensures that your development environment mirrors a production process manager (like systemd or supervisord).
+- **Domains vs. ephemeral ports:** Your service listens on the `$PORT` environment variable assigned by `locald` (an ephemeral loopback port you rarely need to know). `locald`'s reverse proxy listens on standard ports 80 and 443 and routes by `Host` header to the right service port over trusted HTTPS (`https://my-app.localhost`).
+- **Processes as first-class citizens:** Each managed service runs as a supervised process with an injected environment (including sibling service URLs and `DATABASE_URL` for managed Postgres), explicit readiness checks, and clean process-group teardown.

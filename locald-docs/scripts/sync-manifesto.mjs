@@ -86,10 +86,7 @@ function main() {
 
   const concepts = [
     "vision.md",
-    "generative-design.md",
-    "modes.md",
     "personas.md",
-    "user-interaction-modes.md",
     "workflow-axioms.md",
   ];
 
