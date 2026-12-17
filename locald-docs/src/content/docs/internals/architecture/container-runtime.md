@@ -1,84 +1,46 @@
 ---
 title: "Architecture: Container Runtime"
+description: Nightly-only Linux OCI and Cloud Native Buildpacks (CNB) container internals via locald-shim and embedded libcontainer.
+feature: containers
 ---
 
-This document describes how `locald` executes processes in isolated environments (containers) using an embedded container runtime (via `locald-shim`) and User Namespaces.
+> **Nightly-only Linux internals**: Embedded OCI container and Cloud Native Buildpacks (CNB) execution (`experimental-containers` and `experimental-cnb` in `features.toml`) is **retired from stable `locald` builds** and gated exclusively to nightly Linux builds. On stable builds, `CompiledCapabilities` rejects `type = "container"` and `[services.*.build]` at configuration load time. Future isolated container and microVM execution is being re-evaluated via external runtimes such as `guest-sandbox` composing over `locald-publisher-protocol` (see [Architecture: External Publishers](/internals/architecture/publishers/)).
+
+This document summarizes the nightly-only Linux container engine implemented across `crates/locald-oci/`, `crates/cnb-client/`, `crates/locald-builder/`, and `crates/locald-shim/`.
 
 ## 1. The "Rootless" Contract
 
-`locald` runs containers without requiring a root daemon (like Docker). It achieves this using **User Namespaces**.
+Nightly container execution runs without a persistent root container daemon (there is no Docker or `bollard` integration in `locald`), using **User Namespaces** orchestrated by the privileged leaf binary `locald-shim`:
 
-**Important clarification**: In `locald`, “rootless” means **no root daemon** and **no interactive privilege prompts** in the steady-state development loop. Container execution still uses a _privileged leaf node_ (`locald-shim`, setuid root) to perform operations that require elevated privileges (namespaces, mounts, cgroups, privileged ports).
+- **No root daemon**: The `locald-server` daemon stays unprivileged. `locald-shim` (setuid root on Linux) sets up namespaces, mounts, and cgroups for each bundle via an embedded `libcontainer` runtime and pivots into the configured user namespace.
+- **Host-to-container UID mapping**: The invoking host user (e.g., `uid=1000`) is mapped to container UID `0` (`root`), so container processes have root semantics inside the namespace while files written on the host remain owned by the unprivileged user.
 
-This is distinct from “true rootless containers” (no privileged helper), which depends on host support for unprivileged user namespaces and additional system configuration. `locald` does not assume that configuration is present.
+## 2. Three-Crate Layering
 
-### ID Mapping
+Nightly container and buildpack support is split across three internal crates:
 
-We map the **Host User** (the user running `locald`) to **Container Root** (UID 0).
+- **`crates/locald-oci/`**: OCI image fetching (`ImageFetcher`), OCI image layout extraction, and OCI Runtime Spec (`config.json`) generation (`runtime_spec.rs`), including standard mounts (`/proc`, `/dev`, `/dev/pts`, `/tmp`, and conditional `/sys`).
+- **`crates/cnb-client/`**: Cloud Native Buildpacks lifecycle orchestration (`CNB_PLATFORM_API=0.12`), split-lifecycle workspace snapshots (reflink/copy into a build directory), and build log filtering (`===>` lines).
+- **`crates/locald-builder/`**: Bundle assembly (`BundleSource`, `LocalLayoutBundleSource`), rootfs synthesis, and image preparation.
 
-- **Host**: `uid=1000` (ykatz)
-- **Container**: `uid=0` (root)
+### Rootfs Provisioning
 
-This means processes inside the container _think_ they are root and have full control over the container's filesystem, but on the host, they are just files owned by the normal user.
+Because `locald` unpacks OCI layers directly rather than delegating to a Moby daemon, `locald-builder` synthesizes minimal POSIX identity files when missing from a base image:
 
-## 2. Rootfs Requirements
+- **`/etc/passwd` and `/etc/group`**: Ensures UID `0` (`root`) and UID `1000` (`cnb`) resolve to names for shells, language runtimes, and the CNB lifecycle.
+- **`/etc/resolv.conf`**: Provides fallback DNS configuration inside the unpacked rootfs.
 
-Because `locald` constructs the container filesystem (rootfs) from scratch (or by extracting OCI images), it is responsible for ensuring the rootfs is a **Valid Linux System**.
+## 3. Execution and Cleanup Through `locald-shim`
 
-### The `/etc/passwd` Requirement
+1. **Prepare**: `locald-server` prepares the OCI bundle (`rootfs/` + `config.json`) and, when a Linux cgroup v2 root is ready, computes the service's cgroup path (`/locald.slice/locald-<sandbox>.slice/service-<id>.scope` under `systemd`, or `/locald/locald-<sandbox>/service-<id>` directly).
+2. **Invoke**: `locald-server` spawns `locald-shim bundle run --bundle <path> --id <id>`.
+3. **Execute**: `locald-shim` runs the bundle directly through embedded `libcontainer` (no external `runc` binary), storing ephemeral runtime state inside `<bundle>/.locald-shim-state`, forwarding termination signals (`SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`) to the container init PID, and propagating its exit code.
+4. **Teardown & Cleanup**: Stopping a bundle invokes `locald-shim admin cgroup kill --path <cgroupsPath>` to terminate and prune the cgroup tree. Removing root-owned files created inside `.locald` bundle directories uses `locald-shim admin cleanup <abs-path>` (which rejects any path that is not absolute or lacks a `.locald` path segment).
 
-Standard Linux tools (shells, `sudo`, language runtimes, and the CNB Lifecycle) rely on `/etc/passwd` and `/etc/group` to resolve user IDs to names, even if those IDs are just mappings.
+## 4. Standard CNB Filesystem Layout
 
-**Requirement**: The rootfs MUST contain `/etc/passwd` and `/etc/group` files.
+Nightly CNB builds and runs follow the Cloud Native Buildpacks layout:
 
-If the base image (e.g., a buildpack builder) does not provide them, or if they are lost during extraction, `locald` **MUST** synthesize them. This is not a "hack"; it is a necessary step of **System Provisioning**.
-
-#### Minimal `/etc/passwd` Content
-
-```text
-root:x:0:0:root:/root:/bin/sh
-cnb:x:1000:1000:cnb:/home/cnb:/bin/sh
-```
-
-- `root` (0): Maps to the Host User. Required for the CNB Lifecycle to run as "root" inside the container.
-- `cnb` (1000): Often used by buildpacks as the non-root user.
-
-## 3. The Shim Role
-
-`locald` uses the `locald-shim` to execute OCI bundles using an embedded container runtime. This is necessary because creating namespaces and configuring cgroups often requires root privileges, especially on systems with SELinux or restricted user namespaces.
-
-### Execution Flow
-
-1.  **Prepare**: `locald` (User) prepares the OCI bundle (rootfs + config.json).
-2.  **Invoke**: `locald` calls `locald-shim bundle run --bundle <path> --id <id>`.
-3.  **Privilege Escalation**: `locald-shim` (Setuid Root) validates the command.
-4.  **Isolation**: The embedded runtime creates the container namespaces and cgroups.
-5.  **User Mapping**: The process switches to the User Namespace, mapping the container's root user (0) to the host user (1000).
-6.  **Execution**: The process runs inside the container.
-
-This strategy ("Fat Shim") removes the dependency on an external runtime binary while preserving the same user-mapping goals.
-
-## 4. Standard Filesystem Layout
-
-`locald` guarantees a standard filesystem layout for all containers, compliant with the **Cloud Native Buildpacks (CNB)** specification. This ensures that buildpacks and applications always find files where they expect them.
-
-### `/workspace`
-
-This is the application's source code directory.
-
-- **Source**: The user's project directory (or a copy of it).
-- **Usage**: The application is built and run from here.
-- **Working Directory**: The container's `cwd` is set to `/workspace`.
-
-### `/layers`
-
-This directory stores buildpack layers, including dependencies and cache.
-
-- **Usage**: Buildpacks write downloaded dependencies (like `node_modules` or JDKs) here.
-- **Persistence**: This directory is often mounted as a volume to preserve cache between builds.
-
-### `/cnb`
-
-This directory contains the CNB Lifecycle binaries and configuration.
-
-- **Usage**: The `lifecycle` tool (which orchestrates the build) runs from here.
+- **`/workspace`**: Application source directory and container working directory (snapshot copy during build; bind-mounted project directory at run time).
+- **`/layers`**: Buildpack layers and dependency cache.
+- **`/cnb`**: Upstream CNB lifecycle binaries and buildpack metadata.

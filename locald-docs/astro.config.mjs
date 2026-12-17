@@ -6,6 +6,15 @@ const docsChannel =
   process.env.LOCALD_DOCS_CHANNEL === "nightly" ? "nightly" : "stable";
 const isNightlyDocs = docsChannel === "nightly";
 
+const experimentalArchitectureItems = isNightlyDocs
+  ? [
+      {
+        label: "Container Runtime (Nightly)",
+        link: "/internals/architecture/container-runtime/",
+      },
+    ]
+  : [];
+
 const experimentalSidebar = isNightlyDocs
   ? [
       {
@@ -95,11 +104,52 @@ export default defineConfig({
           collapsed: true,
           items: [
             {
-              label: "Architecture Overview",
-              link: "/internals/architecture/",
+              label: "Architecture",
+              collapsed: true,
+              items: [
+                { label: "Overview", link: "/internals/architecture/" },
+                { label: "Core", link: "/internals/architecture/core/" },
+                {
+                  label: "State & Lifecycle",
+                  link: "/internals/architecture/state-and-lifecycle/",
+                },
+                {
+                  label: "Configuration",
+                  link: "/internals/architecture/configuration/",
+                },
+                {
+                  label: "Networking",
+                  link: "/internals/architecture/networking/",
+                },
+                {
+                  label: "Health Checks",
+                  link: "/internals/architecture/health/",
+                },
+                {
+                  label: "Security",
+                  link: "/internals/architecture/security/",
+                },
+                {
+                  label: "Privilege & Platform Helpers",
+                  link: "/internals/architecture/privilege-and-platform-helpers/",
+                },
+                {
+                  label: "Publishers",
+                  link: "/internals/architecture/publishers/",
+                },
+                {
+                  label: "Dashboard",
+                  link: "/internals/architecture/dashboard/",
+                },
+                { label: "CLI & Agents", link: "/internals/architecture/cli/" },
+                {
+                  label: "Editor & Availability",
+                  link: "/internals/architecture/editor-and-availability/",
+                },
+                ...experimentalArchitectureItems,
+              ],
             },
             { label: "Development Setup", link: "/internals/development/" },
-            { label: "Security", link: "/internals/security/" },
             { label: "Design Axioms", link: "/internals/axioms/" },
             { label: "RFCs", link: "/internals/rfcs/" },
           ],

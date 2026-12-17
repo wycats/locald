@@ -1,103 +1,86 @@
 ---
 title: Architecture Overview
-description: High-level architecture of locald.
+description: High-level map of the single-binary locald system, platform helpers, durable state stores, and subsystem pages.
 ---
 
-`locald` is designed as a client-server system to ensure robustness and process independence, distributed as a single binary.
+`locald` is a single-binary, host-first local development platform split logically into an ephemeral CLI client (`locald-cli`) and a long-running background daemon (`locald-server`). The daemon supervises host services, routes trusted `*.localhost` HTTPS traffic, and exposes an authenticated seam for external endpoint publishers.
 
-## High-Level Diagram
+## High-Level Topology
 
 ```mermaid
 graph TD
-    CLI[locald (Client)] -- IPC (Unix Socket) --> Server[locald (Daemon)]
-    Server -- Invokes (setuid) --> Shim[locald-shim (Root)]
-    Shim -- Binds --> Ports[Ports 80/443]
-    Shim -- Modifies --> Trust[System Trust Store]
-    Server -- Spawns --> ServiceA[Service A (PID 101)]
-    Server -- Spawns --> ServiceB[Service B (PID 102)]
-    Browser -- HTTPS :443 --> Server
-    Server -- Proxy --> ServiceA
-    Server -- Proxy --> ServiceB
+    CLI["locald CLI (locald-cli)"] -- "locald.sock (JSON / NDJSON)" --> Daemon["locald Daemon (locald-server)"]
+    CLI -- "daemon/control.sock" --> Supervisor["Launch Supervisor / Daemon Control"]
+    Editor["VS Code & AI Agents"] -- "locald.sock / MCP" --> Daemon
+    Publisher["External Publisher (e.g. guest-sandbox)"] -- "run/publisher-v1.sock (SCM_RIGHTS)" --> Daemon
+    Daemon -- "macOS: XPC (locald-helper) / Linux: setuid (locald-shim)" --> Priv["Ports 80/443, /etc/hosts, OS CA Trust"]
+    Agent["macOS locald-agent.app (launchd)"] -- "Supervises / Status" --> Daemon
+    Daemon -- "Spawns & monitors (PTY / process groups)" --> HostSvcs["Host Services (exec, worker, postgres, site)"]
+    Browser["Browser / Clients"] -- "HTTPS :443 / HTTP :80" --> Daemon
+    Daemon -- "Host-based Proxy" --> HostSvcs
+    Daemon -- "Retained Listener Capability" --> Publisher
 ```
 
-## Components
+## Core Components
 
-### 1. `locald` (The Binary)
+### Single Binary (`locald`)
 
-The `locald` binary contains both the client and server logic.
+One `locald` executable embeds both client and server crates, plus platform companions and (when built with the `ui` feature) the Svelte dashboard and Astro documentation assets:
 
-- When you run `locald up`, it acts as a **Client**.
-- It spawns a background process (`locald server start`) which acts as the **Daemon**.
+- **Client (`locald-cli`)**: Ephemeral command interface (`locald up`, `locald try`, `locald logs`, `locald mcp`, etc.). Ensures a daemon is running via the launch supervisor, sends requests over IPC, and renders structured output.
+- **Daemon (`locald-server`)**: The runtime authority for service supervision, dual-stack port allocation, Host-header HTTP/HTTPS proxying, on-the-fly TLS certificate issuance, configuration hot reload, and durable state publication.
+- **Shared Core (`locald-core` & `locald-utils`)**: Configuration schema (`LocaldConfig`), channel capability gating (`CompiledCapabilities`), durable store types (`ProjectCatalog`, `AvailabilityStore`), atomic file primitives, launch supervision, and cross-platform OS helpers.
 
-### 2. The Daemon (`locald-server`)
+### Platform Privilege Boundary
 
-- **Role**: The supervisor and proxy.
-- **Responsibility**:
-  - **Process Management**: Spawns, monitors, and kills child processes. Uses `portable-pty` to provide a pseudo-terminal for better interactivity and color support.
-  - **State Management**: Persists the list of running services to `state.json`.
-  - **Config Watching**: Monitors `locald.toml` files for changes and automatically restarts services when configuration updates.
-  - **Proxying**: Listens on port 80 (HTTP) and 443 (HTTPS) and routes requests.
-  - **IPC Server**: Listens on `/tmp/locald.sock` for commands.
+`locald` runs its daemon and every user service unprivileged under the user's UID, delegating only narrow privileged operations to platform-native companions:
 
-### 3. The Client (`locald-cli`)
+- **macOS (`locald-agent.app` + `locald-helper`)**: A signed `launchd` menu-bar agent (`locald-agent.app`) supervises the user daemon, while a signed root `LaunchDaemon` (`com.locald.helper`, communicated with over XPC) binds ports 80/443, updates the managed `/etc/hosts` block, and installs/verifies System Keychain CA trust.
+- **Linux (`locald-shim`)**: A version- and byte-verified setuid root leaf executable (`locald-shim`, embedded in `locald` and installed via `locald admin setup`) binds ports 80/443 and passes file descriptors back over `SCM_RIGHTS`, synchronizes `/etc/hosts`, and injects CA trust.
 
-- **Role**: The user interface.
-- **Responsibility**: Parses arguments, sends commands to the server via IPC, and formats the response.
-- **Key Feature**: It is ephemeral. It runs, sends a command, and exits.
+### Durable Stores vs. Ephemeral Runtime
 
-### 4. The Shim (`locald-shim`)
+`locald` separates durable user intent from transient process state inside its platform data directory (`~/Library/Application Support/com.locald.locald` on macOS, `$XDG_DATA_HOME/locald` or `~/.local/share/locald` on Linux; isolated under `~/.local/share/locald/sandboxes/<name>/` in `--sandbox` mode):
 
-- **Role**: The privileged gatekeeper.
-- **Responsibility**:
-  - **Privilege Separation**: Runs as `root` (via setuid) to perform restricted operations like binding to ports 80/443 and modifying the system trust store.
-  - **Security**: Validates the caller and arguments before executing privileged actions.
-  - **Versioning**: Ensures it matches the version of the `locald` daemon.
-- **See Also**: [Shim Management](architecture/shim-management)
+| Store | Role |
+| --- | --- |
+| `catalog.json` (v6) | Durable repository, worktree, project, and `ProjectInstanceId` records; domain ownership (`DomainIndex`); agent bindings; published-service declarations. Protected by `catalog.writer.lock`. |
+| `instances/<id>/availability.json` | Per-instance desired availability: `Always On` policy, renewable `DemandLease` records, `Pause` generation barrier, 2-minute shutdown cooldown, and `trusted_launch_path`. |
+| `state.json` | Minimal runtime ownership ledger (`service_key`, `pid`, OS birth identity + PGID, `container_id`, `status`) used strictly for birth-verified cleanup after daemon restarts — never config or port snapshots. |
+| `drafts/<sha256>.json` | Unsaved `locald try` declarations bound to checkout `(device, inode)` until explicitly saved to `locald.toml` or discarded. |
+| `catalog-publication.json` & `lifecycle-transaction.json` | Replayable crash-recovery journals keeping catalog, availability, and `/etc/hosts` projections consistent. |
 
-## Key Subsystems
+### Host-First Services & External Publisher Seam
 
-### Zero-Config SSL
+Stable `locald` focuses on host-native execution through `ServiceController` (`exec`, `worker`, managed `postgres`, and static `site` services) without requiring container runtimes. Isolated or externally supervised runtimes integrate through `type = "published"` services over the dedicated `run/publisher-v1.sock` transport (`locald-publisher-protocol`): the external runtime owns its own process lifecycle while `locald` owns the stable semantic HTTPS origin, health probing, and routing.
 
-`locald` implements a "Pure Rust" SSL stack to support `.localhost` domains without external dependencies like `mkcert` or `openssl`.
+## Key Runtime Flows
 
-1.  **Root CA**: `locald trust` generates a self-signed Root CA using `rcgen` and installs it into the system trust store (via `ca_injector`).
-2.  **On-the-Fly Signing**: When a request comes in for `app.localhost`, the proxy (using `rustls`) dynamically generates a certificate for that domain and signs it with the Root CA in memory.
-3.  **Result**: The browser sees a valid certificate for `app.localhost` signed by the trusted `locald` Root CA.
+### Project Startup (`locald up` / `locald try`)
 
-### Graceful Shutdown
-
-To ensure data integrity, `locald` implements a robust shutdown protocol:
-
-1.  **SIGTERM**: When `locald stop` is called, the daemon sends `SIGTERM` to all child processes.
-2.  **Wait**: It waits for a configurable timeout (default 5s) for processes to exit.
-3.  **SIGKILL**: If a process is still running after the timeout, it is forcibly killed with `SIGKILL`.
-4.  **Process Groups**: `locald` uses process groups (`setsid`) to ensure that if a service spawns its own children, the entire tree is cleaned up.
-
-## Key Flows
-
-### Starting a Service
-
-1.  User runs `locald up` in a project directory.
-2.  Client checks if Daemon is running. If not, it spawns `locald server start` detached.
-3.  Client resolves the absolute path and sends `Start { path }` message to Daemon.
-4.  Daemon reads `locald.toml` from the provided path.
-5.  Daemon resolves the path to a stable project-instance identity and persists its current locator before changing services.
-6.  **Dependency Resolution**: Daemon builds a dependency graph and performs a topological sort.
-7.  **Sequential Startup**: For each service in order:
-    - **Build (Optional)**: If configured, the Daemon triggers a CNB build (via `locald-builder`).
-    - **Provisioning**: For builtin services (e.g., Postgres), the Daemon ensures binaries and data directories exist.
-    - **Port Assignment**: Daemon assigns a free port.
-    - **Execution**: Daemon spawns the command (or builtin process) with `PORT` env var.
-    - **Health Check**: Daemon waits for the service to be healthy (via `sd_notify`, TCP, or HTTP).
-    - **State Update**: Daemon updates internal state.
-8.  Daemon persists state to `state.json`.
-9.  Daemon returns success to Client.
+1. The CLI resolves the nearest project root (or canonical checkout for `locald try`) and ensures a daemon is owned via the forked launch supervisor (`daemon/owner.lock` + `daemon/control.sock`).
+2. The CLI sends `EnsureProject` (or `TryProject`) with a semantic demand and `trusted_launch_path` over `locald.sock`.
+3. The daemon loads and merges configuration layers (`config.toml` → parent `.locald.toml`/`locald.workspace.toml` → `.env` → `locald.toml`/`Procfile` or `DraftStore`), validates `CompiledCapabilities`, and resolves the checkout to a stable `ProjectInstanceId`.
+4. After topologically sorting services via Kahn's algorithm, the daemon stages dual-stack loopback ports (`PortAllocator`/`PortGuard`), materializes any declared generated JSON/JSONC files, injects `PORT` and `${services.*}` variables, spawns host controllers in isolated process groups, and waits for each service's authoritative `ReadinessRequirement`.
+5. Durable catalog, domain, hosts, and availability changes commit through `PublicationStore` journals, and `state.json` records OS process birth identities.
 
 ### Request Routing
 
-1.  Browser requests `https://my-app.localhost`.
-2.  DNS resolves to `127.0.0.1`.
-3.  Request hits `locald` on port 443.
-4.  **TLS Handshake**: `locald` generates a cert for `my-app.localhost` and completes the handshake.
-5.  Daemon looks up `my-app.localhost` in its internal routing table.
-6.  Daemon proxies the request to the assigned port (e.g., `127.0.0.1:34123`).
+1. A client requests `https://<domain>` on port 443 (or HTTP on port 80, which redirects to HTTPS for owned domains).
+2. During the TLS handshake, `CertManager` (`rustls` + `rcgen`) authorizes the SNI hostname against `DomainIndex` and signs an in-memory leaf certificate with the trusted `locald` Root CA.
+3. The proxy resolves the `Host` header through `ServiceResolver`: ready managed services proxy to their assigned loopback port; ready `published` services proxy through a retained, cancellable `PublishedRoute` capability; starting or unavailable owned projects render an offline-safe status/loading response rather than falling through.
+
+## Subsystem Map
+
+- [Core](/internals/architecture/core/): Three UDS planes, IPC framing & peer auth, dual-stack `PortAllocator`, `ServiceController`/`ServiceFactory`, `ServiceResolver`, in-memory `LogHub`, System Plane `BroadcastLayer`, and `LOCALD_BUILD_VERSION`.
+- [State & Lifecycle](/internals/architecture/state-and-lifecycle/): Launch supervisor, `daemon/owner.lock`, atomic `control.sock` handoff, in-place `execve` restart, durable stores, `PublicationStore` journals, birth-verified `RecoveryGroup` cleanup, per-project `Verifying` isolation, 9-state project lifecycle, and sandbox storage rules.
+- [Configuration](/internals/architecture/configuration/): `locald.toml` and `Procfile` discovery, upstream layer cascade and provenance, `features.toml`/`CompiledCapabilities` gating, `${services.*}` interpolation, Kahn's topological sort, debounced hot reload, and xattr-verified generated JSON/JSONC files.
+- [Networking](/internals/architecture/networking/): Front-door HTTP/HTTPS listeners, `DomainIndex` Host-only routing, `/etc/hosts` auto-sync, and pure-Rust on-the-fly TLS.
+- [Health Checks](/internals/architecture/health/): Authoritative `ReadinessRequirement` precedence, external `published` probes, Linux-only non-authoritative `sd_notify`, and port-mismatch monitoring.
+- [Security](/internals/architecture/security/): Leaf Node Axiom, macOS XPC / Linux setuid boundaries, socket peer-credential auth, `ProcessSpawnBarrier`, and dashboard CSRF protections.
+- [Privilege & Platform Helpers](/internals/architecture/privilege-and-platform-helpers/): Embedded companion binaries, macOS `locald-agent.app` + `locald-helper` lifecycle and `selfupgrade`, and Linux `locald-shim` discovery, byte integrity, and `doctor`.
+- [Publishers](/internals/architecture/publishers/): External publisher protocol (`run/publisher-v1.sock`), Process Ownership Axiom, `SCM_RIGHTS` listener leases, wake barriers, and the `guest-sandbox` seam.
+- [Dashboard](/internals/architecture/dashboard/): Embedded Svelte 5 workspace, `/api/state` and SSE `/api/events`, Rack/Stream/Deck surfaces, and log rendering.
+- [CLI & Agents](/internals/architecture/cli/): `miette` error reporting and crash logs, preflight checks, CLI manifest surface contract, `locald ai` skills, and `locald mcp`.
+- [Editor & Availability](/internals/architecture/editor-and-availability/): Demand-based availability, Git worktree `<slug>.on.<project-domain>` identity, and `locald-vscode` integration.
+- [Architecture Vision](/internals/architecture/vision/): Guiding design intent behind the core `locald up → HTTPS → monitor` loop.

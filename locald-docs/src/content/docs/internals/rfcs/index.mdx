@@ -1,21 +1,16 @@
 ---
 title: "RFCs"
-description: "Design notes and decision records for locald."
+description: "Where locald tracks durable architectural decisions and where living present-tense documentation lives."
 ---
 
-This section collects design documents (RFCs) that explain _why_ we built things a certain way.
+`locald` separates **living present-tense truth** from **historical decision records** using `/rfc-flow`:
 
-- For operational truth (“what the system does today”), see the contributor manual in `docs/manual/`.
-- For the implementation, see the code.
+- **Living canon (what `locald` does today):** Maintained directly in this site under **Reference** (`/reference/cli/`, `/reference/locald-toml/`, `/reference/service-types/`, `/reference/health-checks/`) and **Contributor → Architecture** (`/internals/architecture/`).
+- **Decision history (why a design took shape):** Tracked in the repository under [`docs/rfcs/`](https://github.com/wycats/locald/tree/main/docs/rfcs) rather than mirrored here.
 
-## Index
+## Navigating `docs/rfcs/`
 
-- [AI Usability](/internals/rfcs/ai-usability/)
-- [Advanced Proxying](/internals/rfcs/advanced-proxying/)
-- [Advanced Service Config](/internals/rfcs/advanced-service-config/)
-- [Constellations & Config](/internals/rfcs/constellations-and-config/)
-- [Dashboard Ergonomics](/internals/rfcs/dashboard-ergonomics/)
-- [Docker Integration](/internals/rfcs/docker-integration/)
-- [Shim Versioning](/internals/rfcs/shim-versioning/)
-- [UX Improvements](/internals/rfcs/ux-improvements/)
-- [Surface Contract Program (RFC 0114)](https://github.com/wycats/locald/blob/main/docs/rfcs/0114-surface-contract-program-keep-ux-coherent-.md)
+- **[RFC Overview & Current Epics (`docs/rfcs/README.md`)](https://github.com/wycats/locald/blob/main/docs/rfcs/README.md)** — authored orientation, active and next epics, and the architecture map of foundational RFCs.
+- **[Stage-Grouped Index (`docs/rfcs/INDEX.md`)](https://github.com/wycats/locald/blob/main/docs/rfcs/INDEX.md)** — generated listing of every RFC grouped by stage (`accepted`, `available`, `proposal`, `ideas`, `recommended`, `withdrawn`).
+- **Stage 0 Ideas (`docs/rfcs/ideas/`)** — unnumbered exploratory sketches before a formal proposal opens.
+- **Numbered RFCs (`docs/rfcs/XXXX-slug.md`)** — flat, permanent paths whose YAML frontmatter tracks lifecycle stage (`proposal` → `accepted` → `available` → `recommended`, or `withdrawn`) along with `amended_by` / `superseded_by` pointers. Once an RFC reaches `recommended`, its prose remains frozen as historical rationale while ongoing descriptive truth lives in these docs.
