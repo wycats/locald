@@ -1,6 +1,6 @@
 ---
 title: "Architecture: Networking"
-description: How locald allocates ports, owns domains, proxies HTTP/1.1 and WebSocket traffic, publishes /etc/hosts, and terminates TLS.
+description: How locald allocates ports, owns domains, proxies HTTP/2, HTTP/1.1, and WebSocket traffic, publishes /etc/hosts, and terminates TLS.
 ---
 
 `locald` exposes local services on clean `.localhost` HTTPS origins without requiring per-project ports or external proxy binaries. The networking stack spans `crates/locald-core/src/domain.rs`, `crates/locald-hosts/`, `crates/locald-utils/src/{cert,macos_trust,notify}.rs`, and `crates/locald-server/src/{boot,host_capabilities,port_allocator,proxy,tls}*`.
@@ -35,7 +35,8 @@ Managed services that require an endpoint receive a port from `PortAllocator` (`
 
 `ProxyManager` (`crates/locald-server/src/proxy/mod.rs`) is built on `axum`, `axum-server`, and `hyper`:
 
-- **Host-header-only HTTP/1.1 routing**: Requests are routed strictly by the normalized `Host` header against `ServiceResolver` (backed by `DomainIndex`), with WebSocket upgrade tunneling (`Upgrade: websocket` via `copy_bidirectional`). TLS termination configures `rustls::ServerConfig` without ALPN protocol negotiation, serving HTTP/1.1 only; user-defined path-based routing is not implemented.
+- **HTTPS negotiation**. The TLS listener advertises `h2` first and `http/1.1` second through ALPN. HTTP/2 clients can keep several streaming responses open and make new requests on the same TLS connection. WebSockets use the HTTP/1.1 `Upgrade: websocket` handshake and a bidirectional tunnel.
+- **Authority routing**. The proxy resolves the normalized hostname from HTTP/2 `:authority` or HTTP/1.1 `Host` through `ServiceResolver` (backed by `DomainIndex`). If both are present, their hostnames and effective ports must agree. Managed and dev-UI upstreams receive HTTP/1.1 requests with the original authority, including any explicit port, in `Host`. On the return path, the proxy removes connection-specific fields, including fields named by `Connection`, before sending HTTP/2 response headers.
 - **Control paths**: The only path-sensitive routes handled directly by the proxy are `/api` on dashboard hosts (`locald.localhost`, `localhost`, and enabled `dev.locald.localhost`) and `POST /api/projects/resume-domain` on paused or unavailable project domains.
 - **Published-service ingress (`proxy/published.rs`)**: Non-primary aliases and plaintext HTTP requests to `type = "published"` services receive a `308 Permanent Redirect` to the canonical HTTPS primary semantic origin (preserving path and query). Forwarded requests strip caller-supplied `Forwarded`, `X-Forwarded-*`, and `X-Real-IP` headers, rewrite `Host` and forwarding headers to the canonical origin, disable idle connection pooling (`pool_max_idle_per_host(0)`), and bind streaming responses and WebSocket bridges to the lease's cancellation watch channel.
 

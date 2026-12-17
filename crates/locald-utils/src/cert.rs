@@ -653,7 +653,12 @@ impl CertManager {
         Self::new_in_dir(&certs_dir, authorize_server_name).await
     }
 
-    async fn new_in_dir<F>(certs_dir: &Path, authorize_server_name: F) -> Result<Self>
+    /// Creates a manager using a root CA in the specified certificate directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the root CA cannot be created, read, or parsed.
+    pub async fn new_in_dir<F>(certs_dir: &Path, authorize_server_name: F) -> Result<Self>
     where
         F: Fn(&str) -> Option<String> + Send + Sync + 'static,
     {
