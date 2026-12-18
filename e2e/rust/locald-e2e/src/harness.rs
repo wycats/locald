@@ -50,6 +50,8 @@ impl TestContext {
         // Or use the --sandbox flag if we implemented it fully?
         // Phase 32 implemented --sandbox. Let's use that.
 
+        let rust_log = daemon_rust_log(std::env::var("RUST_LOG").ok().as_deref());
+
         #[allow(clippy::disallowed_methods)]
         let child = StdCommand::new(&self.locald_bin)
             .arg("server")
@@ -59,6 +61,7 @@ impl TestContext {
             .env("LOCALD_SANDBOX_NAME", &self.sandbox)
             .env("LOCALD_HTTP_PORT", "0")
             .env("LOCALD_HTTPS_PORT", "0")
+            .env("RUST_LOG", rust_log)
             // Isolate state for the daemon.
             .env("XDG_DATA_HOME", self.root.path().join("data"))
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
@@ -186,5 +189,34 @@ impl Drop for TestContext {
                 panic!("daemon did not exit after shutdown");
             }
         }
+    }
+}
+
+fn daemon_rust_log(existing: Option<&str>) -> String {
+    match existing {
+        Some(value) if !value.trim().is_empty() => value.to_string(),
+        _ => "info,locald_server::ipc::dispatch=debug".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::daemon_rust_log;
+
+    #[test]
+    fn defaults_daemon_rust_log_to_include_ipc_dispatch_debug() {
+        assert_eq!(
+            daemon_rust_log(None),
+            "info,locald_server::ipc::dispatch=debug"
+        );
+        assert_eq!(
+            daemon_rust_log(Some("   ")),
+            "info,locald_server::ipc::dispatch=debug"
+        );
+    }
+
+    #[test]
+    fn preserves_caller_supplied_rust_log() {
+        assert_eq!(daemon_rust_log(Some("trace")), "trace");
     }
 }
