@@ -50,6 +50,9 @@ impl TestContext {
         // Or use the --sandbox flag if we implemented it fully?
         // Phase 32 implemented --sandbox. Let's use that.
 
+        let rust_log = std::env::var("RUST_LOG")
+            .unwrap_or_else(|_| "info,locald_server::ipc::dispatch=debug".to_string());
+
         #[allow(clippy::disallowed_methods)]
         let child = StdCommand::new(&self.locald_bin)
             .arg("server")
@@ -59,6 +62,7 @@ impl TestContext {
             .env("LOCALD_SANDBOX_NAME", &self.sandbox)
             .env("LOCALD_HTTP_PORT", "0")
             .env("LOCALD_HTTPS_PORT", "0")
+            .env("RUST_LOG", rust_log)
             // Isolate state for the daemon.
             .env("XDG_DATA_HOME", self.root.path().join("data"))
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
