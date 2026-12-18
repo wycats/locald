@@ -1,3 +1,4 @@
+mod http;
 mod pages;
 mod published;
 
@@ -11,7 +12,7 @@ use axum::{
     body::Body,
     extract::{Request, State},
     handler::Handler,
-    http::{Method, Uri},
+    http::{Method, Uri, Version},
     response::{IntoResponse, Response},
 };
 use axum_server::tls_rustls::RustlsConfig;
@@ -28,8 +29,8 @@ use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info};
 
+use self::http::{prepare_upstream_request, request_host, strip_connection_headers};
 use crate::assets;
-use locald_core::DomainName;
 use locald_core::ipc::PublicationState;
 use locald_core::resolver::{DomainResolution, ServiceResolver};
 use locald_core::state::ServiceState;
@@ -85,7 +86,7 @@ impl ResponsiveBackends {
 ///
 /// The `ProxyManager` handles:
 /// - HTTP and HTTPS binding.
-/// - Routing based on Host header.
+/// - Routing based on the request authority.
 /// - WebSocket upgrades.
 /// - Serving the dashboard and docs.
 #[derive(Debug)]
@@ -183,9 +184,10 @@ impl ProxyManager {
             info!("Proxy bound to https://{addr}");
         }
 
-        let config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(cert_manager.clone());
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let rustls_config = RustlsConfig::from_config(Arc::new(config));
         let app = self.make_app_for_scheme(true);
@@ -275,29 +277,29 @@ async fn handle_websocket_upgrade(state: AppState, mut req: Request, backend_uri
 }
 
 async fn handle_proxy(State(state): State<AppState>, req: Request) -> Response {
-    let raw_host = match req.headers().get("host") {
-        Some(h) => h
-            .to_str()
-            .unwrap_or_default()
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_string(),
-        None => return (StatusCode::BAD_REQUEST, "Missing Host header").into_response(),
+    let is_http2 = req.version() == Version::HTTP_2;
+    let mut response = route_request(state, req).await;
+    if is_http2 {
+        strip_connection_headers(response.headers_mut());
+    }
+    response
+}
+
+async fn route_request(state: AppState, mut req: Request) -> Response {
+    let host = match request_host(&mut req, state.is_secure) {
+        Ok(host) => host,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
-    let host = match raw_host.parse::<DomainName>() {
-        Ok(host) => host.to_string(),
-        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-    };
+    let host = host.as_str();
 
     // Project services override platform fallbacks so locald can develop its
     // own dashboard and docs through the same managed-domain workflow.
-    let resolution = state.resolver.resolve_service_by_domain(&host).await;
+    let resolution = state.resolver.resolve_service_by_domain(host).await;
     if let Some(resolution) = resolution {
         if let DomainResolution::PublishedUnavailable { publication, .. }
         | DomainResolution::PublishedReady { publication, .. } = &resolution
         {
-            if let Some(response) = published_alias_redirect(req.uri(), &host, publication) {
+            if let Some(response) = published_alias_redirect(req.uri(), host, publication) {
                 return response;
             }
             if !state.is_secure {
@@ -307,10 +309,10 @@ async fn handle_proxy(State(state): State<AppState>, req: Request) -> Response {
         if domain_resolution_supports_resume(&resolution) && is_resume_api_request(&req) {
             return route_locald_api(&state, req).await;
         }
-        return proxy_to_domain_resolution(&state, req, &host, resolution).await;
+        return proxy_to_domain_resolution(&state, req, host, resolution).await;
     }
 
-    if is_dashboard_host(&host) && is_api_request(&req) {
+    if is_dashboard_host(host) && is_api_request(&req) {
         return route_locald_api(&state, req).await;
     }
 
@@ -438,11 +440,7 @@ async fn proxy_to_domain_resolution(
     tracing::debug!("Proxying to: {}", uri);
 
     // Check for WebSocket upgrade
-    if req
-        .headers()
-        .get(hyper::header::UPGRADE)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
-    {
+    if is_websocket_upgrade(&req) {
         return handle_websocket_upgrade(state.clone(), req, uri).await;
     }
 
@@ -458,7 +456,7 @@ async fn proxy_to_domain_resolution(
     let backend_is_responsive = accepts_html && responsive_observation.is_some();
     let is_passthrough = header_passthrough || backend_is_responsive || !is_get;
 
-    *req.uri_mut() = uri;
+    prepare_upstream_request(&mut req, uri);
 
     let backend_future = state.client.request(req);
 
@@ -519,7 +517,7 @@ async fn proxy_to_local_port(
         return handle_websocket_upgrade(state, req, uri).await;
     }
 
-    *req.uri_mut() = uri;
+    prepare_upstream_request(&mut req, uri);
     match state.client.request(req).await {
         Ok(res) => res.into_response(),
         Err(e) => error_response(
