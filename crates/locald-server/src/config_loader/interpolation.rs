@@ -32,9 +32,11 @@ fn service_exposes_origin(service: &ServiceConfig) -> bool {
     !matches!(
         service,
         ServiceConfig::Typed(TypedServiceConfig::Worker(_) | TypedServiceConfig::Postgres(_))
-    ) && service
-        .domains()
-        .is_none_or(|domains| domains.iter().any(|domain| !domain.starts_with("*.")))
+    ) && service.domains().is_none_or(|domains| {
+        domains
+            .iter()
+            .any(|domain| domain != "*" && !domain.starts_with("*."))
+    })
 }
 
 fn service_reference_field_exists(service: &ServiceConfig, field: &str) -> bool {

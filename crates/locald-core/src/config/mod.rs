@@ -323,7 +323,10 @@ impl<'de> Deserialize<'de> for PublishedServiceConfig {
                     "a published service's explicit `domains` list cannot be empty",
                 ));
             }
-            if !domains.iter().any(|domain| !domain.starts_with("*.")) {
+            if !domains
+                .iter()
+                .any(|domain| domain != "*" && !domain.starts_with("*."))
+            {
                 return Err(D::Error::custom(
                     "a published service's explicit `domains` list must contain at least one exact domain claim",
                 ));
@@ -566,10 +569,12 @@ pub struct CommonServiceConfig {
     pub generated: BTreeMap<String, GeneratedFileConfig>,
     /// Relative domain claims for this service.
     ///
-    /// `@` claims the project-instance root, plain values claim exact relative
-    /// names, and a leftmost `*.` claims exactly one relative DNS label. When
-    /// omitted, locald preserves its conventional service-domain mapping. The
-    /// first exact claim is the service's canonical semantic origin.
+    /// `@` claims the project-instance root, `*` claims one direct subdomain
+    /// label beneath a `<name>.localhost` project-instance root, plain values
+    /// claim exact relative names, and a leftmost `*.` claims exactly one
+    /// relative DNS label. When omitted, locald preserves its conventional
+    /// service-domain mapping. The first exact claim is the service's
+    /// canonical semantic origin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domains: Option<Vec<String>>,
     /// Environment variables to pass to the service.
@@ -1387,6 +1392,7 @@ timeout = 10
 
         for invalid in [
             "type = \"published\"\ndomains = []",
+            "type = \"published\"\ndomains = [\"*\"]",
             "type = \"published\"\ndomains = [\"*.workbench\"]",
             "type = \"published\"\nhealth_check = \"curl /\"",
             "type = \"published\"\nhealth_check = { type = \"tcp\" }",

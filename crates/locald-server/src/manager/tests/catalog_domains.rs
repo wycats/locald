@@ -2459,6 +2459,57 @@ domains = ["frame.*"]
     assert!(format!("{error:#}").contains("leftmost `*.` wildcard"));
 }
 
+#[test]
+fn explicit_service_domains_support_bare_wildcard_under_project_localhost_root() {
+    let config: LocaldConfig = toml::from_str(
+        r#"
+[project]
+name = "exo"
+domain = "exo.localhost"
+
+[services.hub]
+command = "hub"
+domains = ["@", "*"]
+
+[services.api]
+command = "api"
+domains = ["api"]
+"#,
+    )
+    .expect("parse bare wildcard config");
+
+    let claims = ProcessManager::build_domain_claims(test_instance_id(), &config, None)
+        .expect("build claims for @ and *");
+    let claims = claims
+        .into_iter()
+        .map(|claim| {
+            let primary = matches!(claim.target, DomainTarget::Service { primary: true, .. });
+            (claim.domain.to_string(), primary)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    assert_eq!(
+        claims,
+        BTreeMap::from([
+            ("exo.localhost".to_owned(), true),
+            ("*.exo.localhost".to_owned(), false),
+            ("api.exo.localhost".to_owned(), true),
+        ])
+    );
+
+    // Reject bare `*` when the root is bare `localhost` (must not claim `*.localhost`)
+    // or a non-`.localhost` custom suffix.
+    let bare_localhost: DomainName = "localhost".parse().expect("parse localhost");
+    let err = ProcessManager::relative_service_domain(&bare_localhost, "*")
+        .expect_err("bare `*` must not claim `*.localhost`");
+    assert!(format!("{err:#}").contains("cannot claim `*.localhost`"));
+
+    let custom_suffix: DomainName = "exo.local".parse().expect("parse custom domain");
+    let err = ProcessManager::relative_service_domain(&custom_suffix, "*")
+        .expect_err("bare `*` must require a `.localhost` project namespace");
+    assert!(format!("{err:#}").contains("<name>.localhost"));
+}
+
 #[tokio::test]
 async fn worktree_namespace_separates_slugs_from_divergent_service_sets() {
     let dir = tempdir().expect("create temporary directory");
