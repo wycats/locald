@@ -1,0 +1,4 @@
+# locald manages docs/rfcs/INDEX.md via `cargo xtask rfcs index` and keeps its
+# living canon in locald-docs/src/content/docs/.
+canon_dir = "locald-docs/src/content/docs"
+manage_index = false
