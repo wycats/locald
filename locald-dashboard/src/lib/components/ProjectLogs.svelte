@@ -474,9 +474,9 @@
 		font: 13px var(--font-sans, sans-serif);
 	}
 	.follow {
-		position: absolute;
-		bottom: 12px;
-		right: 16px;
+		align-self: flex-end;
+		flex-shrink: 0;
+		margin: 6px 16px 8px;
 	}
 	.visually-hidden {
 		position: absolute;

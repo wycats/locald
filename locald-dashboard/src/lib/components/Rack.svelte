@@ -1030,7 +1030,7 @@
 		font-weight: 600;
 		letter-spacing: 0.06em;
 		text-transform: uppercase;
-		line-height: 16px;
+		line-height: 1.4;
 	}
 	.section-count {
 		margin-left: auto;
@@ -1126,7 +1126,7 @@
 		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
 		column-gap: 6px;
-		min-block-size: var(--row-min-block);
+		min-block-size: calc(var(--row-min-block) + 2px);
 		min-inline-size: 0;
 		padding-inline: 8px;
 		border: 1px solid transparent;
@@ -1158,7 +1158,7 @@
 		align-items: center;
 		gap: 8px;
 		width: 100%;
-		min-block-size: calc(var(--row-min-block) - 2px);
+		min-block-size: var(--row-min-block);
 		min-width: 0;
 		padding: 1px 0;
 		border: 0;

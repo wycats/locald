@@ -104,6 +104,14 @@
 			// resumes once that initialization has finished.
 			terminalContainer.inert = true;
 			terminal.open(terminalContainer);
+			// ghostty-web marks the host container role="textbox" tabindex="0" while
+			// also appending an inner <textarea>, which creates nested interactive
+			// controls. Keep the host as a non-interactive region so only ghostty's
+			// internal input handles focus/selection.
+			if (terminalContainer.querySelector('textarea')) {
+				terminalContainer.removeAttribute('role');
+				terminalContainer.removeAttribute('tabindex');
+			}
 			enableInteraction = setTimeout(() => {
 				terminalContainer.inert = false;
 			}, 0);
