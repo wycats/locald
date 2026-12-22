@@ -400,8 +400,20 @@ fn show_container_unsupported_error() -> CliError {
     CliError::expected("locald must run on the host OS")
 }
 
-#[allow(clippy::missing_const_for_fn)]
 pub fn verify_shim() {
+    #[cfg(target_os = "macos")]
+    {
+        // A running daemon has already passed `check_installation()` via
+        // `run_with_preflight`. Avoid re-running `macos::collect_report` (which
+        // spawns multiple `/usr/bin/security` subprocesses and writes temp
+        // files) on every CLI invocation while the daemon is alive.
+        if !locald_core::storage::is_sandbox_active()
+            && crate::client::probe(&IpcRequest::Ping).is_ok()
+        {
+            return;
+        }
+    }
+
     if let Err(error) = check_installation() {
         eprintln!("{error}");
         std::process::exit(1);
