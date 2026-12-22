@@ -451,7 +451,7 @@
 	}
 	.repeat-count {
 		padding: 0 5px;
-		line-height: 17px;
+		line-height: 1.55;
 		border: 1px solid #343440;
 		border-radius: 4px;
 		background: #202028;

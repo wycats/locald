@@ -90,7 +90,7 @@
 		color: #c8c8d1;
 		font: inherit;
 		font-weight: 500;
-		line-height: 16px;
+		line-height: 1.35;
 		cursor: pointer;
 	}
 	.switch-track {

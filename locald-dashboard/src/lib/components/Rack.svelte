@@ -895,14 +895,14 @@
 		font-size: 1.25rem;
 		font-weight: 650;
 		letter-spacing: -0.6px;
-		line-height: 24px;
+		line-height: 1.2;
 	}
 	.project-search {
 		margin: 0 12px 8px;
 		display: flex;
 		align-items: center;
 		gap: 8px;
-		height: 36px;
+		min-height: 36px;
 		padding: 0 8px;
 		color: #8e8e99;
 		border: 1px solid #303035;
@@ -1260,7 +1260,7 @@
 		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
 		column-gap: 6px;
-		min-block-size: var(--row-min-block);
+		min-block-size: calc(var(--row-min-block) + 2px);
 		min-inline-size: 0;
 		padding-inline: 20px 8px;
 		border: 1px solid transparent;
@@ -1272,7 +1272,7 @@
 		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
 		gap: 8px;
-		min-block-size: calc(var(--row-min-block) - 2px);
+		min-block-size: var(--row-min-block);
 		min-width: 0;
 		width: 100%;
 	}
@@ -1296,7 +1296,7 @@
 		color: #aaaab5;
 		font-size: 0.75rem;
 		font-weight: 400;
-		line-height: 18px;
+		line-height: 1.5;
 		overflow-wrap: anywhere;
 	}
 	/* The mark's shape says what the row is: locald's logs for the service, an
@@ -1327,7 +1327,7 @@
 	}
 	.service-state {
 		font-size: 0.6875rem;
-		line-height: 16px;
+		line-height: 1.45;
 		font-weight: 400;
 		color: #93939e;
 		text-align: right;
