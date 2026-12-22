@@ -104,13 +104,20 @@
 			// resumes once that initialization has finished.
 			terminalContainer.inert = true;
 			terminal.open(terminalContainer);
-			// ghostty-web marks the host container role="textbox" tabindex="0" while
-			// also appending an inner <textarea>, which creates nested interactive
-			// controls. Keep the host as a non-interactive region so only ghostty's
-			// internal input handles focus/selection.
-			if (terminalContainer.querySelector('textarea')) {
-				terminalContainer.removeAttribute('role');
-				terminalContainer.removeAttribute('tabindex');
+			// ghostty-web marks the host container contenteditable role="textbox"
+			// tabindex="0" and appends a focusable helper <textarea> even when
+			// disableStdin is true, creating a nested interactive control on this
+			// read-only log viewer.
+			terminalContainer.removeAttribute('tabindex');
+			terminalContainer.removeAttribute('contenteditable');
+			terminalContainer.removeAttribute('aria-multiline');
+			terminalContainer.setAttribute('role', 'log');
+			terminalContainer.setAttribute('aria-label', 'Service logs');
+			const helperTextarea = terminalContainer.querySelector('textarea');
+			if (helperTextarea) {
+				helperTextarea.tabIndex = -1;
+				helperTextarea.inert = true;
+				helperTextarea.setAttribute('aria-hidden', 'true');
 			}
 			enableInteraction = setTimeout(() => {
 				terminalContainer.inert = false;

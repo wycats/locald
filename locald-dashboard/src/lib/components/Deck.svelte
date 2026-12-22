@@ -240,7 +240,7 @@
 		color: #f0f0f3;
 		font-size: 0.8125rem;
 		font-weight: 600;
-		line-height: 20px;
+		line-height: 1.5;
 	}
 	.add-service {
 		margin-left: auto;
