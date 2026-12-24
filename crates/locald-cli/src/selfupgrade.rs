@@ -120,7 +120,12 @@ trait UpgradePlatform {
         backup_exe: &Path,
         preflight: &UpgradePreflight,
     ) -> Result<()>;
-    fn verify_ready(&self, installed_exe: &Path, preflight: &UpgradePreflight) -> Result<()>;
+    fn verify_ready(
+        &self,
+        installed_exe: &Path,
+        expected_version: &str,
+        preflight: &UpgradePreflight,
+    ) -> Result<()>;
     fn rollback(
         &self,
         installed_exe: &Path,
@@ -174,7 +179,12 @@ impl UpgradePlatform for LinuxUpgradePlatform {
         Ok(())
     }
 
-    fn verify_ready(&self, _installed_exe: &Path, _preflight: &UpgradePreflight) -> Result<()> {
+    fn verify_ready(
+        &self,
+        _installed_exe: &Path,
+        _expected_version: &str,
+        _preflight: &UpgradePreflight,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -299,11 +309,16 @@ impl UpgradePlatform for MacosUpgradePlatform {
         Ok(())
     }
 
-    fn verify_ready(&self, installed_exe: &Path, _preflight: &UpgradePreflight) -> Result<()> {
+    fn verify_ready(
+        &self,
+        installed_exe: &Path,
+        expected_version: &str,
+        _preflight: &UpgradePreflight,
+    ) -> Result<()> {
         println!("Verifying upgraded daemon and host health...");
         let deadline = Instant::now() + VERIFY_READY_TIMEOUT;
         loop {
-            match check_macos_readiness(installed_exe) {
+            match check_macos_readiness(installed_exe, expected_version) {
                 Ok(()) => return Ok(()),
                 Err(reason) if Instant::now() >= deadline => {
                     anyhow::bail!(
@@ -343,7 +358,7 @@ impl UpgradePlatform for MacosUpgradePlatform {
                 installed_exe.display()
             );
 
-            self.verify_ready(installed_exe, preflight)
+            self.verify_ready(installed_exe, CURRENT_VERSION, preflight)
                 .context("Restored binary did not recover healthy daemon state")?;
         }
 
@@ -355,19 +370,37 @@ impl UpgradePlatform for MacosUpgradePlatform {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn verify_daemon_identity_matches(
+    identity: &locald_core::ipc::DaemonIdentity,
+    installed_exe: &Path,
+    expected_version: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        paths_match_executable(&identity.executable, installed_exe),
+        "daemon reported executable {} instead of {}",
+        identity.executable.display(),
+        installed_exe.display()
+    );
+    let reported_version = normalize_version(&identity.version);
+    let target_version = normalize_version(expected_version);
+    anyhow::ensure!(
+        reported_version == target_version,
+        "daemon reported version {} instead of {}",
+        identity.version,
+        target_version
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
-fn check_macos_readiness(installed_exe: &Path) -> Result<()> {
+fn check_macos_readiness(installed_exe: &Path, expected_version: &str) -> Result<()> {
     let response = crate::client::probe(&locald_core::IpcRequest::GetDaemonIdentity)
         .map_err(|err| anyhow::anyhow!("daemon IPC probe failed: {err}"))?;
 
     match response {
         locald_core::IpcResponse::DaemonIdentity(identity) => {
-            anyhow::ensure!(
-                paths_match_executable(&identity.executable, installed_exe),
-                "daemon reported executable {} instead of {}",
-                identity.executable.display(),
-                installed_exe.display()
-            );
+            verify_daemon_identity_matches(&identity, installed_exe, expected_version)?;
         }
         other => {
             anyhow::bail!("unexpected GetDaemonIdentity response: {other:?}");
@@ -632,7 +665,7 @@ fn upgrade_with(
     // 10. Activate and verify readiness; roll back on any failure
     let activation = platform
         .activate_installed(current_exe, &backup_exe, &preflight)
-        .and_then(|()| platform.verify_ready(current_exe, &preflight));
+        .and_then(|()| platform.verify_ready(current_exe, &target_version, &preflight));
 
     if let Err(upgrade_err) = activation {
         eprintln!("Upgrade failed: {upgrade_err:#}");
@@ -1148,7 +1181,12 @@ mod tests {
             Ok(())
         }
 
-        fn verify_ready(&self, _installed_exe: &Path, _preflight: &UpgradePreflight) -> Result<()> {
+        fn verify_ready(
+            &self,
+            _installed_exe: &Path,
+            _expected_version: &str,
+            _preflight: &UpgradePreflight,
+        ) -> Result<()> {
             self.calls.borrow_mut().push("verify_ready");
             if let Some(msg) = &self.fail_ready {
                 anyhow::bail!("{msg}");
@@ -1475,6 +1513,38 @@ mod tests {
 ";
         let matched = parse_matching_agent_pids(ps, &[bundle_agent, legacy_agent], 606);
         assert_eq!(matched, vec![101, 202]);
+    }
+
+    #[test]
+    fn daemon_identity_readiness_check_requires_matching_executable_and_version() {
+        let exe = Path::new("/Users/wycats/.local/bin/locald");
+        let matching = locald_core::ipc::DaemonIdentity {
+            version: "0.2.0".to_string(),
+            pid: 42,
+            executable: exe.to_path_buf(),
+        };
+        verify_daemon_identity_matches(&matching, exe, "0.2.0")
+            .expect("matching path and version must pass");
+        verify_daemon_identity_matches(&matching, exe, "v0.2.0")
+            .expect("leading v prefix must normalize cleanly");
+
+        let stale_version = locald_core::ipc::DaemonIdentity {
+            version: "0.1.1".to_string(),
+            pid: 42,
+            executable: exe.to_path_buf(),
+        };
+        let err = verify_daemon_identity_matches(&stale_version, exe, "0.2.0")
+            .expect_err("stale daemon version must fail readiness");
+        assert!(format!("{err:#}").contains("reported version 0.1.1 instead of 0.2.0"));
+
+        let wrong_exe = locald_core::ipc::DaemonIdentity {
+            version: "0.2.0".to_string(),
+            pid: 42,
+            executable: PathBuf::from("/usr/local/bin/locald"),
+        };
+        let err = verify_daemon_identity_matches(&wrong_exe, exe, "0.2.0")
+            .expect_err("wrong executable path must fail readiness");
+        assert!(format!("{err:#}").contains("reported executable"));
     }
 
     #[test]

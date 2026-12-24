@@ -111,7 +111,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-store-linux-${{ hashFiles('locald-dashboard/pnpm-lock.yaml', 'locald-docs/pnpm-lock.yaml') }}
+          key: pnpm-store-linux-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-store-linux-
 
@@ -244,7 +244,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-store-macos-${{ hashFiles('locald-dashboard/pnpm-lock.yaml', 'locald-docs/pnpm-lock.yaml') }}
+          key: pnpm-store-macos-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-store-macos-
 
@@ -475,11 +475,6 @@ jobs:
             locald try 'pnpm dev --port "$PORT"'
             ```
 
-            ### Using cargo-binstall
-            ```bash
-            cargo binstall locald
-            ```
-
             ### Manual download
             Download the appropriate archive for your platform below, extract, and run:
             ```bash
@@ -490,9 +485,8 @@ jobs:
 
             # Linux
             tar -xzf locald-linux-x86_64.tar.gz
-            sudo install -m 755 locald /usr/local/bin/
-            sudo install -m 4755 locald-shim /usr/local/bin/
-            # Or run: sudo locald admin setup
+            install -m 755 locald ~/.local/bin/locald
+            sudo ~/.local/bin/locald admin setup
             ```
 
             ## Checksums
