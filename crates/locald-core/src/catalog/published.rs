@@ -416,8 +416,8 @@ fn parse_semantic_origin(value: &str) -> Result<(DomainName, u16), String> {
                 .to_owned(),
         );
     }
-    let (host, port) = authority.rsplit_once(':').map_or_else(
-        || Ok::<_, String>((authority, 443_u16)),
+    let (host, port) = authority.rsplit_once(':').map_or(
+        Ok::<_, String>((authority, 443_u16)),
         |(host, port)| {
             if host.is_empty() || port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit())
             {

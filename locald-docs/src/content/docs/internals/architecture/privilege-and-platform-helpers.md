@@ -47,8 +47,8 @@ On macOS, `locald` does not use a setuid shim. Instead, it combines a root `Laun
 3. Quiesces `com.locald.agent` and the running daemon.
 4. Atomically swaps the `locald` executable while preserving a `.old` backup.
 5. Runs `sudo <new-exe> admin setup` to refresh the embedded `locald-agent.app`, `com.locald.helper`, and `helper-authority.json`.
-6. Polls `GetDaemonIdentity` (confirming the running daemon executable matches the installed path) and `locald doctor --json` until healthy.
-7. On any failure during activation or verification, quiesces the candidate runtime, atomically restores the `.old` backup, re-runs `sudo <old-exe> admin setup`, and verifies recovery.
+6. Polls `GetDaemonIdentity` (confirming the running daemon executable matches the installed path and its normalized version matches the target release version) and `locald doctor --json` until healthy.
+7. On any failure during activation or verification, quiesces the candidate runtime, atomically restores the `.old` backup, re-runs `sudo <old-exe> admin setup`, and verifies recovery against the restored executable path, the current build version (`LOCALD_BUILD_VERSION`), and `locald doctor --json`.
 
 ### macOS Doctor Checks (`crates/locald-cli/src/macos/report.rs`)
 

@@ -369,11 +369,8 @@ impl<C: Clock> AvailabilityStore<C> {
         path: String,
     ) -> Result<bool, AvailabilityError> {
         self.mutate(|candidate, _now| {
-            let changed = if candidate.trusted_launch_path().is_none() {
-                candidate.set_trusted_launch_path(Some(path))
-            } else {
-                false
-            };
+            let changed = candidate.trusted_launch_path().is_none()
+                && candidate.set_trusted_launch_path(Some(path));
             Ok((changed, changed))
         })
         .await

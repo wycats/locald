@@ -11,7 +11,7 @@ libc = "0.2.178"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
-locald-hosts = { version = "0.1.0", path = "../locald-hosts" }
+locald-hosts = { version = "0.2.0", path = "../locald-hosts" }
 
 # Linux-only dependencies: these crates use Linux-specific syscalls (namespaces,
 # capabilities, cgroups) and cannot compile on other platforms. This crate is
@@ -36,7 +36,7 @@ libcontainer = { version = "0.5.7", default-features = false, features = [
   "systemd",
 ] }
 ca_injector = "0.1.2"
-locald-utils = { version = "0.1.0", path = "../locald-utils" }
+locald-utils = { version = "0.2.0", path = "../locald-utils" }
 
 [dev-dependencies]
 tempfile = "3.23.0"
