@@ -1,5 +1,6 @@
 //! Published-endpoint reverse proxying, WebSocket tunneling, cancellation, and redirects.
 
+use super::http::prepare_upstream_request;
 use super::is_websocket_upgrade;
 use super::pages::error_response;
 use axum::{
@@ -33,7 +34,8 @@ pub(super) async fn proxy_to_published(
         Ok(uri) => uri,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Invalid URI").into_response(),
     };
-    *req.uri_mut() = uri;
+    let websocket_upgrade = is_websocket_upgrade(&req);
+    prepare_upstream_request(&mut req, uri);
 
     let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
     connector.set_nodelay(true);
@@ -41,7 +43,7 @@ pub(super) async fn proxy_to_published(
         .pool_max_idle_per_host(0)
         .build(connector);
 
-    if is_websocket_upgrade(&req) {
+    if websocket_upgrade {
         return proxy_published_websocket(req, client, route).await;
     }
 

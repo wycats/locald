@@ -86,6 +86,14 @@ async fn require_same_origin_for_mutations(request: Request, next: Next) -> Resp
     next.run(request).await
 }
 
+fn default_port_for_scheme(scheme: Option<&str>) -> Option<u16> {
+    match scheme {
+        Some(s) if s.eq_ignore_ascii_case("https") => Some(443),
+        Some(s) if s.eq_ignore_ascii_case("http") => Some(80),
+        _ => None,
+    }
+}
+
 fn is_same_origin_request(headers: &HeaderMap) -> bool {
     if let Some(sec_fetch_site) = headers
         .get("sec-fetch-site")
@@ -111,10 +119,24 @@ fn is_same_origin_request(headers: &HeaderMap) -> bool {
     let Ok(origin_uri) = origin.parse::<Uri>() else {
         return false;
     };
+    let Some(default_port) = default_port_for_scheme(origin_uri.scheme_str()) else {
+        return false;
+    };
     let Some(origin_authority) = origin_uri.authority() else {
         return false;
     };
-    origin_authority.as_str().eq_ignore_ascii_case(host.trim())
+    let host = host.trim();
+    if host.contains('@') || origin_authority.as_str().contains('@') {
+        return false;
+    }
+    let Ok(host_authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    origin_authority
+        .host()
+        .eq_ignore_ascii_case(host_authority.host())
+        && origin_authority.port_u16().unwrap_or(default_port)
+            == host_authority.port_u16().unwrap_or(default_port)
 }
 
 async fn handle_state(State(pm): State<Arc<ProcessManager>>) -> impl IntoResponse {
@@ -489,5 +511,15 @@ mod tests {
         let mut missing_origin = HeaderMap::new();
         missing_origin.insert(header::HOST, "locald.localhost".parse().unwrap());
         assert!(!is_same_origin_request(&missing_origin));
+
+        let mut explicit_default_port = HeaderMap::new();
+        explicit_default_port.insert(header::HOST, "locald.localhost:443".parse().unwrap());
+        explicit_default_port.insert(header::ORIGIN, "https://locald.localhost".parse().unwrap());
+        assert!(is_same_origin_request(&explicit_default_port));
+
+        let mut mismatched_port = HeaderMap::new();
+        mismatched_port.insert(header::HOST, "locald.localhost:8443".parse().unwrap());
+        mismatched_port.insert(header::ORIGIN, "https://locald.localhost".parse().unwrap());
+        assert!(!is_same_origin_request(&mismatched_port));
     }
 }
