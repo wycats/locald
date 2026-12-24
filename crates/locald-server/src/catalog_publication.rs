@@ -137,6 +137,51 @@ impl CatalogPublicationTransaction {
             .set_storage_path(catalog_path.to_path_buf());
     }
 
+    fn normalize_platform_domains_for_upgrade(&mut self) -> Result<(), CatalogPublicationError> {
+        // Verify recorded host sets were canonical before stripping retired
+        // platform aliases so corrupted journals still fail closed.
+        let _ = canonical_host_set(&self.previous_hosts, "previous")?;
+        let _ = canonical_host_set(&self.candidate_hosts, "candidate")?;
+        let removed_base = self.catalog_base.normalize_platform_domains();
+        let removed_target = self.catalog_target.normalize_platform_domains();
+        #[cfg(not(target_os = "macos"))]
+        {
+            for retired in &removed_base {
+                let Some(position) = self
+                    .previous_hosts
+                    .iter()
+                    .position(|host| host == retired.as_str())
+                else {
+                    return Err(CatalogPublicationError::InvalidPlan {
+                        reason:
+                            "previous host set does not match the base catalog domain projection"
+                                .to_owned(),
+                    });
+                };
+                self.previous_hosts.remove(position);
+            }
+            for retired in &removed_target {
+                let Some(position) = self
+                    .candidate_hosts
+                    .iter()
+                    .position(|host| host == retired.as_str())
+                else {
+                    return Err(CatalogPublicationError::InvalidPlan {
+                        reason:
+                            "candidate host set does not match the target catalog domain projection"
+                                .to_owned(),
+                    });
+                };
+                self.candidate_hosts.remove(position);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (&removed_base, &removed_target);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), CatalogPublicationError> {
         if self.version != CATALOG_PUBLICATION_VERSION {
             return Err(CatalogPublicationError::InvalidPlan {
@@ -393,6 +438,12 @@ impl CatalogPublicationJournal {
             });
         }
         transaction.normalize_catalog_storage_path(catalog_path);
+        transaction
+            .normalize_platform_domains_for_upgrade()
+            .map_err(|error| CatalogPublicationError::InvalidData {
+                path: self.journal_path.clone(),
+                reason: error.to_string(),
+            })?;
         transaction
             .validate()
             .map_err(|error| CatalogPublicationError::InvalidData {
@@ -843,6 +894,65 @@ mod tests {
                 .to_string()
                 .contains("candidate host set does not match")
         );
+    }
+
+    #[tokio::test]
+    async fn pre_upgrade_journal_images_backfill_platform_domains_and_strip_retired_docs_local() {
+        let (_temporary, journal, transaction) = fixture();
+        let catalog_path = transaction.catalog_path().to_path_buf();
+        let mut value = serde_json::to_value(&transaction).expect("serialize transaction");
+        for image_name in ["catalog_base", "catalog_target"] {
+            let claims = value[image_name]["domain_index"]["claims"]
+                .as_object_mut()
+                .expect("claims object");
+            claims.remove("docs.locald.localhost");
+            claims.remove("dev.docs.locald.localhost");
+            claims.insert(
+                "docs.local".to_owned(),
+                serde_json::json!({ "kind": "platform", "surface": "docs" }),
+            );
+            claims.insert(
+                "dev.docs.local".to_owned(),
+                serde_json::json!({ "kind": "platform", "surface": "docs_dev" }),
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        for hosts_key in ["previous_hosts", "candidate_hosts"] {
+            let mut hosts: Vec<String> =
+                serde_json::from_value(value[hosts_key].clone()).expect("host set list");
+            hosts.push("dev.docs.local".to_owned());
+            hosts.push("docs.local".to_owned());
+            hosts.sort();
+            hosts.dedup();
+            value[hosts_key] = serde_json::to_value(hosts).expect("encode host set list");
+        }
+        tokio::fs::write(
+            journal.journal_path(),
+            serde_json::to_vec_pretty(&value).expect("encode pre-upgrade journal"),
+        )
+        .await
+        .expect("write pre-upgrade journal");
+
+        let loaded = journal
+            .load(&catalog_path)
+            .await
+            .expect("pre-upgrade publication journal should normalize cleanly")
+            .expect("journal exists");
+        assert!(
+            loaded
+                .catalog_base()
+                .domain_index()
+                .resolve("docs.locald.localhost")
+                .is_some()
+        );
+        assert!(
+            loaded
+                .catalog_target()
+                .domain_index()
+                .resolve("docs.local")
+                .is_none()
+        );
+        assert_eq!(loaded, transaction);
     }
 
     #[tokio::test]

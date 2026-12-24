@@ -726,18 +726,25 @@ impl DomainIndex {
     }
 
     /// Remove retired `.local` platform fallback claims left in pre-upgrade
-    /// `catalog.json` files without disturbing any user service claim.
-    pub fn strip_retired_platform_domains(&mut self) -> bool {
-        let mut removed = false;
+    /// `catalog.json` files without disturbing any user service claim,
+    /// returning the exact retired platform domain names that were removed.
+    pub fn strip_retired_platform_domains_returning(&mut self) -> Vec<DomainName> {
+        let mut removed = Vec::new();
         for (name, surface) in RETIRED_PLATFORM_DOMAINS {
             let domain = DomainName((*name).to_owned());
             let expected = DomainTarget::Platform { surface: *surface };
             if self.claims.get(&domain) == Some(&expected) {
                 self.claims.remove(&domain);
-                removed = true;
+                removed.push(domain);
             }
         }
         removed
+    }
+
+    /// Remove retired `.local` platform fallback claims left in pre-upgrade
+    /// `catalog.json` files without disturbing any user service claim.
+    pub fn strip_retired_platform_domains(&mut self) -> bool {
+        !self.strip_retired_platform_domains_returning().is_empty()
     }
 
     /// Check platform fallbacks, owners, and canonical service origins.
