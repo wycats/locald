@@ -14,7 +14,7 @@ mod tests;
 
 pub(crate) use fs::install_agent_bundle_for_current_user;
 pub(crate) use quiesce::begin_teardown_transaction;
-pub(crate) use report::collect_report;
+pub(crate) use report::{collect_preflight_report, collect_report};
 #[cfg(test)]
 pub(crate) use setup::render_launch_agent_plist;
 pub(crate) use setup::{AGENT_BUNDLE_BYTES, run_setup};

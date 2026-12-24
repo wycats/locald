@@ -2,7 +2,8 @@ use crate::error::{CliError, CliResult};
 use crate::style;
 use anyhow::Context;
 use crossterm::style::Stylize;
-use locald_core::IpcRequest;
+#[cfg(target_os = "macos")]
+use locald_core::{IpcRequest, IpcResponse};
 
 pub fn trusted_launch_path() -> CliResult<String> {
     match std::env::var("PATH") {
@@ -402,22 +403,73 @@ fn show_container_unsupported_error() -> CliError {
 
 pub fn verify_shim() {
     #[cfg(target_os = "macos")]
-    {
-        // A running daemon has already passed `check_installation()` via
-        // `run_with_preflight`. Avoid re-running `macos::collect_report` (which
-        // spawns multiple `/usr/bin/security` subprocesses and writes temp
-        // files) on every CLI invocation while the daemon is alive.
-        if !locald_core::storage::is_sandbox_active()
-            && crate::client::probe(&IpcRequest::Ping).is_ok()
-        {
-            return;
-        }
-    }
+    let result = {
+        // When the daemon is already alive it has passed full preflight via
+        // `run_with_preflight`. Skip only the `/usr/bin/security`-spawning
+        // `macos.ca.trust` probe on steady-state CLI invocations while still
+        // running all local companion-binary, LaunchAgent, CA-material, and
+        // XPC helper checks so upgraded or mismatched binaries fail closed.
+        let daemon_running = !locald_core::storage::is_sandbox_active()
+            && !crate::global_config::load().server.is_sandbox()
+            && matches!(
+                crate::client::probe(&IpcRequest::Ping),
+                Ok(IpcResponse::Pong)
+            );
+        check_macos_installation(daemon_running)
+    };
 
-    if let Err(error) = check_installation() {
+    #[cfg(not(target_os = "macos"))]
+    let result = check_installation();
+
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn check_macos_installation(daemon_running: bool) -> CliResult<()> {
+    // Skip setup verification in sandbox mode (used for testing)
+    if locald_core::storage::is_sandbox_active() {
+        return Ok(());
+    }
+
+    // Skip readiness check in sandbox mode.
+    let config = crate::global_config::load();
+    if config.server.is_sandbox() {
+        return Ok(());
+    }
+
+    let report = match crate::macos::collect_preflight_report(daemon_running) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!(
+                "{} Failed to inspect the locald installation: {}",
+                style::CROSS,
+                e
+            );
+            return Err(CliError::expected("locald installation is not ready"));
+        }
+    };
+    if !report.has_critical_failures() {
+        return Ok(());
+    }
+
+    let failed = report
+        .problems
+        .iter()
+        .filter(|problem| {
+            problem.status == locald_utils::privileged::Status::Fail
+                && problem.severity == locald_utils::privileged::Severity::Critical
+        })
+        .map(|problem| problem.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "{} locald's privileged installation is not ready ({failed}). Run `sudo locald admin setup`.",
+        style::CROSS
+    );
+    Err(CliError::expected("locald installation is not ready"))
 }
 
 /// The server uses the fallible check so startup errors unwind lifecycle
@@ -425,47 +477,7 @@ pub fn verify_shim() {
 pub fn check_installation() -> CliResult<()> {
     #[cfg(target_os = "macos")]
     {
-        // Skip setup verification in sandbox mode (used for testing)
-        if locald_core::storage::is_sandbox_active() {
-            return Ok(());
-        }
-
-        // Skip readiness check in sandbox mode.
-        let config = crate::global_config::load();
-        if config.server.is_sandbox() {
-            return Ok(());
-        }
-
-        let report = match crate::macos::collect_report(false) {
-            Ok(report) => report,
-            Err(e) => {
-                eprintln!(
-                    "{} Failed to inspect the locald installation: {}",
-                    style::CROSS,
-                    e
-                );
-                return Err(CliError::expected("locald installation is not ready"));
-            }
-        };
-        if !report.has_critical_failures() {
-            return Ok(());
-        }
-
-        let failed = report
-            .problems
-            .iter()
-            .filter(|problem| {
-                problem.status == locald_utils::privileged::Status::Fail
-                    && problem.severity == locald_utils::privileged::Severity::Critical
-            })
-            .map(|problem| problem.id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        eprintln!(
-            "{} locald's privileged installation is not ready ({failed}). Run `sudo locald admin setup`.",
-            style::CROSS
-        );
-        Err(CliError::expected("locald installation is not ready"))
+        check_macos_installation(false)
     }
 
     #[cfg(target_os = "linux")]
