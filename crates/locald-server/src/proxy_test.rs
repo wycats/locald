@@ -63,15 +63,17 @@ async fn test_docs_routing() {
     let proxy = ProxyManager::new(pm, Router::new(), None);
     let app = proxy.make_app();
 
-    // Test docs.localhost
-    let req = Request::builder()
-        .uri("/")
-        .header("Host", "docs.localhost")
-        .body(Body::empty())
-        .unwrap();
+    // Test canonical docs.locald.localhost and fallback docs.localhost
+    for host in ["docs.locald.localhost", "docs.localhost"] {
+        let req = Request::builder()
+            .uri("/")
+            .header("Host", host)
+            .body(Body::empty())
+            .unwrap();
 
-    let response = app.oneshot(req).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{host}");
+    }
 }
 
 #[tokio::test]
@@ -83,7 +85,13 @@ async fn test_project_service_overrides_platform_fallback() {
     let proxy = ProxyManager::new(resolver, Router::new(), None);
     let app = proxy.make_app();
 
-    for host in ["locald.localhost", "docs.localhost", "dev.locald.localhost"] {
+    for host in [
+        "locald.localhost",
+        "docs.locald.localhost",
+        "docs.localhost",
+        "dev.locald.localhost",
+        "dev.docs.locald.localhost",
+    ] {
         let req = Request::builder()
             .uri("/")
             .header("Host", host)
@@ -574,7 +582,12 @@ async fn test_non_dashboard_hosts_cannot_reach_locald_api() {
     let api = Router::new().route("/state", get(|| async { "locald-api" }));
     let app = ProxyManager::new(Arc::new(UnknownDomainResolver), api, None).make_app();
 
-    for host in ["docs.localhost", "docs.local", "unknown.localhost"] {
+    for host in [
+        "docs.locald.localhost",
+        "docs.localhost",
+        "docs.local",
+        "unknown.localhost",
+    ] {
         let req = Request::builder()
             .uri("/api/state")
             .header("Host", host)

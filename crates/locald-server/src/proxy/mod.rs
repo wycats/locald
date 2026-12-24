@@ -326,13 +326,13 @@ async fn route_request(state: AppState, mut req: Request) -> Response {
             return proxy_to_local_port(state, req, port, "dashboard").await;
         }
 
-        if host == "dev.docs.localhost" || host == "dev.docs.local" {
+        if host == "dev.docs.locald.localhost" || host == "dev.docs.localhost" {
             let port = dev_ui_port("LOCALD_DOCS_DEV_PORT", 4321);
             return proxy_to_local_port(state, req, port, "docs").await;
         }
     }
 
-    if host == "docs.localhost" || host == "docs.local" {
+    if host == "docs.locald.localhost" || host == "docs.localhost" {
         return assets::handle_docs(req.uri()).into_response();
     }
 

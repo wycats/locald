@@ -120,7 +120,8 @@ check_host_200() {
 echo "==> Checking embedded dashboard"
 check_host_200 "locald.localhost" "/"
 
-echo "==> Checking embedded docs"
+echo "==> Checking embedded docs (canonical + fallback)"
+check_host_200 "docs.locald.localhost" "/"
 check_host_200 "docs.localhost" "/"
 
 echo "==> Shutting down daemon"

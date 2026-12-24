@@ -369,6 +369,7 @@ impl ProjectCatalog {
             })?;
         catalog.storage_path = path.to_path_buf();
         catalog.domain_index.strip_retired_platform_domains();
+        catalog.domain_index.ensure_platform_fallbacks();
         catalog.validate()?;
         Ok(catalog)
     }

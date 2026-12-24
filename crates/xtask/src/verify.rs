@@ -109,7 +109,8 @@ pub fn install_assets(sh: &Shell) -> Result<()> {
     println!("==> Checking embedded dashboard");
     check_host("locald.localhost", "/")?;
 
-    println!("==> Checking embedded docs");
+    println!("==> Checking embedded docs (canonical + fallback)");
+    check_host("docs.locald.localhost", "/")?;
     check_host("docs.localhost", "/")?;
 
     println!("==> Shutting down daemon");

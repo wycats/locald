@@ -1236,9 +1236,10 @@ pub(super) fn expected_hosts(service_domains: &[&str]) -> Vec<String> {
         .map(|domain| (*domain).to_owned())
         .collect::<Vec<_>>();
     #[cfg(not(target_os = "macos"))]
-    let mut domains = vec!["dev.docs.local".to_owned(), "docs.local".to_owned()];
-    #[cfg(not(target_os = "macos"))]
-    domains.extend(service_domains.iter().map(|domain| (*domain).to_owned()));
+    let mut domains = service_domains
+        .iter()
+        .map(|domain| (*domain).to_owned())
+        .collect::<Vec<_>>();
     domains.sort();
     domains.dedup();
     domains

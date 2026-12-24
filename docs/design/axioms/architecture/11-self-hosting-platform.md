@@ -16,7 +16,7 @@ A traditional process manager (like `systemd` or `supervisord`) is a "silent" ut
     - Always available.
     - Served directly by the daemon (embedded assets).
 
-2.  **The Documentation** (`docs.localhost`):
+2.  **The Documentation** (`docs.locald.localhost`, with `docs.localhost` kept as an unclaimed fallback):
     - The manual for the platform.
     - Always available (offline-first).
     - Served directly by the daemon.
