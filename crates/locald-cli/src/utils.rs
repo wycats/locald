@@ -2,8 +2,9 @@ use crate::error::{CliError, CliResult};
 use crate::style;
 use anyhow::Context;
 use crossterm::style::Stylize;
+use locald_core::IpcRequest;
 #[cfg(target_os = "macos")]
-use locald_core::{IpcRequest, IpcResponse};
+use locald_core::IpcResponse;
 
 pub fn trusted_launch_path() -> CliResult<String> {
     match std::env::var("PATH") {
