@@ -31,10 +31,33 @@ pub fn collect_report(verbose: bool) -> Result<DoctorReport> {
     {
         return Ok(sandbox_report());
     }
-    collect_report_for(ReportCaller::User, verbose)
+    collect_report_with_options(ReportCaller::User, verbose, true)
 }
 
-pub(super) fn collect_report_for(caller: ReportCaller, _verbose: bool) -> Result<DoctorReport> {
+/// Collect the macOS CLI preflight report.
+///
+/// When `daemon_running` is true, the daemon has already passed full
+/// installation preflight (including Root CA trust) via `run_with_preflight`,
+/// so CLI preflight skips only the `/usr/bin/security`-spawning
+/// `macos.ca.trust` probe while still enforcing all local companion-binary,
+/// `LaunchAgent`, CA-material, and XPC helper-authorization checks.
+pub(crate) fn collect_preflight_report(daemon_running: bool) -> Result<DoctorReport> {
+    if locald_core::storage::is_sandbox_active() || crate::global_config::load().server.is_sandbox()
+    {
+        return Ok(sandbox_report());
+    }
+    collect_report_with_options(ReportCaller::User, false, !daemon_running)
+}
+
+pub(super) fn collect_report_for(caller: ReportCaller, verbose: bool) -> Result<DoctorReport> {
+    collect_report_with_options(caller, verbose, true)
+}
+
+fn collect_report_with_options(
+    caller: ReportCaller,
+    _verbose: bool,
+    probe_ca_trust: bool,
+) -> Result<DoctorReport> {
     let current_executable = std::env::current_exe()
         .context("could not resolve current locald executable")?
         .canonicalize()
@@ -110,23 +133,27 @@ pub(super) fn collect_report_for(caller: ReportCaller, _verbose: bool) -> Result
                     },
                 ),
             );
-            push_check(
-                &mut problems,
-                "macos.ca.trust",
-                "Root CA is trusted by the macOS system trust store",
-                owner_result.as_ref().map_or_else(
-                    |error| Err(anyhow::anyhow!("setup owner unavailable: {error}")),
-                    |owner| match locald_utils::macos_trust::probe(
-                        &paths.certs.join("rootCA.pem"),
-                        Some((owner.uid, owner.gid)),
-                    )? {
-                        locald_utils::macos_trust::TrustReadiness::Ready => Ok(()),
-                        state => Err(anyhow::anyhow!(
-                            "Root CA system trust is not ready: {state:?}"
-                        )),
-                    },
-                ),
-            );
+            if probe_ca_trust {
+                push_check(
+                    &mut problems,
+                    "macos.ca.trust",
+                    "Root CA is trusted by the macOS system trust store",
+                    owner_result.as_ref().map_or_else(
+                        |error| Err(anyhow::anyhow!("setup owner unavailable: {error}")),
+                        |owner| match locald_utils::macos_trust::probe(
+                            &paths.certs.join("rootCA.pem"),
+                            Some((owner.uid, owner.gid)),
+                        )? {
+                            locald_utils::macos_trust::TrustReadiness::Ready => Ok(()),
+                            state => Err(anyhow::anyhow!(
+                                "Root CA system trust is not ready: {state:?}"
+                            )),
+                        },
+                    ),
+                );
+            } else {
+                problems.push(skipped_ca_trust_problem());
+            }
             push_check(
                 &mut problems,
                 "macos.agent.binary",
@@ -505,6 +532,22 @@ pub(super) fn validate_helper_plist(path: &Path) -> Result<()> {
     let expected = helper::render_launch_daemon_plist();
     validate_file(path, expected.as_bytes(), Some((0, 0)), 0o644)
         .context("helper plist does not publish the exact expected service")
+}
+
+pub(super) fn skipped_ca_trust_problem() -> Problem {
+    Problem {
+        id: "macos.ca.trust".to_string(),
+        severity: Severity::Critical,
+        status: Status::Skip,
+        summary: "Root CA is trusted by the macOS system trust store".to_string(),
+        details: Some(
+            "Skipped during steady-state CLI preflight while daemon is running; run `locald doctor` for a full trust-store probe."
+                .to_string(),
+        ),
+        remediation: vec![],
+        evidence: vec![],
+        fix: None,
+    }
 }
 
 pub(super) fn push_check(problems: &mut Vec<Problem>, id: &str, summary: &str, result: Result<()>) {

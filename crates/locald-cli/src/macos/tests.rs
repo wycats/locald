@@ -18,8 +18,8 @@ use super::quiesce::{
     quiesce_runtime_transactionally, stop_user_daemon_at,
 };
 use super::report::{
-    push_check, report_from_problems, sandbox_report, validate_launch_agent,
-    validate_publisher_installation_record,
+    push_check, report_from_problems, sandbox_report, skipped_ca_trust_problem,
+    validate_launch_agent, validate_publisher_installation_record,
 };
 use super::setup::{
     RuntimeQuiescence, SetupPlatform, install_publisher_record, render_launch_agent_plist,
@@ -559,6 +559,50 @@ fn teardown_rejects_a_non_socket_occupant_and_preserves_the_installation_record(
     assert!(format!("{error:#}").contains("not an owner-controlled Unix socket"));
     assert_eq!(std::fs::read(&socket).unwrap(), b"not a socket");
     assert_publisher_installation_record_is_intact(&paths);
+}
+
+#[test]
+fn steady_state_preflight_skipping_ca_trust_still_fails_closed_on_binary_mismatch() {
+    let mut healthy_problems = Vec::new();
+    push_check(
+        &mut healthy_problems,
+        "macos.agent.binary",
+        "Embedded menu bar agent is installed with exact integrity",
+        Ok(()),
+    );
+    push_check(
+        &mut healthy_problems,
+        "macos.helper.binary",
+        "Privileged helper binary has exact integrity",
+        Ok(()),
+    );
+    healthy_problems.push(skipped_ca_trust_problem());
+    let healthy_report = report_from_problems(healthy_problems);
+    assert!(!healthy_report.has_critical_failures());
+    assert!(healthy_report.fixes.is_empty());
+    assert_eq!(
+        healthy_report
+            .problems
+            .iter()
+            .find(|p| p.id == "macos.ca.trust")
+            .unwrap()
+            .status,
+        Status::Skip
+    );
+
+    let mut mismatched_problems = Vec::new();
+    push_check(
+        &mut mismatched_problems,
+        "macos.helper.binary",
+        "Privileged helper binary has exact integrity",
+        Err(anyhow::anyhow!(
+            "/Library/PrivilegedHelperTools/com.locald.helper does not match the embedded component"
+        )),
+    );
+    mismatched_problems.push(skipped_ca_trust_problem());
+    let mismatched_report = report_from_problems(mismatched_problems);
+    assert!(mismatched_report.has_critical_failures());
+    assert_eq!(mismatched_report.fixes.len(), 1);
 }
 
 #[test]

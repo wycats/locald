@@ -36,7 +36,7 @@ On macOS, `locald` does not use a setuid shim. Instead, it combines a root `Laun
 
 ### Menu Bar Agent (`locald-agent.app`)
 
-`crates/locald-agent/src/main.rs` runs as a macOS accessory (`NSApplicationActivationPolicy::Accessory`, no Dock icon). It polls the daemon, helper reachability, port 80, and CA trust on a background thread, launches the pinned `LOCALD_DAEMON_PATH` when needed, and exposes status, dashboard access, managed-service restart, and a **Run Setup...** action when health checks fail.
+`crates/locald-agent/src/main.rs` runs as a macOS accessory (`NSApplicationActivationPolicy::Accessory`, no Dock icon). It polls the daemon (`GetDaemonIdentity` + `Status`), helper reachability, port 80, and CA trust every 3 seconds on a background thread, launches the pinned `LOCALD_DAEMON_PATH` when needed, and exposes status, dashboard access, managed-service restart, and a **Run Setup...** action when health checks fail. To avoid spawning `/usr/bin/security` and writing temporary PEM files on every 3-second tick, the poll loop caches `is_ca_trusted()` results for **5 minutes** when trusted and **15 seconds** when untrusted, invalidating immediately whenever `rootCA.pem` or `rootCA-key.pem` changes length/mtime (via `symlink_metadata`) or the running daemon PID changes (cold start or restart).
 
 ### Transactional `locald selfupgrade` (`UpgradePlatform`)
 

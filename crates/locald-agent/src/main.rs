@@ -274,6 +274,8 @@ mod macos {
     fn spawn_poll_thread(update_tx: mpsc::Sender<PollUpdate>) {
         thread::spawn(move || {
             let mut last_start_attempt: Option<std::time::Instant> = None;
+            let mut ca_trust_cache = CaTrustCache::new();
+            let mut last_daemon_pid: Option<u32> = None;
             // The launch itself is owned by its supervisor, not by this
             // handle: any same-user Stop reaches it whether or not the agent
             // is still running. The handle only reports how that ended.
@@ -296,7 +298,7 @@ mod macos {
                         )),
                     }
                 }
-                let mut daemon = poll_daemon_status();
+                let (mut daemon, daemon_pid) = poll_daemon_status();
                 if daemon == DaemonStatus::NotRunning && launch.is_some() {
                     daemon = DaemonStatus::Starting("launching process".into());
                 }
@@ -310,7 +312,10 @@ mod macos {
                     }
                 }
 
-                let health = poll_health();
+                let daemon_started_or_restarted =
+                    daemon_pid_changed(&mut last_daemon_pid, daemon_pid);
+
+                let health = poll_health(&mut ca_trust_cache, daemon_started_or_restarted);
                 if update_tx.send(PollUpdate { daemon, health }).is_err() {
                     break;
                 }
@@ -320,25 +325,35 @@ mod macos {
         });
     }
 
-    fn poll_daemon_status() -> DaemonStatus {
-        if !matches!(send_request(&IpcRequest::Ping), Ok(IpcResponse::Pong)) {
-            return match locald_utils::daemon::observe(
-                &locald_core::storage::data_dir(),
-                nix::unistd::geteuid().as_raw(),
-            ) {
-                Ok(locald_utils::daemon::Observation::Absent) => DaemonStatus::NotRunning,
-                Ok(locald_utils::daemon::Observation::Present(status)) if !status.ready => {
-                    DaemonStatus::Starting(status.stage)
-                }
-                Ok(locald_utils::daemon::Observation::Present(status)) => {
-                    DaemonStatus::Unresponsive(status.stage)
-                }
-                Ok(locald_utils::daemon::Observation::Unresponsive(error)) => {
-                    DaemonStatus::Unresponsive(error)
-                }
-                Err(error) => DaemonStatus::Unresponsive(error.to_string()),
-            };
-        }
+    fn daemon_pid_changed(last_daemon_pid: &mut Option<u32>, current_pid: Option<u32>) -> bool {
+        let changed = current_pid.is_some() && current_pid != *last_daemon_pid;
+        *last_daemon_pid = current_pid;
+        changed
+    }
+
+    fn poll_daemon_status() -> (DaemonStatus, Option<u32>) {
+        let daemon_pid = match send_request(&IpcRequest::GetDaemonIdentity) {
+            Ok(IpcResponse::DaemonIdentity(identity)) => Some(identity.pid),
+            _ => {
+                let status = match locald_utils::daemon::observe(
+                    &locald_core::storage::data_dir(),
+                    nix::unistd::geteuid().as_raw(),
+                ) {
+                    Ok(locald_utils::daemon::Observation::Absent) => DaemonStatus::NotRunning,
+                    Ok(locald_utils::daemon::Observation::Present(status)) if !status.ready => {
+                        DaemonStatus::Starting(status.stage)
+                    }
+                    Ok(locald_utils::daemon::Observation::Present(status)) => {
+                        DaemonStatus::Unresponsive(status.stage)
+                    }
+                    Ok(locald_utils::daemon::Observation::Unresponsive(error)) => {
+                        DaemonStatus::Unresponsive(error)
+                    }
+                    Err(error) => DaemonStatus::Unresponsive(error.to_string()),
+                };
+                return (status, None);
+            }
+        };
 
         match send_request(&IpcRequest::Status) {
             Ok(IpcResponse::Status(services)) => {
@@ -357,25 +372,107 @@ mod macos {
                             && service.status == ServiceState::Running
                     })
                     .count();
-                DaemonStatus::Running {
-                    total,
-                    running,
-                    published,
-                }
+                (
+                    DaemonStatus::Running {
+                        total,
+                        running,
+                        published,
+                    },
+                    daemon_pid,
+                )
             }
-            _ => DaemonStatus::NotRunning,
+            _ => (DaemonStatus::NotRunning, None),
         }
     }
 
+    const CA_TRUST_VALID_TTL: Duration = Duration::from_secs(300);
+    const CA_TRUST_INVALID_TTL: Duration = Duration::from_secs(15);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FileFingerprint {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CaCertFingerprint {
+        cert: FileFingerprint,
+        key: FileFingerprint,
+    }
+
+    /// Caches `is_ca_trusted()` results so the 3-second poll loop does not spawn
+    /// `/usr/bin/security` and write temporary PEM files on every tick.
+    struct CaTrustCache {
+        cached: Option<(bool, std::time::Instant, Option<CaCertFingerprint>)>,
+    }
+
+    impl CaTrustCache {
+        const fn new() -> Self {
+            Self { cached: None }
+        }
+
+        fn check(
+            &mut self,
+            now: std::time::Instant,
+            fingerprint: Option<CaCertFingerprint>,
+            force_refresh: bool,
+            probe: impl FnOnce() -> bool,
+        ) -> bool {
+            if !force_refresh
+                && let Some((trusted, checked_at, cached_fp)) = self.cached
+                && cached_fp == fingerprint
+            {
+                let ttl = if trusted {
+                    CA_TRUST_VALID_TTL
+                } else {
+                    CA_TRUST_INVALID_TTL
+                };
+                if now.saturating_duration_since(checked_at) < ttl {
+                    return trusted;
+                }
+            }
+
+            let trusted = probe();
+            self.cached = Some((trusted, now, fingerprint));
+            trusted
+        }
+    }
+
+    fn file_fingerprint(path: &std::path::Path) -> Option<FileFingerprint> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(FileFingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    fn ca_cert_fingerprint_in_dir(certs_dir: &std::path::Path) -> Option<CaCertFingerprint> {
+        Some(CaCertFingerprint {
+            cert: file_fingerprint(&certs_dir.join("rootCA.pem"))?,
+            key: file_fingerprint(&certs_dir.join("rootCA-key.pem"))?,
+        })
+    }
+
+    fn current_ca_cert_fingerprint() -> Option<CaCertFingerprint> {
+        let certs_dir = locald_utils::cert::get_certs_dir().ok()?;
+        ca_cert_fingerprint_in_dir(&certs_dir)
+    }
+
     /// Check system health without root.
-    fn poll_health() -> HealthStatus {
+    fn poll_health(ca_trust_cache: &mut CaTrustCache, force_ca_refresh: bool) -> HealthStatus {
         let helper_installed =
             std::path::Path::new("/Library/PrivilegedHelperTools/com.locald.helper").exists();
         let port_80_reachable = check_port_reachable(80);
+        let ca_trusted = ca_trust_cache.check(
+            std::time::Instant::now(),
+            current_ca_cert_fingerprint(),
+            force_ca_refresh,
+            locald_utils::cert::is_ca_trusted,
+        );
         HealthStatus {
             helper_installed,
             port_80_reachable,
-            ca_trusted: locald_utils::cert::is_ca_trusted(),
+            ca_trusted,
         }
     }
 
@@ -589,6 +686,114 @@ mod macos {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ca_trust_cache_reuses_valid_result_until_ttl_or_invalidation() {
+            let mut cache = CaTrustCache::new();
+            let t0 = std::time::Instant::now();
+            let fp1 = Some(CaCertFingerprint {
+                cert: FileFingerprint {
+                    len: 639,
+                    modified: None,
+                },
+                key: FileFingerprint {
+                    len: 241,
+                    modified: None,
+                },
+            });
+            let fp2 = Some(CaCertFingerprint {
+                cert: FileFingerprint {
+                    len: 640,
+                    modified: None,
+                },
+                key: FileFingerprint {
+                    len: 241,
+                    modified: None,
+                },
+            });
+            let fp3 = Some(CaCertFingerprint {
+                cert: FileFingerprint {
+                    len: 640,
+                    modified: None,
+                },
+                key: FileFingerprint {
+                    len: 242,
+                    modified: None,
+                },
+            });
+            let mut calls = 0;
+
+            assert!(cache.check(t0, fp1, false, || {
+                calls += 1;
+                true
+            }));
+            assert_eq!(calls, 1);
+
+            // Within 5-minute valid TTL with unchanged fingerprint: cached.
+            assert!(cache.check(t0 + Duration::from_secs(30), fp1, false, || {
+                calls += 1;
+                false
+            }));
+            assert_eq!(calls, 1);
+
+            // Cert fingerprint change invalidates immediately.
+            assert!(!cache.check(t0 + Duration::from_secs(33), fp2, false, || {
+                calls += 1;
+                false
+            }));
+            assert_eq!(calls, 2);
+
+            // Untrusted result is cached for 15s, then re-probed.
+            assert!(!cache.check(t0 + Duration::from_secs(40), fp2, false, || {
+                calls += 1;
+                true
+            }));
+            assert_eq!(calls, 2);
+
+            assert!(cache.check(t0 + Duration::from_secs(49), fp2, false, || {
+                calls += 1;
+                true
+            }));
+            assert_eq!(calls, 3);
+
+            // Key fingerprint change invalidates immediately.
+            assert!(cache.check(t0 + Duration::from_secs(50), fp3, false, || {
+                calls += 1;
+                true
+            }));
+            assert_eq!(calls, 4);
+
+            // Forced refresh (e.g. daemon restarted with a new PID) bypasses TTL.
+            assert!(cache.check(t0 + Duration::from_secs(52), fp3, true, || {
+                calls += 1;
+                true
+            }));
+            assert_eq!(calls, 5);
+
+            // After 5-minute valid TTL expires, re-probes.
+            assert!(cache.check(
+                t0 + Duration::from_secs(52) + CA_TRUST_VALID_TTL,
+                fp3,
+                false,
+                || {
+                    calls += 1;
+                    true
+                }
+            ));
+            assert_eq!(calls, 6);
+        }
+
+        #[test]
+        fn daemon_pid_change_detects_cold_start_and_fast_restart() {
+            let mut last_pid = None;
+            assert!(!daemon_pid_changed(&mut last_pid, None));
+            assert!(daemon_pid_changed(&mut last_pid, Some(100)));
+            assert!(!daemon_pid_changed(&mut last_pid, Some(100)));
+            // Fast restart within one poll interval changes PID without observing None.
+            assert!(daemon_pid_changed(&mut last_pid, Some(200)));
+            assert!(!daemon_pid_changed(&mut last_pid, None));
+            assert!(daemon_pid_changed(&mut last_pid, Some(200)));
+        }
 
         #[test]
         fn health_all_good() {
