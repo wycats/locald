@@ -376,17 +376,15 @@ impl ProcessManager {
                                             readiness_probe_budget,
                                         )
                                         .await;
-                                    if probe_succeeded {
-                                        self.publish_successful_readiness_probe(
-                                            &full_name,
-                                            instance_id,
-                                            &controller,
-                                            &requirement,
-                                        )
-                                        .await
-                                    } else {
-                                        false
-                                    }
+                                    probe_succeeded
+                                        && self
+                                            .publish_successful_readiness_probe(
+                                                &full_name,
+                                                instance_id,
+                                                &controller,
+                                                &requirement,
+                                            )
+                                            .await
                                 }
                                 (ServiceState::Running, HealthStatus::Starting, _) => true,
                                 (

@@ -492,17 +492,14 @@ impl ProcessRuntime {
                 .context("recorded process changed identity while stale cleanup was in flight")?;
         }
 
-        let group_exists = if Self::can_signal_verified_group(process) {
-            Self::pid_or_group_alive(
+        let group_exists = Self::can_signal_verified_group(process)
+            && Self::pid_or_group_alive(
                 -process.identity.process_group_id,
                 &format!(
                     "verified stale process group {}",
                     process.identity.process_group_id
                 ),
-            )?
-        } else {
-            false
-        };
+            )?;
         let process_exists = Self::pid_or_group_alive(
             process.pid,
             &format!("verified stale process {}", process.pid),
