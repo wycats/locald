@@ -29,7 +29,7 @@ Managed services that require an endpoint receive a port from `PortAllocator` (`
 
 - **Default naming**: Projects default to `<name>.localhost`; Git worktrees receive persistent `<slug>.on.<project-domain>` identities.
 - **Patterns and precedence**: Claims are either exact hostnames or single-label wildcards (`*.suffix`, matching exactly one leading label). Exact claims always win over wildcards; among matching wildcards, the longest suffix wins.
-- **Platform fallbacks**: `locald.localhost`, `localhost`, `docs.localhost`, `docs.local`, and debug/opt-in dev UI hosts (`dev.locald.localhost`, `dev.docs.localhost`, `dev.docs.local`) are built-in platform targets. Project services override platform fallbacks so `locald` can develop its own dashboard and docs through the normal workflow. Historical `locald.local` / `dev.locald.local` entries are stripped on catalog load.
+- **Platform fallbacks**: `locald.localhost`, `localhost`, `docs.locald.localhost` (canonical embedded docs), `docs.localhost` (unclaimed fallback), and debug/opt-in dev UI hosts (`dev.locald.localhost`, `dev.docs.locald.localhost`, `dev.docs.localhost`) are built-in platform targets. Project services override platform fallbacks so `locald` can develop its own dashboard and docs through the normal workflow. Historical `.local` platform entries (`locald.local`, `dev.locald.local`, `docs.local`, `dev.docs.local`) are stripped on catalog load, and missing built-in platform fallbacks are backfilled before catalog validation.
 
 ## 4. Reverse Proxy (`ProxyManager`)
 
@@ -56,7 +56,7 @@ Auto-syncing `/etc/hosts` is a core reliability invariant: `locald` keeps the `#
 - **Serialized complete-set publication**: `CatalogPublicationStore::sync_hosts` serializes every complete-set write alongside the catalog journal so an older configuration generation can never overwrite a newer one.
 - **Platform behavior**:
   - **macOS**: `DomainIndex::macos_hosts_domain_names()` omits `localhost` and all `*.localhost` names (which macOS resolves natively) and publishes only custom non-`.localhost` service claims through `locald-helper` (`sync_hosts`).
-  - **Linux**: `DomainIndex::hosts_domain_names()` publishes exact service claims and `.local` platform claims through `locald-shim admin sync-hosts`.
+  - **Linux**: `DomainIndex::hosts_domain_names()` publishes exact service claims through `locald-shim admin sync-hosts` (built-in platform fallbacks use `.localhost`, and retired `.local` platform aliases are stripped on catalog load).
   - **Sandbox mode**: Uses `SandboxHostSetWriter` (no-op; never touches `/etc/hosts`).
 
 ## 6. TLS and SNI Authorization

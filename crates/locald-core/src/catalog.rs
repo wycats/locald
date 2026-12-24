@@ -361,6 +361,16 @@ impl ProjectCatalog {
         }
     }
 
+    /// Strip retired `.local` platform fallback claims and backfill newly added
+    /// built-in platform fallbacks on a deserialized catalog image without
+    /// altering user service claims. Returns the retired platform domain names
+    /// that were removed.
+    pub fn normalize_platform_domains(&mut self) -> Vec<crate::DomainName> {
+        let removed = self.domain_index.strip_retired_platform_domains_returning();
+        self.domain_index.ensure_platform_fallbacks();
+        removed
+    }
+
     fn deserialize_current(value: Value, path: &Path) -> Result<Self, CatalogError> {
         let mut catalog: Self =
             serde_json::from_value(value).map_err(|source| CatalogError::InvalidData {
@@ -368,7 +378,7 @@ impl ProjectCatalog {
                 reason: source.to_string(),
             })?;
         catalog.storage_path = path.to_path_buf();
-        catalog.domain_index.strip_retired_platform_domains();
+        let _ = catalog.normalize_platform_domains();
         catalog.validate()?;
         Ok(catalog)
     }

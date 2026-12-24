@@ -35,9 +35,18 @@ mod tests {
         let domains = SharedDomainIndex::default();
 
         assert_eq!(
+            owned_server_name(&domains, "DOCS.LOCALD.LOCALHOST."),
+            Some("docs.locald.localhost".to_owned())
+        );
+        assert_eq!(
             owned_server_name(&domains, "DOCS.LOCALHOST."),
             Some("docs.localhost".to_owned())
         );
+        assert_eq!(
+            owned_server_name(&domains, "dev.docs.locald.localhost"),
+            Some("dev.docs.locald.localhost".to_owned())
+        );
+        assert!(owned_server_name(&domains, "docs.local").is_none());
         assert!(owned_server_name(&domains, "telemetry.vercel.com").is_none());
         assert!(owned_server_name(&domains, "*.localhost").is_none());
         assert!(owned_server_name(&domains, "127.0.0.1").is_none());

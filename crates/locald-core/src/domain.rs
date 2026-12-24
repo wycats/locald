@@ -435,20 +435,22 @@ impl Default for DomainIndex {
 const PLATFORM_DOMAINS: &[(&str, PlatformDomain)] = &[
     ("localhost", PlatformDomain::Dashboard),
     ("locald.localhost", PlatformDomain::Dashboard),
+    ("docs.locald.localhost", PlatformDomain::Docs),
     ("docs.localhost", PlatformDomain::Docs),
-    ("docs.local", PlatformDomain::Docs),
     ("dev.locald.localhost", PlatformDomain::DashboardDev),
+    ("dev.docs.locald.localhost", PlatformDomain::DocsDev),
     ("dev.docs.localhost", PlatformDomain::DocsDev),
-    ("dev.docs.local", PlatformDomain::DocsDev),
 ];
 
 /// Retired platform `.local` aliases that may still appear in existing
-/// `catalog.json` files written before PR #221. They are stripped on catalog
-/// load so upgrading never fails validation while keeping them out of active
-/// routing and `/etc/hosts`.
+/// `catalog.json` files written before PR #221 or before `docs.locald.localhost`
+/// became canonical. They are stripped on catalog load so upgrading never fails
+/// validation while keeping them out of active routing and `/etc/hosts`.
 const RETIRED_PLATFORM_DOMAINS: &[(&str, PlatformDomain)] = &[
     ("locald.local", PlatformDomain::Dashboard),
     ("dev.locald.local", PlatformDomain::DashboardDev),
+    ("docs.local", PlatformDomain::Docs),
+    ("dev.docs.local", PlatformDomain::DocsDev),
 ];
 
 impl DomainIndex {
@@ -708,6 +710,13 @@ impl DomainIndex {
         Ok(replacement)
     }
 
+    /// Backfill any missing built-in platform fallback claims (for example,
+    /// newly added platform domains when loading a pre-upgrade `catalog.json`)
+    /// without overriding existing user service claims.
+    pub fn ensure_platform_fallbacks(&mut self) {
+        self.restore_platform_fallbacks();
+    }
+
     fn restore_platform_fallbacks(&mut self) {
         for (name, surface) in PLATFORM_DOMAINS {
             self.claims
@@ -717,18 +726,25 @@ impl DomainIndex {
     }
 
     /// Remove retired `.local` platform fallback claims left in pre-upgrade
-    /// `catalog.json` files without disturbing any user service claim.
-    pub fn strip_retired_platform_domains(&mut self) -> bool {
-        let mut removed = false;
+    /// `catalog.json` files without disturbing any user service claim,
+    /// returning the exact retired platform domain names that were removed.
+    pub fn strip_retired_platform_domains_returning(&mut self) -> Vec<DomainName> {
+        let mut removed = Vec::new();
         for (name, surface) in RETIRED_PLATFORM_DOMAINS {
             let domain = DomainName((*name).to_owned());
             let expected = DomainTarget::Platform { surface: *surface };
             if self.claims.get(&domain) == Some(&expected) {
                 self.claims.remove(&domain);
-                removed = true;
+                removed.push(domain);
             }
         }
         removed
+    }
+
+    /// Remove retired `.local` platform fallback claims left in pre-upgrade
+    /// `catalog.json` files without disturbing any user service claim.
+    pub fn strip_retired_platform_domains(&mut self) -> bool {
+        !self.strip_retired_platform_domains_returning().is_empty()
     }
 
     /// Check platform fallbacks, owners, and canonical service origins.
@@ -1083,20 +1099,19 @@ mod tests {
         let index = DomainIndex::default();
 
         assert_eq!(
+            index.resolve("DOCS.LOCALD.LOCALHOST."),
+            Some(&DomainTarget::Platform {
+                surface: PlatformDomain::Docs
+            })
+        );
+        assert_eq!(
             index.resolve("DOCS.LOCALHOST."),
             Some(&DomainTarget::Platform {
                 surface: PlatformDomain::Docs
             })
         );
         assert!(index.validate().is_ok());
-        assert_eq!(
-            index
-                .hosts_domain_names()
-                .into_iter()
-                .map(|domain| domain.to_string())
-                .collect::<Vec<_>>(),
-            ["dev.docs.local", "docs.local",]
-        );
+        assert!(index.hosts_domain_names().is_empty());
     }
 
     #[test]
@@ -1118,7 +1133,7 @@ mod tests {
                 .into_iter()
                 .map(|domain| domain.to_string())
                 .collect::<Vec<_>>(),
-            ["app.localhost", "dev.docs.local", "docs.local",]
+            ["app.localhost", "docs.local",]
         );
     }
 
@@ -1550,18 +1565,17 @@ mod tests {
     #[test]
     fn strip_retired_platform_domains_removes_legacy_local_aliases_and_validates() {
         let mut index = DomainIndex::default();
-        index.claims.insert(
-            DomainName("locald.local".to_owned()),
-            DomainTarget::Platform {
-                surface: PlatformDomain::Dashboard,
-            },
-        );
-        index.claims.insert(
-            DomainName("dev.locald.local".to_owned()),
-            DomainTarget::Platform {
-                surface: PlatformDomain::DashboardDev,
-            },
-        );
+        for (domain, surface) in [
+            ("locald.local", PlatformDomain::Dashboard),
+            ("dev.locald.local", PlatformDomain::DashboardDev),
+            ("docs.local", PlatformDomain::Docs),
+            ("dev.docs.local", PlatformDomain::DocsDev),
+        ] {
+            index.claims.insert(
+                DomainName(domain.to_owned()),
+                DomainTarget::Platform { surface },
+            );
+        }
         assert!(matches!(
             index.validate(),
             Err(DomainError::UnexpectedPlatformDomain { .. })
@@ -1574,6 +1588,10 @@ mod tests {
             .expect("index validates after stripping retired platform .local aliases");
         assert!(index.resolve("locald.local").is_none());
         assert!(index.resolve("dev.locald.local").is_none());
+        assert!(index.resolve("docs.local").is_none());
+        assert!(index.resolve("dev.docs.local").is_none());
         assert!(index.resolve("locald.localhost").is_some());
+        assert!(index.resolve("docs.locald.localhost").is_some());
+        assert!(index.resolve("docs.localhost").is_some());
     }
 }

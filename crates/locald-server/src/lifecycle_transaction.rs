@@ -180,6 +180,8 @@ impl LifecycleTransaction {
         if let Some(catalog) = &mut self.catalog {
             let storage_path = catalog.storage_path.clone();
             catalog.normalize_storage_path(&storage_path);
+            let _ = catalog.base.normalize_platform_domains();
+            let _ = catalog.target.normalize_platform_domains();
         }
     }
 
@@ -950,6 +952,59 @@ mod tests {
                 .expect_err("unsupported journal must block"),
             LifecycleJournalError::UnsupportedVersion { found: 999, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn pre_upgrade_lifecycle_journal_images_backfill_platform_domains_and_strip_retired_aliases()
+     {
+        let fixture = Fixture::new();
+        let transaction = fixture.transaction();
+        let mut value =
+            serde_json::to_value(&transaction).expect("serialize lifecycle transaction");
+        for image_name in ["base", "target"] {
+            let claims = value["catalog"][image_name]["domain_index"]["claims"]
+                .as_object_mut()
+                .expect("claims object");
+            claims.remove("docs.locald.localhost");
+            claims.remove("dev.docs.locald.localhost");
+            claims.insert(
+                "docs.local".to_owned(),
+                serde_json::json!({ "kind": "platform", "surface": "docs" }),
+            );
+            claims.insert(
+                "dev.docs.local".to_owned(),
+                serde_json::json!({ "kind": "platform", "surface": "docs_dev" }),
+            );
+        }
+        tokio::fs::write(
+            fixture.journal.journal_path(),
+            serde_json::to_vec_pretty(&value).expect("encode pre-upgrade lifecycle journal"),
+        )
+        .await
+        .expect("write pre-upgrade lifecycle journal");
+
+        let loaded = fixture
+            .journal
+            .load()
+            .await
+            .expect("pre-upgrade lifecycle journal should normalize cleanly")
+            .expect("lifecycle journal exists");
+        let catalog = loaded.catalog().expect("embedded catalog images");
+        assert!(
+            catalog
+                .base()
+                .domain_index()
+                .resolve("docs.locald.localhost")
+                .is_some()
+        );
+        assert!(
+            catalog
+                .target()
+                .domain_index()
+                .resolve("docs.local")
+                .is_none()
+        );
+        assert_eq!(loaded, transaction);
     }
 
     #[tokio::test]

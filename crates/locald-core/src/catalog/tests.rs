@@ -1094,6 +1094,88 @@ async fn malformed_existing_catalog_blocks_without_reimport_or_rewrite() {
 }
 
 #[tokio::test]
+async fn load_backfills_new_platform_domains_and_strips_retired_docs_local_aliases() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths();
+    let project = fixture.project("user-docs-site");
+    let mut catalog = ProjectCatalog::load_from_paths(paths.clone())
+        .await
+        .expect("initialize catalog");
+    let discovery = ProjectCatalog::discover(project.clone())
+        .await
+        .expect("discover project");
+    let instance_id = catalog
+        .register_project_and_save(discovery, Some("docs".to_owned()))
+        .await
+        .expect("register project");
+    catalog
+        .replace_domain_claims(
+            instance_id,
+            [DomainClaim::service(
+                "docs.localhost".parse().expect("valid domain"),
+                instance_id,
+                "docs:web".to_owned(),
+            )],
+        )
+        .expect("claim docs.localhost");
+    catalog.save().await.expect("save catalog");
+
+    // Simulate a pre-upgrade v0.1.1 catalog.json that predates
+    // `docs.locald.localhost` / `dev.docs.locald.localhost` and still
+    // contains retired `.local` platform claims.
+    let mut raw: serde_json::Value = serde_json::from_slice(
+        &tokio::fs::read(&paths.catalog)
+            .await
+            .expect("read saved catalog"),
+    )
+    .expect("parse catalog json");
+    let claims = raw["domain_index"]["claims"]
+        .as_object_mut()
+        .expect("claims object");
+    claims.remove("docs.locald.localhost");
+    claims.remove("dev.docs.locald.localhost");
+    claims.insert(
+        "docs.local".to_owned(),
+        serde_json::json!({ "kind": "platform", "surface": "docs" }),
+    );
+    claims.insert(
+        "dev.docs.local".to_owned(),
+        serde_json::json!({ "kind": "platform", "surface": "docs_dev" }),
+    );
+    tokio::fs::write(
+        &paths.catalog,
+        serde_json::to_vec_pretty(&raw).expect("serialize pre-upgrade catalog"),
+    )
+    .await
+    .expect("write pre-upgrade catalog");
+
+    let reloaded = ProjectCatalog::load_from_paths(paths)
+        .await
+        .expect("pre-upgrade catalog must backfill new platform domains cleanly");
+    assert_eq!(
+        reloaded.domain_index.resolve("docs.locald.localhost"),
+        Some(&DomainTarget::Platform {
+            surface: crate::PlatformDomain::Docs
+        })
+    );
+    assert_eq!(
+        reloaded.domain_index.resolve("dev.docs.locald.localhost"),
+        Some(&DomainTarget::Platform {
+            surface: crate::PlatformDomain::DocsDev
+        })
+    );
+    assert!(reloaded.domain_index.resolve("docs.local").is_none());
+    assert!(reloaded.domain_index.resolve("dev.docs.local").is_none());
+    assert!(matches!(
+        reloaded.domain_index.resolve("docs.localhost"),
+        Some(DomainTarget::Service {
+            project_instance_id,
+            ..
+        }) if *project_instance_id == instance_id
+    ));
+}
+
+#[tokio::test]
 async fn unsupported_catalog_version_is_not_replaced() {
     let fixture = Fixture::new();
     let paths = fixture.paths();
