@@ -10,18 +10,18 @@
 
 ## Current Epic
 
-**`v0.2.0` Release Readiness & Post-`0.2.0` Nightly Channel**
+**`v0.2.1` Public Docs, Positioning & Vercel Hosted Docs** *(following shipped [`v0.2.0`](https://github.com/wycats/locald/releases/tag/v0.2.0))*
 
-- Complete `v0.2.0` release verification (`install.sh`, signed/notarized macOS rehearsal, `locald selfupgrade`, stable embedded docs).
-- Target transition (post-`0.2.0`): promote [`ideas/nightly-release-channel.md`](ideas/nightly-release-channel.md) (`0→1→2`) to ship automated nightly binaries and `nightly.docs` driven by `features.toml`.
+- Complete the [`2026-12` Positioning & Messaging Dossier](../research/2026-12-positioning-and-messaging-dossier.md) review and redesign `locald-docs` for public OSS developers (removing placeholder landing copy, adding a polished monorepo/worktree/agent case study, and shipping one Starlight codebase for both embedded `https://docs.locald.localhost` and hosted Vercel docs).
 
 ## Next Epic
 
-**Linux Parity & `guest-sandbox` Composition**
+**Platform Parity (Linux → Windows/WSL2) & `guest-sandbox` Composition**
 
 - [`ideas/linux-lifecycle-parity.md`](ideas/linux-lifecycle-parity.md): Linux `admin teardown`, transactional `LinuxUpgradePlatform` `selfupgrade`, minimal non-container `locald-shim`, and standard-mode atomic `InstallationRecord` (unlocking RFC `0155` on Linux).
+- [`ideas/windows-and-wsl-support.md`](ideas/windows-and-wsl-support.md): native Windows vs. WSL2 + thin Windows host helper for CA trust and ports `80`/`443`, plus `windows-latest` CI.
 - [`ideas/guest-sandbox-composition.md`](ideas/guest-sandbox-composition.md): thin composition boundary with `guest-sandbox` over `locald-publisher-protocol` (`0155`) for isolated microVM/OCI workloads.
-- *(High-priority follow-on tracked in Stage 0: [`ideas/windows-and-wsl-support.md`](ideas/windows-and-wsl-support.md) and a WASM plugins distillation/cleanup/enhancement pass on Stage 3 RFCs `0038`/`0129` once current work lands.)*
+- *(Follow-on tracks: [`ideas/nightly-release-channel.md`](ideas/nightly-release-channel.md) for automated nightly binaries + `nightly.docs`, and a WASM plugins distillation/cleanup/enhancement pass on Stage 3 RFCs `0038`/`0129` once platform parity lands.)*
 
 ## Architecture Map
 
