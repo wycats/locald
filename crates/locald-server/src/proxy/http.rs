@@ -30,10 +30,34 @@ pub(super) fn strip_connection_headers(headers: &mut HeaderMap) {
     }
 }
 
+fn coalesce_cookie_headers(headers: &mut HeaderMap) {
+    // RFC 9113 §8.2.3 permits HTTP/2 senders to split Cookie fields across
+    // multiple header lines; HTTP/1.1 expects a single "; "-joined Cookie field.
+    let mut cookies = headers.get_all(header::COOKIE).iter();
+    let Some(first) = cookies.next() else {
+        return;
+    };
+    let Some(second) = cookies.next() else {
+        return;
+    };
+    let mut joined = Vec::new();
+    joined.extend_from_slice(first.as_bytes());
+    joined.extend_from_slice(b"; ");
+    joined.extend_from_slice(second.as_bytes());
+    for cookie in cookies {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(cookie.as_bytes());
+    }
+    if let Ok(value) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, value);
+    }
+}
+
 pub(super) fn prepare_upstream_request(req: &mut Request, uri: Uri) {
     if req.version() == Version::HTTP_2 {
         // TE: trailers describes the downstream hop.
         req.headers_mut().remove(header::TE);
+        coalesce_cookie_headers(req.headers_mut());
     }
     *req.version_mut() = Version::HTTP_11;
     *req.uri_mut() = uri;
@@ -126,6 +150,24 @@ mod tests {
         assert_eq!(req.version(), Version::HTTP_11);
         assert_eq!(req.headers()[header::HOST], "app.localhost:8443");
         assert!(!req.headers().contains_key(header::TE));
+    }
+
+    #[test]
+    fn http2_split_cookie_headers_are_coalesced_for_http11_upstreams() {
+        let mut req = Request::builder()
+            .version(Version::HTTP_2)
+            .uri("https://app.localhost/profile")
+            .header(header::COOKIE, "session=abc")
+            .header(header::COOKIE, "theme=dark")
+            .header(header::COOKIE, "tz=utc")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        prepare_upstream_request(&mut req, Uri::from_static("http://localhost:3000/profile"));
+        let cookies: Vec<_> = req.headers().get_all(header::COOKIE).iter().collect();
+        assert_eq!(
+            cookies,
+            vec![&HeaderValue::from_static("session=abc; theme=dark; tz=utc")]
+        );
     }
 
     #[test]

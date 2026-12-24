@@ -212,9 +212,11 @@ struct AppState {
 }
 
 pub(super) fn is_websocket_upgrade(req: &Request) -> bool {
-    req.headers()
-        .get(hyper::header::UPGRADE)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    req.version() == Version::HTTP_11
+        && req
+            .headers()
+            .get(hyper::header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
 }
 
 async fn handle_websocket_upgrade(state: AppState, mut req: Request, backend_uri: Uri) -> Response {
@@ -545,6 +547,23 @@ fn dev_ui_port(var: &str, default: u16) -> u16 {
 #[cfg(test)]
 mod responsive_backend_tests {
     use super::*;
+
+    #[test]
+    fn websocket_upgrade_requires_http11() {
+        let h1 = Request::builder()
+            .version(Version::HTTP_11)
+            .header(hyper::header::UPGRADE, "websocket")
+            .body(Body::empty())
+            .unwrap();
+        assert!(is_websocket_upgrade(&h1));
+
+        let h2 = Request::builder()
+            .version(Version::HTTP_2)
+            .header(hyper::header::UPGRADE, "websocket")
+            .body(Body::empty())
+            .unwrap();
+        assert!(!is_websocket_upgrade(&h2));
+    }
 
     #[test]
     fn replacement_controller_does_not_inherit_responsiveness() {

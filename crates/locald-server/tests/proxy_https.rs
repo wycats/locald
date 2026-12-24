@@ -16,11 +16,12 @@ use http_body_util::BodyExt;
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use locald_core::{
+    catalog::ProjectCatalog,
     ipc::{PublicationState, PublicationStatus},
     resolver::{DomainResolution, PublishedRoute, ServiceResolver},
     state::ServiceState,
 };
-use locald_server::proxy::ProxyManager;
+use locald_server::{api, manager::ProcessManager, proxy::ProxyManager, state::StateManager};
 use locald_utils::cert::CertManager;
 use rustls::{
     ClientConfig, RootCertStore,
@@ -28,7 +29,7 @@ use rustls::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{Mutex, watch},
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -36,6 +37,7 @@ use tokio_tungstenite::{client_async, tungstenite::Message};
 
 const MANAGED: &str = "app.localhost";
 const PUBLISHED: &str = "published.localhost";
+const DASHBOARD: &str = "locald.localhost";
 const DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -89,6 +91,10 @@ struct Proxy {
 
 impl Proxy {
     async fn start(backend: Router) -> Result<Self> {
+        Self::start_with_api(backend, Router::new()).await
+    }
+
+    async fn start_with_api(backend: Router, api_router: Router) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         tokio::spawn(async move { axum::serve(listener, backend).await });
@@ -96,7 +102,7 @@ impl Proxy {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let sandbox = tempfile::tempdir()?;
         let certs = CertManager::new_in_dir(sandbox.path(), |name| {
-            matches!(name, MANAGED | PUBLISHED).then(|| name.to_owned())
+            matches!(name, MANAGED | PUBLISHED | DASHBOARD).then(|| name.to_owned())
         })
         .await?;
         let mut roots = RootCertStore::empty();
@@ -107,7 +113,7 @@ impl Proxy {
             port,
             lease: watch::Sender::new(false),
         });
-        let proxy = ProxyManager::new(routes, Router::new(), Some(Arc::new(certs)));
+        let proxy = ProxyManager::new(routes, api_router, Some(Arc::new(certs)));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let listener = listener.into_std()?;
@@ -280,4 +286,93 @@ async fn http11_alpn_fallback_tunnels_websocket_frames() -> Result<()> {
         .await??;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_coalesces_split_cookie_headers_for_http11_upstreams() -> Result<()> {
+    let backend = Router::new().route(
+        "/cookies",
+        get(|req: Request| async move {
+            let cookies: Vec<&str> = req
+                .headers()
+                .get_all("cookie")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            format!("{}|{}", cookies.len(), cookies.join("||"))
+        }),
+    );
+    let proxy = Proxy::start(backend).await?;
+    for host in [MANAGED, PUBLISHED] {
+        let mut client = proxy.h2(host).await?;
+        let request = Request::get(format!("https://{host}/cookies"))
+            .version(Version::HTTP_2)
+            .header("cookie", "session=abc")
+            .header("cookie", "theme=dark")
+            .body(Body::empty())?;
+        let response = timeout(DEADLINE, client.send_request(request)).await??;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await?.to_bytes();
+        assert_eq!(body, "1|session=abc; theme=dark", "{host}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_serves_dashboard_api_sse_and_enforces_same_origin_mutations() -> Result<()> {
+    let sandbox = tempfile::tempdir()?;
+    let state = Arc::new(StateManager::with_path(sandbox.path().join("state.json")));
+    let pm = ProcessManager::new_in_dir(
+        sandbox.path().join("notify.sock"),
+        state,
+        Arc::new(Mutex::new(ProjectCatalog::default())),
+        None,
+        sandbox.path().join("data"),
+    )?;
+    let proxy = Proxy::start_with_api(Router::new(), api::router(pm)).await?;
+    let mut client = proxy.h2(DASHBOARD).await?;
+
+    timeout(DEADLINE, async {
+        let sse_req = Request::get(format!("https://{DASHBOARD}/api/events"))
+            .version(Version::HTTP_2)
+            .body(Body::empty())?;
+        let sse_res = client.send_request(sse_req).await?;
+        assert_eq!(sse_res.status(), StatusCode::OK);
+        assert_eq!(sse_res.version(), Version::HTTP_2);
+        assert!(
+            sse_res.headers()["content-type"]
+                .to_str()?
+                .starts_with("text/event-stream")
+        );
+        let mut sse_body = sse_res.into_body();
+        let first_frame = sse_body
+            .frame()
+            .await
+            .context("SSE closed before initial frame")??;
+        let data = first_frame.data_ref().context("expected SSE data frame")?;
+        assert!(
+            std::str::from_utf8(data)?.contains(": connected"),
+            "unexpected initial SSE frame: {data:?}"
+        );
+
+        let same_origin_req =
+            Request::post(format!("https://{DASHBOARD}:443/api/services/stop-all"))
+                .version(Version::HTTP_2)
+                .header("origin", format!("https://{DASHBOARD}"))
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())?;
+        let same_origin_res = client.send_request(same_origin_req).await?;
+        assert_eq!(same_origin_res.status(), StatusCode::OK);
+
+        let cross_origin_req = Request::post(format!("https://{DASHBOARD}/api/services/stop-all"))
+            .version(Version::HTTP_2)
+            .header("origin", "https://evil.example")
+            .body(Body::empty())?;
+        let cross_origin_res = client.send_request(cross_origin_req).await?;
+        assert_eq!(cross_origin_res.status(), StatusCode::FORBIDDEN);
+
+        drop(sse_body);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
 }

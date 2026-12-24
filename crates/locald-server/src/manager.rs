@@ -381,6 +381,23 @@ impl ProcessManager {
         )
     }
 
+    #[doc(hidden)]
+    pub fn new_in_dir(
+        notify_socket_path: PathBuf,
+        state_manager: Arc<StateManager>,
+        registry: Arc<Mutex<Registry>>,
+        external_log_sender: Option<broadcast::Sender<LogEntry>>,
+        availability_data_dir: PathBuf,
+    ) -> Result<Self> {
+        Self::new_with_availability_data_dir(
+            notify_socket_path,
+            state_manager,
+            registry,
+            external_log_sender,
+            availability_data_dir,
+        )
+    }
+
     fn new_with_availability_data_dir(
         notify_socket_path: PathBuf,
         state_manager: Arc<StateManager>,
