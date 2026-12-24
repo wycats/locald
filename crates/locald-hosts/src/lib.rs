@@ -53,12 +53,16 @@ impl HostSet {
     }
 
     /// Return whether the set contains no host names.
+    // `BTreeSet::is_empty` became `const fn` in newer toolchains than our MSRV.
+    #[allow(clippy::missing_const_for_fn)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// Return the number of host names in the set.
+    // `BTreeSet::len` became `const fn` in newer toolchains than our MSRV.
+    #[allow(clippy::missing_const_for_fn)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
