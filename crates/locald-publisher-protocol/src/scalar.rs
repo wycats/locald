@@ -389,8 +389,8 @@ impl SemanticOrigin {
         if authority.is_empty() || authority.contains(['/', '?', '#', '@', '\\', '\r', '\n']) {
             return Err(ScalarError::InvalidSemanticOrigin);
         }
-        let (host, port) = authority.rsplit_once(':').map_or_else(
-            || Ok::<_, ScalarError>((authority, 443_u16)),
+        let (host, port) = authority.rsplit_once(':').map_or(
+            Ok::<_, ScalarError>((authority, 443_u16)),
             |(host, port)| {
                 if host.is_empty()
                     || port.is_empty()

@@ -358,7 +358,7 @@ impl UpgradePlatform for MacosUpgradePlatform {
                 installed_exe.display()
             );
 
-            self.verify_ready(installed_exe, CURRENT_VERSION, preflight)
+            self.verify_ready(installed_exe, env!("LOCALD_BUILD_VERSION"), preflight)
                 .context("Restored binary did not recover healthy daemon state")?;
         }
 
@@ -1527,6 +1527,16 @@ mod tests {
             .expect("matching path and version must pass");
         verify_daemon_identity_matches(&matching, exe, "v0.2.0")
             .expect("leading v prefix must normalize cleanly");
+
+        let prerelease = locald_core::ipc::DaemonIdentity {
+            version: "0.2.0-nightly.dev".to_string(),
+            pid: 42,
+            executable: exe.to_path_buf(),
+        };
+        verify_daemon_identity_matches(&prerelease, exe, "0.2.0-nightly.dev")
+            .expect("channel-suffixed rollback build version must match");
+        verify_daemon_identity_matches(&prerelease, exe, "0.2.0")
+            .expect_err("channel suffix mismatch must fail readiness");
 
         let stale_version = locald_core::ipc::DaemonIdentity {
             version: "0.1.1".to_string(),

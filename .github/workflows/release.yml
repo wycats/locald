@@ -480,11 +480,13 @@ jobs:
             ```bash
             # macOS (Apple Silicon / Intel)
             tar -xzf locald-macos-aarch64.tar.gz
+            mkdir -p ~/.local/bin
             install -m 755 locald ~/.local/bin/locald
             sudo ~/.local/bin/locald admin setup
 
             # Linux
             tar -xzf locald-linux-x86_64.tar.gz
+            mkdir -p ~/.local/bin
             install -m 755 locald ~/.local/bin/locald
             sudo ~/.local/bin/locald admin setup
             ```
