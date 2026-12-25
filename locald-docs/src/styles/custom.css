@@ -1,3 +1,32 @@
+/* Global typographic polish: balanced headings, pretty prose wrapping,
+ * and intact short inline code snippets (tagged by rehype-inline-code-nowrap). */
+
+.hero h1,
+.sl-markdown-content :is(h1, h2, h3, h4),
+.card .title {
+  text-wrap: balance;
+}
+
+.hero .tagline,
+.sl-markdown-content :is(p, li, dd, td, blockquote, figcaption),
+.card .body,
+.platform-item,
+.screenshot-caption,
+.diagram-frame figcaption {
+  text-wrap: pretty;
+}
+
+:not(pre) > code.inline-code-nowrap {
+  white-space: nowrap;
+}
+
+@media (max-width: 32rem) {
+  :not(pre) > code.inline-code-nowrap {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 /* Docs-only helpers for embedding UI screenshots at a readable size. */
 
 .screenshot-wide {

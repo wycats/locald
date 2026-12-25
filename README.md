@@ -1,6 +1,8 @@
 # locald
 
-`locald` is a local development platform: it runs and orchestrates your project services (processes and containers), provides stable local domains + HTTPS, and exposes a dashboard for observability.
+`locald` treats the local machine as a development platform: a background daemon that supervises your project services (host processes, managed Postgres, static sites, and externally published endpoints), gives every checkout and Git worktree a stable `https://*.localhost` origin with HTTP/2, and serves an embedded dashboard at `https://locald.localhost`.
+
+Documentation: [`https://locald.wycats.dev`](https://locald.wycats.dev) (also embedded offline at `https://docs.locald.localhost`).
 
 ## Installation
 
@@ -86,9 +88,10 @@ CI-like full check (includes privileged setup + `locald-e2e`; requires sudo on L
 
 ## Privileged setup notes
 
-Privileged operations (HTTPS root trust, ports 80/443, and Linux namespaces/cgroups) use platform companions (`locald-shim` on Linux; `locald-agent.app` and `locald-helper` on macOS):
+Privileged operations (HTTPS root trust, ports 80/443, and `/etc/hosts` convergence) use narrow platform companions (`locald-agent.app` and `locald-helper` on macOS; `locald-shim` on Linux), while the `locald` daemon and your project services run unprivileged as your user:
 
 - Install/repair: `sudo ~/.local/bin/locald admin setup`
 - Diagnose readiness: `locald doctor`
+- Remove on macOS: `sudo ~/.local/bin/locald admin teardown`
 
 These companions are internal protocol surfaces; `locald` will instruct you when an installed companion needs updating.

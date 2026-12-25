@@ -1,23 +1,19 @@
 ---
 title: Backend Services
-description: Running APIs, workers, and background jobs with locald.
+description: Running APIs, background workers, health checks, and service wiring with locald.
 ---
 
-`locald` is designed to run your backend services in a production-like environment on your local machine. It manages ports, environment variables, and dependencies so you can focus on writing code.
+`locald` supervises your backend processes directly on the host, allocating ports, injecting environment variables, and ordering startup around real readiness checks.
 
-## The Golden Rule: Bind to `$PORT`
+## Bind to `$PORT`
 
-The most important requirement for any network service running in `locald` is that **it must listen on the port specified by the `PORT` environment variable**.
+Every HTTP service managed by `locald` receives a free loopback port in the `PORT` environment variable. Listening on `$PORT` allows multiple projects and Git worktrees to run simultaneously without port collisions.
 
-`locald` assigns a random, free port to your service at runtime. This prevents port conflicts (the "Port 3000 problem") and allows you to run multiple projects simultaneously.
-
-### Examples
-
-**Node.js (Express):**
+**Node.js (Express / HTTP):**
 
 ```javascript
-const port = process.env.PORT || 3000;
-app.listen(port, () => {
+const port = Number(process.env.PORT || 3000);
+app.listen(port, "127.0.0.1", () => {
   console.log(`Server running on port ${port}`);
 });
 ```
@@ -25,15 +21,13 @@ app.listen(port, () => {
 **Rust (Axum):**
 
 ```rust
-let port = std::env::var("PORT").unwrap_or("3000".to_string());
-let addr = format!("0.0.0.0:{}", port);
-let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
 ```
 
-**Python (FastAPI/Uvicorn):**
+**Python (FastAPI / Uvicorn):**
 
 ```toml
-# locald.toml
 [services.api]
 command = "uvicorn main:app --port $PORT"
 ```
@@ -45,105 +39,72 @@ port := os.Getenv("PORT")
 if port == "" {
     port = "8080"
 }
-http.ListenAndServe(":"+port, nil)
+http.ListenAndServe("127.0.0.1:"+port, nil)
 ```
 
-## Configuration & Environment
+## Environment and Service Interpolation
 
-Stop hardcoding secrets and config in your code. `locald` lets you inject environment variables directly into your service.
+Inject static environment variables and reference sibling services in `[services.<name>.env]`:
 
 ```toml
 [services.api]
-command = "./api"
-env = { RUST_LOG = "debug", API_KEY = "secret" }
-```
+command = "cargo run"
+depends_on = ["db"]
 
-### Variable Interpolation
-
-You can reference configuration from other services. This is perfect for connecting to databases or other APIs.
-
-```toml
 [services.api.env]
-# Connect to the managed Postgres service
+RUST_LOG = "debug"
 DATABASE_URL = "${services.db.url}"
-# Connect to another internal service
-AUTH_SERVICE_URL = "http://${services.auth.host}:${services.auth.port}"
+AUTH_ORIGIN = "${services.auth.origin}"
 ```
+
+`${services.<name>.url}` resolves to the internal loopback URL (or Postgres connection string), while `${services.<name>.origin}` resolves to the service's public HTTPS origin for the current checkout (including linked worktrees).
 
 ## Health Checks
 
-`locald` needs to know when your service is ready to accept traffic. This ensures that dependent services (like your frontend) don't start until the backend is actually up.
+`locald` uses health checks to determine when a service is ready to receive traffic and when dependent services (`depends_on`) may start.
 
-### HTTP Check (Recommended)
-
-If your service has a health endpoint, use it!
+**HTTP check:**
 
 ```toml
 [services.api]
+command = "pnpm dev --port $PORT"
 health_check = { type = "http", path = "/healthz" }
 ```
 
-### TCP Check
-
-If you just want to know when the port is open:
+**TCP check:**
 
 ```toml
 [services.api]
+command = "pnpm dev --port $PORT"
 health_check = { type = "tcp" }
 ```
 
-### Command Check
-
-For more complex logic, run a script:
+**Command check:**
 
 ```toml
 [services.api]
-health_check = "curl -f http://localhost:$PORT/ready"
+command = "pnpm dev --port $PORT"
+health_check = "curl -fsS http://127.0.0.1:$PORT/ready"
 ```
+
+See [Health Checks Reference](/reference/health-checks/) for timeouts and defaults.
 
 ## Background Workers
 
-Not all services need a port. Background workers, cron jobs, and queue consumers should be defined with `type = "worker"`.
-
-Workers:
-
-- Do **not** get a `PORT` assigned.
-- Are **not** reachable via the proxy.
-- Are monitored for exit codes (restarted on failure).
+Processes that do not bind an HTTP port—such as job consumers, schedulers, or file watchers—should use `type = "worker"`. Workers do not receive a `$PORT` or proxy route, and `locald` supervises their process groups alongside your web services:
 
 ```toml
 [services.worker]
 type = "worker"
-command = "celery -A proj worker"
-depends_on = ["redis"]
+command = "pnpm --filter worker dev"
+depends_on = ["db"]
 ```
 
-## Logging
+## Logs and File Watchers
 
-`locald` captures `stdout` and `stderr` from your services.
+`locald` captures `stdout` and `stderr` in memory and exposes them through both the CLI and the dashboard (`https://locald.localhost`):
 
-- **View Logs**: Run `locald logs <service>` or use the Dashboard.
-- **Stream Logs**: `locald logs -f <service>`.
-- **Structured Logging**: If your app outputs JSON logs, `locald` will (in the future) parse and format them nicely. For now, ensure your logger writes to `stdout`.
+- Bounded snapshot: `locald logs api --lines 100` (add `--json` for scripts and agents)
+- Live stream: `locald logs api --follow` (`Ctrl+C` stops following without stopping the service)
 
-## Hot Reloading
-
-For backend development, you often want the server to restart when you change code. `locald` runs whatever command you specify, so use a file watcher or dev tool.
-
-**Node.js (Nodemon):**
-
-```toml
-command = "nodemon server.js"
-```
-
-**Rust (Cargo Watch):**
-
-```toml
-command = "cargo watch -x run"
-```
-
-**Go (Air):**
-
-```toml
-command = "air"
-```
+For code reload on save, run your language's normal watcher inside `command` (such as `tsx --watch`, `cargo watch -x run`, `air`, or `uvicorn --reload --port $PORT`). Changes to `locald.toml` itself are detected and reloaded by `locald` automatically.

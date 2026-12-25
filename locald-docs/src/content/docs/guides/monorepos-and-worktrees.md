@@ -92,7 +92,7 @@ Agents then interact with the same running stack you see in the dashboard:
 
 - **Deterministic ensure:** `locald up --json` returns exact URLs and classifies failures as **project** vs. **machine** (so an agent fixes broken app code instead of debugging your OS setup).
 - **Bounded log inspection:** `locald logs web --lines 50 --json` returns a fixed tail snapshot instead of streaming unbounded logs into context.
-- **Zero-guesswork restarts:** `locald restart api` cleanly restarts only the targeted service without touching sibling worktrees.
+- **Targeted restarts:** `locald restart api` cleanly restarts only the targeted service without touching sibling worktrees.
 - **Sandboxed MCP boundary:** `locald mcp` exposes separate read-only (`locald_read`) and lifecycle (`locald_action`) tools requiring an explicit `project_path`, while unconditionally rejecting `admin`, `server`, `try`, `run`, and `--sandbox`.
 
 See [Coding Agents](/guides/coding-agents/) for full host setup details.

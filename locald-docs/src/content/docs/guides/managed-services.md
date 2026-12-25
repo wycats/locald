@@ -1,93 +1,64 @@
 ---
-title: Managed Infrastructure
-description: Run databases and queues without Docker or manual installs.
+title: Managed Services
+description: Run embedded Postgres alongside your host services with automatic port allocation and connection string wiring.
 ---
 
-Modern applications rarely run in isolation. They need databases, caches, and queues.
+Running a local database usually forces a choice between maintaining a single shared system install (fighting over port `5432` across projects and worktrees) or running a container VM just to get Postgres.
 
-Traditionally, setting these up locally meant one of two evils:
+`locald` manages embedded Postgres instances directly on the host: it downloads the PostgreSQL binaries for your OS and architecture, initializes an isolated data directory per project instance, allocates a free loopback port, and injects the connection string into dependent services.
 
-1.  **Manual Install**: `brew install postgresql`, then fighting with `pg_hba.conf` and port conflicts.
-2.  **Docker Compose**: Writing a 50-line YAML file just to get a database, and then dealing with volume mounting and networking issues.
+## Adding Managed Postgres
 
-`locald` offers a third way: **Managed Services**.
-
-## The "Managed" Philosophy
-
-Just as AWS RDS manages a database for you in the cloud, `locald` manages it on your machine.
-
-- **Binary Management**: `locald` downloads the correct binary for your OS/Arch.
-- **Lifecycle**: It starts/stops the database with your project.
-- **Configuration**: It handles ports, sockets, and data directories.
-- **Wiring**: It injects connection strings directly into your app.
-
-## Managed Postgres
-
-The `postgres` service type provides a fully managed PostgreSQL instance.
-
-### 1. Add the Service
-
-You don't need to edit config files manually. Use the CLI to "provision" your database:
+Add a `postgres` service with the CLI:
 
 ```bash
 locald service add postgres db
 ```
 
-This updates your `locald.toml`:
+Or declare it directly in `locald.toml`:
 
 ```toml
 [services.db]
 type = "postgres"
-# version = "15" (Optional)
+version = "16"
 ```
 
-### 2. The Magic Wiring
+`version` is optional; omit it to use the default Postgres version.
 
-This is the most important part. **Do not hardcode `localhost:5432`**.
+## Connecting Your Application
 
-`locald` assigns a random, free port to your database to avoid conflicts. It then exposes the connection details via **Variable Interpolation**.
-
-Update your app service to use the `${services.db.url}` variable:
+Do not hardcode `localhost:5432`. Because `locald` assigns an ephemeral free port to every instance (including linked Git worktrees), wire your app with `${services.db.url}` and `depends_on`:
 
 ```toml
 [services.api]
-command = "npm run dev"
+command = "pnpm dev --port $PORT"
+depends_on = ["db"]
 
 [services.api.env]
-# This is the magic. locald resolves this at runtime.
 DATABASE_URL = "${services.db.url}"
 ```
 
-When `api` starts, it sees:
-`DATABASE_URL=postgres://postgres:password@127.0.0.1:45123/postgres`
+At startup, `locald` waits for `db` to become ready and resolves `DATABASE_URL` to the assigned endpoint (for example, `postgres://postgres@localhost:45123/postgres`).
 
-### 3. Data Persistence
+## Data Persistence and Worktree Isolation
 
-Your data lives in `.locald/data/postgres-<name>`.
-This folder is:
+Postgres data directories are stored under `locald`'s global data directory rather than inside your repository:
 
-- **Local**: Fast disk access.
-- **Isolated**: Specific to this project.
-- **Ignored**: Automatically added to `.gitignore`.
+- **macOS:** `~/Library/Application Support/com.locald.locald/instances/<instance-id>/postgres/<service>/`
+- **Linux:** `${XDG_DATA_HOME:-~/.local/share}/locald/instances/<instance-id>/postgres/<service>/`
 
-### 4. Resetting State
+Each project instance (including each linked Git worktree) gets its own isolated directory, so running migrations on a feature branch never mutates your main checkout's database, and nothing needs to be added to `.gitignore`.
 
-Development often requires a clean slate. Instead of manually dropping tables, you can "nuke" the entire database service:
+## Resetting a Database
+
+To wipe a managed Postgres instance and reinitialize it cleanly (for example, when testing migrations from scratch):
 
 ```bash
 locald service reset db
 ```
 
-This stops the process, deletes the data directory, and restarts it fresh. Perfect for testing migration scripts.
+This stops the service, deletes its data directory, and starts a fresh instance.
 
-## Supported Services
+## Other Stateful Dependencies
 
-Currently, `locald` supports:
-
-- **Postgres**: The world's most advanced open source relational database.
-
-_Coming Soon:_
-
-- **Redis**: In-memory data structure store.
-- **MySQL**: The world's most popular open source database.
-- **MinIO**: S3-compatible object storage.
+In `v0.2.0`, **Postgres** (`type = "postgres"`) is the built-in managed database service. If your project also needs Redis, MySQL, object storage, or queues, you can run them as host `exec`/`worker` services in `locald.toml` or expose an externally managed service through `type = "published"`.
