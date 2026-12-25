@@ -12,6 +12,9 @@
     "dashboard:lint": "pnpm --filter locald-dashboard lint",
     "docs:dev": "pnpm --filter locald-docs dev",
     "docs:build": "pnpm --filter locald-docs build",
+    "vscode:build": "pnpm --filter locald-vscode build",
+    "vscode:test": "pnpm --filter locald-vscode test",
+    "vscode:install": "pnpm --filter locald-vscode install-ext",
     "dashboard-e2e:test": "pnpm --filter locald-dashboard-e2e test",
     "dashboard-e2e:ui": "pnpm --filter locald-dashboard-e2e test:ui"
   },

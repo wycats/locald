@@ -97,6 +97,9 @@ jobs:
               - '.github/workflows/ci.yml'
             vscode:
               - 'locald-vscode/**'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'package.json'
               - '.github/workflows/ci.yml'
 
   mainline-health:
@@ -169,16 +172,36 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "25"
-          cache: npm
-          cache-dependency-path: locald-vscode/package-lock.json
+
+      - name: Install pnpm
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: pnpm/action-setup@v2
+        with:
+          version: 10
+
+      - name: Get pnpm store directory
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        id: pnpm-store
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-store-vscode-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-vscode-${{ runner.os }}-
 
       - name: Build and test extension
         if: ${{ steps.gate.outputs.run == 'true' }}
-        working-directory: locald-vscode
         run: |
-          npm ci
-          rm -rf out
-          npm test
+          pnpm --filter locald-vscode install --frozen-lockfile
+          rm -rf locald-vscode/out
+          pnpm --filter locald-vscode test
 
   web-build:
     name: Web Build (Dashboard + Docs)
