@@ -33,3 +33,34 @@
   color: var(--sl-color-gray-3);
   text-align: center;
 }
+
+.platform-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin: 0.75rem 0 1.5rem;
+}
+
+.platform-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.4rem 0.75rem;
+  border-radius: 999px;
+  font-size: 0.875rem;
+  border: 1px solid var(--sl-color-gray-5);
+  background: var(--sl-color-bg-nav);
+}
+
+.platform-ready {
+  border-color: var(--sl-color-green);
+}
+
+.platform-partial {
+  border-color: var(--sl-color-orange);
+}
+
+.platform-planned {
+  border-color: var(--sl-color-gray-4);
+}
+

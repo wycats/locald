@@ -119,7 +119,10 @@ Target path: `locald-docs/src/content/docs/guides/monorepos-and-worktrees.md` (l
 
 ---
 
-## 6. Product Follow-Ups Surfaced by This Recon (Non-Blocking for `v0.2.1`)
+## 6. Product Follow-Ups & Collaborative Interoperability Surfaced by This Recon (Non-Blocking for `v0.2.1`)
 
-1. **X.509 Name Constraints on `locald`'s Root CA (`crates/locald-utils/src/cert.rs`):** Constraining newly generated CAs to `.localhost` (plus configured custom suffixes) eliminates the sharpest security-engineer objection to local Root CAs (`portless#641`, HN `#18844520`). High leverage, small implementation surface—worth considering right after `v0.2.1` or alongside Linux parity.
-2. **Linux Parity & Windows/WSL2 urgency confirmed:** `portless`'s #1 recurring issue class is Windows/WSL2 (`#15`, `#140`, `#181`, `#283`) and Linux NSS/distro trust (`#267`, `#680`). Our locked post-`v0.2.1` priority (**Linux Parity → Windows & WSL2 → `guest-sandbox` Composition**) matches real ecosystem demand cleanly.
+1. **`portless/sdk` & ecosystem interoperability:** Rather than positioning `locald` as a hostile fork/replacement for `vercel-labs/portless` (which is actively maintained and adopted across JS/Turbo workflows), explore interoperability along the `portless/sdk` (`registerRoute`) ↔ `locald-publisher-protocol` (`RFC 0155`) seam so projects can adopt `locald` smoothly without lock-in.
+2. **Study & align with `portless` security/platform solutions (`X.509 Name Constraints`, Linux NSS, WSL2):**
+   - **X.509 Name Constraints on `locald`'s Root CA (`crates/locald-utils/src/cert.rs`):** Constraining newly generated CAs to `.localhost` (plus configured local suffixes) addresses the sharpest security objection (`portless#641`, HN `#18844520`).
+   - **Linux Chromium NSS (`~/.pki/nssdb` / Chromium M146 path) & WSL2 dual trust store:** Studying how `portless` handles Linux NSS (`#689`/`#690`) and Windows/WSL2 trust informs `locald`'s upcoming Platform Parity work—and creates opportunities to stay compatible or contribute upstream improvements.
+3. **Linux Parity & Windows/WSL2 urgency confirmed:** `portless`'s #1 recurring issue class is Windows/WSL2 (`#15`, `#140`, `#181`, `#283`) and Linux NSS/distro trust (`#267`, `#680`). Our post-`v0.2.1` priority (**Linux Parity → Windows & WSL2 → `guest-sandbox` Composition**) matches real ecosystem demand cleanly.

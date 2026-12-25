@@ -1,49 +1,123 @@
 ---
 title: locald
-description: Run local services with clean URLs, logs, and a dashboard.
+description: A single-binary local development platform with background service supervision, trusted *.localhost HTTPS with HTTP/2, managed Postgres, Git worktree isolation, and a live dashboard.
 template: splash
 hero:
-  tagline: Start services, see logs, and visit them at *.localhost.
-  image:
-    file: ../../assets/houston.webp
+  title: Run your local stack once. Keep working.
+  tagline: A single Rust binary that supervises your dev servers and Postgres in the background, gives every project and Git worktree a trusted *.localhost HTTPS URL with HTTP/2, and keeps logs, health, and coding agents under one roof.
   actions:
-    - text: Run my first app
+    - text: Get started
       link: /getting-started/
       icon: right-arrow
       variant: primary
-    - text: Configure locald
+    - text: Monorepos & worktrees
+      link: /guides/monorepos-and-worktrees/
+      icon: open-book
+      variant: secondary
+    - text: Configuration reference
       link: /reference/locald-toml/
       icon: setting
-      variant: secondary
+      variant: minimal
 ---
 
 import { Card, CardGrid } from "@astrojs/starlight/components";
 
-> **Core focus**: The primary workflow is `locald up` → stable domains/HTTPS → monitor/logs.
+## Start in three commands
 
-## Choose your path
+Install once, run the explicit one-time privileged setup, then bring in the command you already use—no `locald.toml` required until you want to commit it.
 
-<CardGrid stagger>
-  <Card title="App Builder" icon="rocket">
-    You want to run an app (and maybe a database), get a stable URL, and keep
-    going without babysitting terminals. [Start here &rarr;](/getting-started/)
-  </Card>
-  <Card title="System Tweaker" icon="setting">
-    You want exact knobs: configuration, CLI commands, service types, and
-    execution details. [Reference &rarr;](/reference/locald-toml/)
-  </Card>
-  <Card title="Contributor" icon="puzzle">
-    You want to work on locald itself: architecture, security model, and RFCs.
-    [Internals &rarr;](/internals/architecture/)
-  </Card>
-  <Card title="Concepts (optional)" icon="open-book">
-    You want a quick mental model for the dashboard and workflows. [Dashboard
-    model &rarr;](/concepts/workspace/)
-  </Card>
-</CardGrid>
+```sh
+curl -fsSL https://raw.githubusercontent.com/wycats/locald/main/install.sh | sh
+sudo ~/.local/bin/locald admin setup
+locald try 'pnpm dev --port "$PORT"'
+```
+
+Your project comes up at `https://<project>.localhost` and stays available after you close the terminal, until you explicitly pause it with `locald stop`.
 
 <div class="screenshot-wide">
 
-[![Dashboard overview showing the Rack sidebar, Stream timeline, and pinned tiles](/screenshots/dashboard-overview.png)](/screenshots/dashboard-overview.png)
+[![locald dashboard showing grouped project checkouts, live service status, and readable logs](/screenshots/dashboard-overview.png)](/screenshots/dashboard-overview.png)
+
+<p class="screenshot-caption">The embedded dashboard at <code>https://locald.localhost</code> — zero extra processes, served directly by the daemon.</p>
 
 </div>
+
+## Why developers move to a local platform
+
+<CardGrid>
+  <Card title="Try first, commit when ready" icon="rocket">
+    Start any project unilaterally with <code>locald try</code>—no repo changes
+    or team-wide buy-in needed. Existing <code>Procfile</code>s work out of the
+    box, and <code>locald save</code> writes a clean <code>locald.toml</code>{" "}
+    only when you want to share it.
+  </Card>
+  <Card title="Always there until you pause" icon="approve-check">
+    Close your terminal and keep working. Services stay available across daemon
+    restarts, wake cleanly from offline-safe loading and paused pages, and track
+    open editor windows via <code>locald-vscode</code>.
+  </Card>
+  <Card title="Polyglot stacks & worktrees, zero VM tax" icon="laptop">
+    Run native <code>exec</code>, <code>worker</code>, static <code>site</code>,
+    and embedded <code>postgres</code> services with real health checks,{" "}
+    <code>depends_on</code> ordering, HTTP/2 ALPN, and automatic{" "}
+    <code>&lt;slug&gt;.on.&lt;project&gt;.localhost</code> worktree URLs—no
+    Docker VM or Node runtime required.
+  </Card>
+  <Card title="Safe by default for coding agents" icon="seti:shell">
+    Birth-verified process-group ownership prevents orphan servers and unscoped{" "}
+    <code>pkill</code> accidents. Agents get structured{" "}
+    <code>locald up --json</code>, bounded <code>locald logs --lines</code>,
+    offline <code>config schema</code>/<code>check</code>,{" "}
+    <code>locald ai install</code>, and an allow-listed <code>locald mcp</code>{" "}
+    server.
+  </Card>
+</CardGrid>
+
+## How `locald` fits alongside other tools
+
+`locald` is designed to complement—not force you to abandon—lighter wrappers and containers:
+
+| Tool | When it shines | Where `locald` picks up |
+| --- | --- | --- |
+| **CLI reverse proxies** (e.g. `portless`) | Lightweight per-terminal wrapper for a single JS dev server, quick tunnels, or Windows today. | Persistent daemon-owned lifecycle after closing terminals, polyglot stacks + embedded Postgres, built-in dashboard/logs, and zero Node runtime dependency. |
+| **Docker Compose / OrbStack** | Production Linux parity and arbitrary stateful infrastructure (Redis, MySQL, Kafka). | Native host-speed app servers + embedded Postgres without VM RAM/bind-mount lag; compose external or containerized services into `locald` via `type = "published"`. |
+| **Terminal multiplexers** (`overmind`, `process-compose`, `turbo dev`) | Zero-`sudo` foreground process management inside one pane. | Automatic `$PORT` allocation, trusted HTTPS + HTTP/2, cross-project & worktree domains, and persistent availability + searchable dashboard logs. |
+| **Language-specific platforms** (`Valet` / `Herd`, `.NET Aspire`) | Polished all-in-one local UX for PHP or .NET. | Language-agnostic host orchestration for Node, Rust, Go, Python, Ruby, Postgres, and static sites in one native Rust binary. |
+
+## Security, `sudo`, and current platform support
+
+- **Narrow privilege boundary:** `sudo locald admin setup` runs once to install a small, audited platform helper (`com.locald.helper` XPC `LaunchDaemon` on macOS; setuid leaf `locald-shim` on Linux) that *only* binds ports `80`/`443`, converges `/etc/hosts`, and installs your machine-local pure-Rust Root CA. **Your app code and the `locald` daemon always run unprivileged as your user.**
+- **Cleanly reversible:** On macOS, `sudo locald admin teardown` cleanly stops and removes the helper, menu bar agent, and installation records. For tests and CI, `--sandbox=<name>` runs completely unprivileged and isolated from your live machine.
+- **Honest platform status (`v0.2.0`):**
+
+<div class="platform-strip">
+  <span class="platform-pill platform-ready"><strong>macOS (arm64 / x86_64):</strong> Ready · Developer ID signed &amp; notarized</span>
+  <span class="platform-pill platform-partial"><strong>Linux (x86_64 / arm64):</strong> Supported · lifecycle parity &amp; minimal shim next</span>
+  <span class="platform-pill platform-planned"><strong>Windows &amp; WSL2:</strong> Planned (next after Linux parity)</span>
+</div>
+
+## Explore the docs
+
+<CardGrid>
+  <Card title="Your First Project" icon="rocket">
+    Install, run one-time setup, and bring an existing app into{" "}
+    <code>locald</code> with <code>locald try</code>.{" "}
+    <a href="/getting-started/">Start here &rarr;</a>
+  </Card>
+  <Card title="Monorepos, Worktrees & Agents" icon="seti:git">
+    Run multi-service repos, parallel Git worktrees, and Claude Code / Codex /
+    Copilot workflows without port collisions.{" "}
+    <a href="/guides/monorepos-and-worktrees/">Read the guide &rarr;</a>
+  </Card>
+  <Card title="Reference" icon="setting">
+    Exact schemas and behavior for <code>locald.toml</code>, CLI commands,
+    service types, health checks, and <code>locald doctor</code>.{" "}
+    <a href="/reference/locald-toml/">Browse reference &rarr;</a>
+  </Card>
+  <Card title="Architecture & Internals" icon="puzzle">
+    Present-tense subsystem canon covering daemon lifecycle, networking, TLS,
+    privilege separation, and RFCs.{" "}
+    <a href="/internals/architecture/">Read internals &rarr;</a>
+  </Card>
+</CardGrid>
+

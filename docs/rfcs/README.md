@@ -21,7 +21,7 @@
 - [`ideas/linux-lifecycle-parity.md`](ideas/linux-lifecycle-parity.md): Linux `admin teardown`, transactional `LinuxUpgradePlatform` `selfupgrade`, minimal non-container `locald-shim`, and standard-mode atomic `InstallationRecord` (unlocking RFC `0155` on Linux).
 - [`ideas/windows-and-wsl-support.md`](ideas/windows-and-wsl-support.md): native Windows vs. WSL2 + thin Windows host helper for CA trust and ports `80`/`443`, plus `windows-latest` CI.
 - [`ideas/guest-sandbox-composition.md`](ideas/guest-sandbox-composition.md): thin composition boundary with `guest-sandbox` over `locald-publisher-protocol` (`0155`) for isolated microVM/OCI workloads.
-- *(Follow-on tracks: [`ideas/nightly-release-channel.md`](ideas/nightly-release-channel.md) for automated nightly binaries + `nightly.docs`, and a WASM plugins distillation/cleanup/enhancement pass on Stage 3 RFCs `0038`/`0129` once platform parity lands.)*
+- *(Near-term interoperability & security hardening items from the `2026-12` recon: explore `portless/sdk` interoperability alongside `RFC 0155`, and study X.509 Name Constraints, Linux Chromium NSS, and WSL2 trust patterns as part of Platform Parity. Follow-on tracks: [`ideas/nightly-release-channel.md`](ideas/nightly-release-channel.md) for automated nightly binaries + `nightly.docs`, and a WASM plugins distillation/cleanup/enhancement pass on Stage 3 RFCs `0038`/`0129`.)*
 
 ## Architecture Map
 

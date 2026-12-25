@@ -11,7 +11,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../../locald-docs/dist");
     println!("cargo:rerun-if-changed=../../locald-docs/src");
     println!("cargo:rerun-if-changed=../../locald-docs/astro.config.mjs");
+    println!("cargo:rerun-if-changed=../../locald-docs/scripts/build-config.mjs");
     println!("cargo:rerun-if-changed=../../locald-docs/package.json");
+    println!("cargo:rerun-if-env-changed=LOCALD_DOCS_SITE");
 
     // Feature gating for UI embedding & channel-matched docs.
     // (Cargo sets these env vars automatically when features are enabled.)
@@ -89,6 +91,8 @@ fn main() {
     copy_dir_all(&docs_dist, &docs_destination).unwrap();
 }
 
+const EMBEDDED_DOCS_SITE: &str = "https://docs.locald.localhost";
+
 #[allow(clippy::disallowed_methods)]
 fn ensure_frontend_artifacts(
     root: &Path,
@@ -98,6 +102,7 @@ fn ensure_frontend_artifacts(
     docs_channel: Option<&str>,
 ) {
     let channel_marker = dist.join(".locald-docs-channel");
+    let site_marker = dist.join(".locald-docs-site");
     let channel_mismatch = docs_channel.is_some_and(|expected| {
         // Treat a pre-built dist without a marker as `stable` so CI caches
         // populated before marker-writing don't trigger a pnpm rebuild on
@@ -105,9 +110,14 @@ fn ensure_frontend_artifacts(
         fs::read_to_string(&channel_marker)
             .map_or_else(|_| expected != "stable", |actual| actual.trim() != expected)
     });
-    let needs_build = !dist.exists() || channel_mismatch || is_dist_stale(root, dist, src);
+    let site_mismatch = docs_channel.is_some()
+        && fs::read_to_string(&site_marker).is_ok_and(|actual| actual.trim() != EMBEDDED_DOCS_SITE);
+    let needs_build =
+        !dist.exists() || channel_mismatch || site_mismatch || is_dist_stale(root, dist, src);
+    let mut skipped_missing_pnpm = false;
     if needs_build && let Err(e) = run_pnpm_build(root, name, docs_channel) {
         if dist.exists() && e.kind() == std::io::ErrorKind::NotFound {
+            skipped_missing_pnpm = true;
             println!(
                 "cargo:warning=Skipping {name} rebuild because pnpm is unavailable; reusing pre-built assets at {}",
                 dist.display()
@@ -120,9 +130,14 @@ fn ensure_frontend_artifacts(
 
     if let Some(channel) = docs_channel
         && dist.exists()
-        && let Err(e) = fs::write(&channel_marker, channel)
+        && !skipped_missing_pnpm
     {
-        println!("cargo:warning=Failed to write docs channel marker: {e}");
+        if let Err(e) = fs::write(&channel_marker, channel) {
+            println!("cargo:warning=Failed to write docs channel marker: {e}");
+        }
+        if let Err(e) = fs::write(&site_marker, EMBEDDED_DOCS_SITE) {
+            println!("cargo:warning=Failed to write docs site marker: {e}");
+        }
     }
 
     if !dist.exists() {
@@ -163,6 +178,7 @@ fn run_pnpm_build(
         .args(["--filter", name, "build"]);
     if let Some(channel) = docs_channel {
         build_cmd.env("LOCALD_DOCS_CHANNEL", channel);
+        build_cmd.env("LOCALD_DOCS_SITE", EMBEDDED_DOCS_SITE);
     }
     let status = build_cmd.status()?;
     if !status.success() {
