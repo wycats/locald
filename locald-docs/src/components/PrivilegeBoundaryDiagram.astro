@@ -1,0 +1,37 @@
+---
+---
+<figure class="diagram-frame">
+  <svg
+    viewBox="0 0 820 186"
+    role="img"
+    aria-label="Privilege boundary diagram separating unprivileged user processes (locald daemon and your project commands) from the narrow privileged helper (ports 80 and 443, hosts file, and machine-local Root CA)."
+    class="locald-diagram"
+  >
+    <defs>
+      <marker id="arrow-priv" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sl-color-gray-3)" />
+      </marker>
+    </defs>
+
+    <!-- Unprivileged side -->
+    <rect x="20" y="20" width="394" height="146" rx="10" class="diag-card" />
+    <text x="38" y="46" class="diag-eyebrow">UNPRIVILEGED · YOUR USER ACCOUNT</text>
+    <text x="38" y="72" class="diag-strong">locald daemon &amp; all project services</text>
+    <text x="38" y="96" class="diag-small">• Web servers, workers, static sites, and Postgres</text>
+    <text x="38" y="118" class="diag-small">• Reverse proxy, TLS termination, logs, and dashboard</text>
+    <text x="38" y="140" class="diag-small">• No root privileges at runtime</text>
+
+    <!-- Boundary arrow -->
+    <path d="M 414 93 L 474 93" class="diag-edge" marker-end="url(#arrow-priv)" />
+    <text x="444" y="82" text-anchor="middle" class="diag-small diag-label-muted">FD / XPC</text>
+
+    <!-- Privileged helper side -->
+    <rect x="476" y="20" width="324" height="146" rx="10" class="diag-card-dashed" />
+    <text x="494" y="46" class="diag-eyebrow">PRIVILEGED HELPER · INSTALLED ONCE</text>
+    <text x="494" y="72" class="diag-mono diag-strong">com.locald.helper / locald-shim</text>
+    <text x="494" y="96" class="diag-small">• Binds ports 80 &amp; 443 and passes FDs back</text>
+    <text x="494" y="118" class="diag-small">• Converges /etc/hosts when needed</text>
+    <text x="494" y="140" class="diag-small">• Installs machine-local pure-Rust Root CA</text>
+  </svg>
+  <figcaption><code>sudo locald admin setup</code> installs only the narrow helper on the right; your code and the daemon stay unprivileged. Remove on macOS with <code>sudo locald admin teardown</code>.</figcaption>
+</figure>

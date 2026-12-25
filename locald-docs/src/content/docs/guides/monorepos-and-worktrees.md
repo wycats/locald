@@ -3,9 +3,9 @@ title: Monorepos, Worktrees & Parallel Agents
 description: Run multi-service monorepos, parallel Git worktrees, and coding agents together without port collisions, cookie bleed, or orphaned dev servers.
 ---
 
-Modern web teams rarely run a single foreground dev server on port `3000`. A typical day involves a monorepo with multiple apps or microfrontends, an API backend, a background worker, a local database, two or three parallel Git worktrees, and one or more coding agents verifying changes in a browser.
+When a repository has multiple services, or when you open a second Git worktree alongside a coding agent, ad-hoc port numbers stop scaling. Services hardcode each other's URLs, worktrees fight over the same defaults, and agents lose track of which processes belong to which checkout.
 
-This guide shows how `locald` handles that complete workflow on one machine.
+This guide walks through how `locald` models multi-service repositories, linked Git worktrees, coding agents, and external `published` services on one machine.
 
 ## 1. Multi-Service Monorepo With Clean Subdomains
 
