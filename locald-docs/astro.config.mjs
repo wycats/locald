@@ -1,9 +1,10 @@
 // @ts-check
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
+import { resolveDocsChannel, resolveDocsSite } from "./scripts/build-config.mjs";
 
-const docsChannel =
-  process.env.LOCALD_DOCS_CHANNEL === "nightly" ? "nightly" : "stable";
+const docsChannel = resolveDocsChannel();
+const docsSite = resolveDocsSite();
 const isNightlyDocs = docsChannel === "nightly";
 
 const experimentalArchitectureItems = isNightlyDocs
@@ -40,7 +41,7 @@ const experimentalSidebar = isNightlyDocs
 
 // https://astro.build/config
 export default defineConfig({
-  site: "https://docs.locald.localhost",
+  site: docsSite,
   integrations: [
     starlight({
       title: isNightlyDocs ? "locald (nightly)" : "locald",
@@ -74,6 +75,10 @@ export default defineConfig({
               link: "/guides/frontend-development/",
             },
             { label: "DNS & Domains", link: "/guides/dns-and-domains/" },
+            {
+              label: "Monorepos, Worktrees & Agents",
+              link: "/guides/monorepos-and-worktrees/",
+            },
             { label: "Ad-hoc Tasks", link: "/guides/adhoc-tasks/" },
             { label: "Coding Agents", link: "/guides/coding-agents/" },
           ],
