@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "cnb-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3279,7 +3279,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "locald-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "block2",
  "locald-core",
@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "locald-builder"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3318,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "locald-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3373,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "locald-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "locald-e2e"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "locald-helper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "locald-helper-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core-foundation",
  "libc",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "locald-hosts"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "nix 0.30.1",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "locald-oci"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3473,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "locald-publisher-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "locald-core",
@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "locald-publisher-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "schemars",
@@ -3500,7 +3500,7 @@ dependencies = [
 
 [[package]]
 name = "locald-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "locald-utils"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -8396,7 +8396,7 @@ checksum = "32ac00cd3f8ec9c1d33fb3e7958a82df6989c42d747bd326c822b1d625283547"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap 4.5.53",

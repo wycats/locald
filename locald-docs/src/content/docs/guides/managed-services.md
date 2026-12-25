@@ -61,4 +61,4 @@ This stops the service, deletes its data directory, and starts a fresh instance.
 
 ## Other Stateful Dependencies
 
-In `v0.2.0`, **Postgres** (`type = "postgres"`) is the built-in managed database service. If your project also needs Redis, MySQL, object storage, or queues, you can run them as host `exec`/`worker` services in `locald.toml` or expose an externally managed service through `type = "published"`.
+In `v0.2`, **Postgres** (`type = "postgres"`) is the built-in managed database service. If your project also needs Redis, MySQL, object storage, or queues, you can run them as host `exec`/`worker` services in `locald.toml` or expose an externally managed service through `type = "published"`.

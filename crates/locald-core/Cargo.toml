@@ -1,6 +1,6 @@
 [package]
 name = "locald-core"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 
 [dependencies]
@@ -10,8 +10,8 @@ directories = "6.0.0"
 futures = "0.3.31"
 git2 = { version = "0.20", default-features = false }
 libc = "0.2.178"
-locald-hosts = { version = "0.2.0", path = "../locald-hosts" }
-locald-publisher-protocol = { version = "0.2.0", path = "../locald-publisher-protocol" }
+locald-hosts = { version = "0.2.1", path = "../locald-hosts" }
+locald-publisher-protocol = { version = "0.2.1", path = "../locald-publisher-protocol" }
 schemars = "1.1.0"
 semver = "1.0.27"
 serde = { version = "1.0.228", features = ["derive"] }

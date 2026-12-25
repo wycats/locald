@@ -1,6 +1,6 @@
 [package]
 name = "locald-server"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 
 [features]
@@ -33,14 +33,14 @@ hyper-util = { version = "0.1.18", features = ["full"] }
 ignore = "0.4.25"
 jsonc-parser = { version = "0.33.0", features = ["serde"] }
 libc = "0.2.178"
-locald-builder = { version = "0.2.0", path = "../locald-builder", optional = true }
-locald-core = { version = "0.2.0", path = "../locald-core" }
-locald-helper-protocol = { version = "0.2.0", path = "../locald-helper-protocol" }
-locald-hosts = { version = "0.2.0", path = "../locald-hosts" }
-locald-publisher-client = { version = "0.2.0", path = "../locald-publisher-client" }
-locald-publisher-protocol = { version = "0.2.0", path = "../locald-publisher-protocol" }
-locald-utils = { version = "0.2.0", path = "../locald-utils" }
-locald-oci = { version = "0.2.0", path = "../locald-oci", optional = true }
+locald-builder = { version = "0.2.1", path = "../locald-builder", optional = true }
+locald-core = { version = "0.2.1", path = "../locald-core" }
+locald-helper-protocol = { version = "0.2.1", path = "../locald-helper-protocol" }
+locald-hosts = { version = "0.2.1", path = "../locald-hosts" }
+locald-publisher-client = { version = "0.2.1", path = "../locald-publisher-client" }
+locald-publisher-protocol = { version = "0.2.1", path = "../locald-publisher-protocol" }
+locald-utils = { version = "0.2.1", path = "../locald-utils" }
+locald-oci = { version = "0.2.1", path = "../locald-oci", optional = true }
 mime_guess = "2.0.5"
 nix = { version = "0.30.1", features = [
   "poll",
