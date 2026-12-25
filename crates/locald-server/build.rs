@@ -11,7 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../locald-docs/dist");
     println!("cargo:rerun-if-changed=../../locald-docs/src");
     println!("cargo:rerun-if-changed=../../locald-docs/astro.config.mjs");
-    println!("cargo:rerun-if-changed=../../locald-docs/scripts/build-config.mjs");
+    println!("cargo:rerun-if-changed=../../locald-docs/scripts");
     println!("cargo:rerun-if-changed=../../locald-docs/package.json");
     println!("cargo:rerun-if-env-changed=LOCALD_DOCS_SITE");
 
@@ -220,14 +220,24 @@ fn is_dist_stale(root: &Path, dist: &Path, src: &Path) -> bool {
 
     let src_time = get_newest_mtime(src);
     let config_time = get_newest_mtime(&root.join("package.json"));
+    let astro_config_time = get_newest_mtime(&root.join("astro.config.mjs"));
+    let svelte_config_time = get_newest_mtime(&root.join("svelte.config.js"));
+    let scripts_time = get_newest_mtime(&root.join("scripts"));
     let lock_time = root
         .parent()
         .and_then(|repo_root| get_newest_mtime(&repo_root.join("pnpm-lock.yaml")));
 
-    let latest_src = [src_time, config_time, lock_time]
-        .into_iter()
-        .flatten()
-        .max();
+    let latest_src = [
+        src_time,
+        config_time,
+        astro_config_time,
+        svelte_config_time,
+        scripts_time,
+        lock_time,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
 
     latest_src.is_some_and(|t| t > dist_time)
 }

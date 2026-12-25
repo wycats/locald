@@ -1,6 +1,6 @@
 [package]
 name = "locald-builder"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 
 [dependencies]
@@ -18,9 +18,9 @@ tracing = "0.1.43"
 uuid = { version = "1.19.0", features = ["v4"] }
 reflink = "0.1.3"
 ignore = "0.4.25"
-locald-utils = { version = "0.2.0", path = "../locald-utils" }
-locald-oci = { version = "0.2.0", path = "../locald-oci" }
-cnb-client = { version = "0.2.0", path = "../cnb-client" }
+locald-utils = { version = "0.2.1", path = "../locald-utils" }
+locald-oci = { version = "0.2.1", path = "../locald-oci" }
+cnb-client = { version = "0.2.1", path = "../cnb-client" }
 
 [lints]
 workspace = true
