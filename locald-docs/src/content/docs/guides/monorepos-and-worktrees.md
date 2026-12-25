@@ -30,7 +30,7 @@ health_check = { type = "http", path = "/healthz" }
 command = "pnpm --filter @acme/web dev --port $PORT"
 depends_on = ["api"]
 domains = ["@", "*"]
-env = { NEXT_PUBLIC_API_URL = "https://api.acme.localhost" }
+env = { NEXT_PUBLIC_API_URL = "${services.api.origin}" }
 
 [services.worker]
 type = "worker"
@@ -41,7 +41,7 @@ depends_on = ["db"]
 With this configuration:
 
 - `https://acme.localhost` and wildcard tenant/app subdomains (`https://*.acme.localhost`, via `"*"`) route to `web`.
-- `https://api.acme.localhost` routes to `api`.
+- `https://api.acme.localhost` routes to `api`, and `${services.api.origin}` automatically resolves to the active checkout's API origin (including in linked Git worktrees).
 - `db` runs an isolated, managed Postgres instance (`postgresql_embedded`) with no Docker container required.
 - `worker` runs alongside the web stack under the same lifecycle and log viewer without claiming a port.
 
@@ -67,14 +67,14 @@ cd ../acme-wt-billing
 locald up
 ```
 
-`locald` automatically assigns the linked worktree its own persistent domain namespace:
+`locald` automatically assigns the linked worktree its own persistent domain namespace (preferring the branch's final segment, such as `billing-v2` for `feat/billing-v2`; existing persisted allocations or slug collisions can adjust the final slug, and `locald status` always prints the exact URLs):
 
 - Main checkout: `https://acme.localhost`, `https://api.acme.localhost`
-- Linked worktree: `https://acme-wt-billing.on.acme.localhost`, `https://api.acme-wt-billing.on.acme.localhost`
+- Linked worktree: `https://billing-v2.on.acme.localhost`, `https://api.billing-v2.on.acme.localhost`
 
 Each worktree gets:
 
-- **Isolated origins & cookies:** Signing in on `acme-wt-billing.on.acme.localhost` never clobbers session cookies or `localStorage` on your main checkout.
+- **Isolated origins & cookies:** Signing in on `billing-v2.on.acme.localhost` never clobbers session cookies or `localStorage` on your main checkout, and `${services.api.origin}` keeps the worktree frontend talking to `https://api.billing-v2.on.acme.localhost`.
 - **Independent lifecycle & logs:** Pause one worktree with `locald stop` while keeping another active, and inspect each checkout's logs separately in `https://locald.localhost`.
 - **Clean teardown:** Removing a worktree never leaves orphaned dev servers holding ports behind—`locald` tracks every process group it spawns by process birth identity.
 
