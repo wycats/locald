@@ -209,7 +209,7 @@ test("canonical project paths prevent alias switches from releasing the live dem
   ]);
 });
 
-test("explicit ensure for a sibling project does not steal the focused editor project", async () => {
+test("explicit ensure for a sibling project renews and releases its demand without stealing focus", async () => {
   const fixture = setup(single("/work/focused"));
   await fixture.controller.activate();
 
@@ -220,10 +220,51 @@ test("explicit ensure for a sibling project does not steal the focused editor pr
 
   assert.equal(outcome?.kind, "ready");
   assert.equal(fixture.controller.projectPath, "/work/focused");
+
+  await fixture.controller.renewCurrent();
+  await fixture.controller.releaseForShutdown();
+
   assert.deepEqual(fixture.calls, [
     "ensure:ambient:/work/focused:window-a:42",
     "ensure:explicit:/work/sibling:window-a:42",
+    "renew:/work/sibling:window-a:42",
+    "renew:/work/focused:window-a:42",
+    "release:/work/sibling:window-a:42",
+    "release:/work/focused:window-a:42",
   ]);
+});
+
+test("initial ensure starts heartbeats before readiness resolves so long cold builds keep their lease alive", async () => {
+  const fixture = setup(single("/work/cold-build"));
+  let finishColdBuild: (() => void) | undefined;
+  let ensureStarted: (() => void) | undefined;
+  const started = new Promise<void>((resolve) => {
+    ensureStarted = resolve;
+  });
+
+  fixture.client.ensure = async (path, windowId, hostPid, options) => {
+    const mode = options?.respectPause ? "ambient" : "explicit";
+    fixture.calls.push(`ensure:${mode}:${path}:${windowId}:${hostPid}`);
+    ensureStarted?.();
+    await new Promise<void>((resolve) => {
+      finishColdBuild = resolve;
+    });
+    return ready(path);
+  };
+
+  const activating = fixture.controller.activate();
+  await started;
+
+  assert.equal(fixture.heartbeatActive, true);
+  await fixture.controller.renewCurrent();
+  assert.deepEqual(fixture.calls, [
+    "ensure:ambient:/work/cold-build:window-a:42",
+    "renew:/work/cold-build:window-a:42",
+  ]);
+
+  finishColdBuild?.();
+  const outcome = await activating;
+  assert.equal(outcome?.kind, "ready");
 });
 
 test("daemon recovery restores demand unless the project is paused", async () => {

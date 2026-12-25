@@ -63,6 +63,7 @@ export class EditorAvailabilityController {
   private selectedRoot: string | undefined;
   private workspaceProjectsList: string[] = [];
   private liveDemand = false;
+  private readonly siblingDemandPaths = new Set<string>();
   private readonly uncertainRenewalPaths = new Set<string>();
   private cancelHeartbeat: (() => void) | undefined;
   private pending: Promise<void> = Promise.resolve();
@@ -176,11 +177,14 @@ export class EditorAvailabilityController {
    * immediately without dropping the tracked project.
    */
   markPaused(projectPath?: string): void {
+    if (projectPath) {
+      this.siblingDemandPaths.delete(projectPath);
+    }
     if (!projectPath || projectPath === this.currentPath) {
       this.liveDemand = false;
-      this.syncHeartbeat();
       this.notifyStateChange();
     }
+    this.syncHeartbeat();
   }
 
   async recoverAfterDaemonReconnect(
@@ -211,10 +215,16 @@ export class EditorAvailabilityController {
     }
 
     await this.enqueue(async () => {
-      if (this.disposed || !this.currentPath || !this.liveDemand) {
+      if (this.disposed) {
         return;
       }
-      await this.renewProject(this.currentPath);
+      const paths = this.steadyRenewalPaths();
+      if (paths.length === 0) {
+        return;
+      }
+      await Promise.all(
+        paths.map((projectPath) => this.renewProject(projectPath)),
+      );
     });
   }
 
@@ -231,13 +241,17 @@ export class EditorAvailabilityController {
   async releaseForShutdown(): Promise<void> {
     this.disposed = true;
     this.stopHeartbeat();
-    const projectPaths = new Set(this.uncertainRenewalPaths);
+    const projectPaths = new Set([
+      ...this.uncertainRenewalPaths,
+      ...this.siblingDemandPaths,
+    ]);
     if (this.currentPath && this.liveDemand) {
       projectPaths.add(this.currentPath);
     }
     this.currentPath = undefined;
     this.selectedRoot = undefined;
     this.liveDemand = false;
+    this.siblingDemandPaths.clear();
     this.uncertainRenewalPaths.clear();
     await Promise.all(
       [...projectPaths].map(async (projectPath) => {
@@ -262,6 +276,7 @@ export class EditorAvailabilityController {
     }
     const needsHeartbeat =
       (this.currentPath !== undefined && this.liveDemand) ||
+      this.siblingDemandPaths.size > 0 ||
       this.uncertainRenewalPaths.size > 0;
     if (needsHeartbeat) {
       this.startHeartbeat();
@@ -289,13 +304,17 @@ export class EditorAvailabilityController {
   }
 
   private async releaseCurrentWithinQueue(): Promise<void> {
-    const projectPaths = new Set(this.uncertainRenewalPaths);
+    const projectPaths = new Set([
+      ...this.uncertainRenewalPaths,
+      ...this.siblingDemandPaths,
+    ]);
     if (this.currentPath && this.liveDemand) {
       projectPaths.add(this.currentPath);
     }
     this.currentPath = undefined;
     this.selectedRoot = undefined;
     this.liveDemand = false;
+    this.siblingDemandPaths.clear();
     this.uncertainRenewalPaths.clear();
     this.syncHeartbeat();
 
@@ -332,7 +351,11 @@ export class EditorAvailabilityController {
 
     if (target.kind === "multiple") {
       this.workspaceProjectsList = [...target.projectPaths];
-      if (this.currentPath || this.uncertainRenewalPaths.size > 0) {
+      if (
+        this.currentPath ||
+        this.siblingDemandPaths.size > 0 ||
+        this.uncertainRenewalPaths.size > 0
+      ) {
         await this.releaseCurrentWithinQueue();
       } else {
         this.notifyStateChange();
@@ -351,19 +374,43 @@ export class EditorAvailabilityController {
     this.ensureNotDisposed();
     // If the window already tracks a different project, ensure the requested
     // sibling project directly without stealing or releasing the user's focused
-    // editor project.
+    // editor project, while tracking its demand for heartbeat renewal and
+    // teardown release.
     if (
       this.currentPath &&
       this.currentPath !== projectPath &&
       this.selectedRoot !== projectPath
     ) {
-      const outcome = await this.client.ensure(
-        projectPath,
-        this.windowId,
-        this.hostPid,
-        { respectPause: false, bootstrap: true },
-      );
+      this.uncertainRenewalPaths.add(projectPath);
+      this.syncHeartbeat();
+      let outcome: EnsureEditorOutcome;
+      try {
+        outcome = await this.client.ensure(
+          projectPath,
+          this.windowId,
+          this.hostPid,
+          { respectPause: false, bootstrap: true },
+        );
+      } catch (error) {
+        if (isDaemonUnavailableError(error)) {
+          this.uncertainRenewalPaths.delete(projectPath);
+        }
+        this.syncHeartbeat();
+        throw error;
+      }
       this.logEnsureOutcome(projectPath, reason, outcome);
+      const confirmedPath =
+        outcome.kind === "ready"
+          ? outcome.result.project_path
+          : outcome.superseded.project_path;
+      this.uncertainRenewalPaths.delete(projectPath);
+      this.uncertainRenewalPaths.delete(confirmedPath);
+      if (outcome.kind === "ready" && confirmedPath !== this.currentPath) {
+        this.siblingDemandPaths.add(confirmedPath);
+      } else {
+        this.siblingDemandPaths.delete(confirmedPath);
+      }
+      this.syncHeartbeat();
       return outcome;
     }
     return this.adoptProjectWithinQueue(projectPath, reason, {
@@ -382,6 +429,9 @@ export class EditorAvailabilityController {
     const previousHadDemand = this.liveDemand;
     this.selectedRoot = nextPath;
     this.uncertainRenewalPaths.add(nextPath);
+    // Start heartbeats before awaiting ensure so long cold builds (>2m) keep
+    // their daemon-published VsCodeWindow lease alive until readiness checks.
+    this.syncHeartbeat();
 
     let outcome: EnsureEditorOutcome;
     try {
@@ -411,6 +461,7 @@ export class EditorAvailabilityController {
 
     this.uncertainRenewalPaths.delete(nextPath);
     this.uncertainRenewalPaths.delete(confirmedPath);
+    this.siblingDemandPaths.delete(confirmedPath);
     this.currentPath = confirmedPath;
     this.liveDemand = outcome.kind === "ready";
 
@@ -433,7 +484,7 @@ export class EditorAvailabilityController {
 
     if (previousPath && previousPath !== confirmedPath) {
       this.uncertainRenewalPaths.delete(previousPath);
-      if (previousHadDemand) {
+      if (previousHadDemand && !this.siblingDemandPaths.has(previousPath)) {
         try {
           await this.client.release(previousPath, this.windowId, this.hostPid);
         } catch (error) {
@@ -465,10 +516,20 @@ export class EditorAvailabilityController {
     );
   }
 
+  private steadyRenewalPaths(): string[] {
+    const projectPaths = new Set(this.siblingDemandPaths);
+    if (this.currentPath && this.liveDemand) {
+      projectPaths.add(this.currentPath);
+    }
+    return [...projectPaths];
+  }
+
   private directRenewalPaths(): string[] {
     const projectPaths = new Set(this.uncertainRenewalPaths);
-    if (projectPaths.size > 0 && this.currentPath && this.liveDemand) {
-      projectPaths.add(this.currentPath);
+    if (projectPaths.size > 0) {
+      for (const path of this.steadyRenewalPaths()) {
+        projectPaths.add(path);
+      }
     }
     return [...projectPaths];
   }

@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import * as vscode from "vscode";
 import { listProjects } from "./daemon-client.js";
 import {
   filterRegisteredWorkspaceProjects,
+  findDirectWorkspaceRoots,
   findNearestProjectRoot,
   findWorkspaceConfigRoots,
   mergeProjectRoots,
@@ -46,10 +47,12 @@ export async function discoverWorkspaceTarget(
 
   // Check workspace roots directly first, then query the already-running daemon
   // passively for registered checkouts and `locald try` drafts, plus a filtered
-  // `locald.toml`-only scan for unopened nested projects.
-  const directRoots = workspaceFolders.filter((folder) =>
-    existsSync(join(folder, "locald.toml")),
-  );
+  // `locald.toml`-only scan for unopened nested projects. Bare root Procfiles
+  // are included only when explicitly opted into (commands / LM tools).
+  const directRoots = findDirectWorkspaceRoots(workspaceFolders, {
+    exists: existsSync,
+    includeProcfile: options.includeActiveProcfile ?? false,
+  });
 
   const [scannedRoots, registeredRoots] = await Promise.all([
     findWorkspaceConfigRoots((include, exclude) =>

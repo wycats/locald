@@ -4,6 +4,7 @@ import {
   LOCALD_CONFIG_EXCLUDE,
   LOCALD_CONFIG_GLOB,
   filterRegisteredWorkspaceProjects,
+  findDirectWorkspaceRoots,
   findNearestProjectRoot,
   findWorkspaceConfigRoots,
   mergeProjectRoots,
@@ -70,6 +71,29 @@ test("filterRegisteredWorkspaceProjects projects daemon drafts into open workspa
   );
 
   assert.deepEqual(matched, ["/work/repo-a/apps/try-draft", "/work/repo-b"]);
+});
+
+test("findDirectWorkspaceRoots includes root Procfiles only when explicitly requested", () => {
+  const files = new Set([
+    "/work/toml-repo/locald.toml",
+    "/work/procfile-repo/Procfile",
+  ]);
+  const exists = (path: string) => files.has(path);
+
+  assert.deepEqual(
+    findDirectWorkspaceRoots(["/work/toml-repo", "/work/procfile-repo"], {
+      exists,
+      includeProcfile: false,
+    }),
+    ["/work/toml-repo"],
+  );
+  assert.deepEqual(
+    findDirectWorkspaceRoots(["/work/toml-repo", "/work/procfile-repo"], {
+      exists,
+      includeProcfile: true,
+    }),
+    ["/work/toml-repo", "/work/procfile-repo"],
+  );
 });
 
 test("mergeProjectRoots deduplicates and sorts roots across discovery sources", () => {

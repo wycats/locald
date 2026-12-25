@@ -73,6 +73,21 @@ export function findNearestProjectRoot(
   return nearestProcfileDir;
 }
 
+export function findDirectWorkspaceRoots(
+  workspaceFolders: readonly string[],
+  options: {
+    exists(path: string): boolean;
+    includeProcfile?: boolean;
+  },
+): string[] {
+  const includeProcfile = options.includeProcfile ?? false;
+  return workspaceFolders.filter(
+    (folder) =>
+      options.exists(join(folder, "locald.toml")) ||
+      (includeProcfile && options.exists(join(folder, "Procfile"))),
+  );
+}
+
 export async function findWorkspaceConfigRoots(
   findFiles: ProjectConfigFinder,
 ): Promise<string[]> {

@@ -267,15 +267,20 @@ export async function releaseEditorProject(
 }
 
 /**
- * Observe project status passively without starting a stopped daemon.
+ * Observe project status passively without starting a stopped daemon unless
+ * `bootstrap: true` is passed by an explicit lifecycle action.
  */
 export async function projectStatus(
   projectPath: string,
-  options: IpcRequestOptions = {},
+  options: IpcRequestOptions & { bootstrap?: boolean } = {},
 ): Promise<ProjectStatusInfo> {
-  const response = await sendIpcRequest<unknown>(
-    { ProjectStatus: { project_path: projectPath } },
-    options,
+  const response = await withDaemonBootstrap(
+    () =>
+      sendIpcRequest<unknown>(
+        { ProjectStatus: { project_path: projectPath } },
+        options,
+      ),
+    options.bootstrap ?? false,
   );
   return unwrapIpcResponse<ProjectStatusInfo>(response, "ProjectStatus");
 }

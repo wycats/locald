@@ -375,7 +375,7 @@ function registerCommands(
         if (!projectPath) {
           return;
         }
-        const initial = await projectStatus(projectPath);
+        const initial = await projectStatus(projectPath, { bootstrap: true });
         const managed = managedLifecycleServices(initial.service_details);
         if (managed.length === 0) {
           throw new Error(
@@ -425,7 +425,7 @@ function registerCommands(
         if (!projectPath) {
           return;
         }
-        const info = await projectStatus(projectPath);
+        const info = await projectStatus(projectPath, { bootstrap: true });
         const nextEnabled = !(info.availability?.always_on === true);
         await setAlwaysOn(projectPath, nextEnabled);
         syncUi();

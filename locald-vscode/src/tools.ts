@@ -131,7 +131,7 @@ export function registerTools(
           resolveWorkspace,
           options.input?.project_path,
         );
-        const initial = await projectStatus(projectPath);
+        const initial = await projectStatus(projectPath, { bootstrap: true });
         if (options.input?.service) {
           const service = matchProjectService(
             initial.service_details,
