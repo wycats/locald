@@ -480,6 +480,16 @@ impl ProcessManager {
         self.ensure_project(project_path, demand).await
     }
 
+    pub(crate) async fn editor_ensure_project_respecting_pause(
+        &self,
+        project_path: PathBuf,
+        editor: &EditorSession,
+    ) -> Result<EnsureProjectResult> {
+        let demand = editor.demand_key()?;
+        self.ensure_project_respecting_pause(project_path, demand)
+            .await
+    }
+
     pub(crate) async fn editor_renew_project(
         &self,
         project_path: &Path,

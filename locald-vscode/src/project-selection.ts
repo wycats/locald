@@ -1,45 +1,60 @@
-import { dirname, isAbsolute, relative, sep } from "node:path";
+import { isPathWithin } from "./project-discovery.js";
 
-export class AmbiguousProjectError extends Error {
-  constructor(projectPaths: string[]) {
-    super(
-      `multiple locald projects match this VS Code window; focus a file inside one project (${projectPaths.join(", ")})`,
-    );
-    this.name = "AmbiguousProjectError";
-  }
-}
+export type WorkspaceTarget =
+  | { kind: "none" }
+  | { kind: "single"; projectPath: string; allProjects: string[] }
+  | { kind: "multiple"; projectPaths: string[] };
 
-export function selectProjectPath(
-  configPaths: string[],
+/**
+ * Select the active project for a VS Code window without treating multi-project
+ * workspaces as an error.
+ *
+ * Precedence:
+ * 1. Deepest known project containing the currently focused file.
+ * 2. The sole project when the workspace contains exactly one.
+ * 3. The window's previously active (sticky) project while focus rests on a
+ *    non-project surface (Chat, terminal, root README, etc.), provided that
+ *    project still belongs to the workspace.
+ * 4. Quiet `multiple` state listing every project in the workspace.
+ */
+export function selectWorkspaceTarget(
+  projectRoots: readonly string[],
   activeFilePath?: string,
-): string | undefined {
-  const projectPaths = [...new Set(configPaths.map((path) => dirname(path)))];
-  if (projectPaths.length === 0) {
-    return undefined;
+  stickyProjectPath?: string,
+): WorkspaceTarget {
+  const uniqueRoots = [...new Set(projectRoots)].sort();
+  if (uniqueRoots.length === 0) {
+    return { kind: "none" };
   }
 
   if (activeFilePath) {
-    const matching = projectPaths
-      .filter((path) => isPathWithin(path, activeFilePath))
+    const matching = uniqueRoots
+      .filter((root) => isPathWithin(root, activeFilePath))
       .sort((left, right) => right.length - left.length);
     if (matching.length > 0) {
-      return matching[0];
+      return {
+        kind: "single",
+        projectPath: matching[0],
+        allProjects: uniqueRoots,
+      };
     }
   }
 
-  if (projectPaths.length === 1) {
-    return projectPaths[0];
+  if (uniqueRoots.length === 1) {
+    return {
+      kind: "single",
+      projectPath: uniqueRoots[0],
+      allProjects: uniqueRoots,
+    };
   }
 
-  throw new AmbiguousProjectError(projectPaths.sort());
-}
+  if (stickyProjectPath && uniqueRoots.includes(stickyProjectPath)) {
+    return {
+      kind: "single",
+      projectPath: stickyProjectPath,
+      allProjects: uniqueRoots,
+    };
+  }
 
-function isPathWithin(root: string, candidate: string): boolean {
-  const path = relative(root, candidate);
-  return (
-    path === "" ||
-    (path !== ".." &&
-      !path.startsWith(`..${sep}`) &&
-      !isAbsolute(path))
-  );
+  return { kind: "multiple", projectPaths: uniqueRoots };
 }

@@ -18,9 +18,7 @@
   ],
   "activationEvents": [
     "workspaceContains:locald.toml",
-    "workspaceContains:**/locald.toml",
-    "workspaceContains:Procfile",
-    "workspaceContains:**/Procfile"
+    "onStartupFinished"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -30,12 +28,28 @@
         "title": "locald: Open Dashboard"
       },
       {
+        "command": "locald.openWebService",
+        "title": "locald: Open Web Service"
+      },
+      {
+        "command": "locald.ensureProject",
+        "title": "locald: Ensure / Resume Project"
+      },
+      {
         "command": "locald.restartServices",
         "title": "locald: Restart Managed Services"
       },
       {
         "command": "locald.stopServices",
         "title": "locald: Pause Project"
+      },
+      {
+        "command": "locald.toggleAlwaysOn",
+        "title": "locald: Toggle Always On"
+      },
+      {
+        "command": "locald.selectProject",
+        "title": "locald: Select Project"
       }
     ],
     "chatInstructions": [
@@ -52,12 +66,17 @@
           "locald"
         ],
         "displayName": "Ensure locald Ready",
-        "modelDescription": "Ensure locald-managed services are ready, then return semantic origins and publication state for externally managed services",
+        "modelDescription": "Ensure locald-managed services are ready (crossing any Pause barrier), then return semantic origins and publication state for externally managed services",
         "canBeReferencedInPrompt": true,
         "icon": "$(run-all)",
         "inputSchema": {
           "type": "object",
-          "properties": {}
+          "properties": {
+            "project_path": {
+              "type": "string",
+              "description": "Optional absolute path to a locald project root (useful in multi-project or multi-worktree windows)"
+            }
+          }
         }
       },
       {
@@ -67,12 +86,17 @@
           "locald"
         ],
         "displayName": "locald Services",
-        "modelDescription": "List managed and externally published service identities for the current project, including status, semantic origin, health, and publication guidance",
+        "modelDescription": "Observe project availability, draft state, and managed/externally published service identities passively without starting a paused project or stopped daemon",
         "canBeReferencedInPrompt": true,
         "icon": "$(server)",
         "inputSchema": {
           "type": "object",
-          "properties": {}
+          "properties": {
+            "project_path": {
+              "type": "string",
+              "description": "Optional absolute path to a locald project root (useful in multi-project or multi-worktree windows)"
+            }
+          }
         }
       },
       {
@@ -82,12 +106,16 @@
           "locald"
         ],
         "displayName": "locald Restart",
-        "modelDescription": "Restart locald-managed services for the current project and wait for readiness; externally published services use their owning workflow",
+        "modelDescription": "Restart locald-managed services for a project and wait for readiness; externally published services use their owning workflow",
         "canBeReferencedInPrompt": true,
         "icon": "$(debug-restart)",
         "inputSchema": {
           "type": "object",
           "properties": {
+            "project_path": {
+              "type": "string",
+              "description": "Optional absolute path to a locald project root (useful in multi-project or multi-worktree windows)"
+            },
             "service": {
               "type": "string",
               "description": "Name of a specific service to restart"
@@ -102,12 +130,16 @@
           "locald"
         ],
         "displayName": "locald Logs",
-        "modelDescription": "Fetch recent log output from locald-managed services; externally published services keep logs in their owning workflow",
+        "modelDescription": "Observe recent log output from locald-managed services passively without starting a paused project or stopped daemon; externally published services keep logs in their owning workflow",
         "canBeReferencedInPrompt": true,
         "icon": "$(output)",
         "inputSchema": {
           "type": "object",
           "properties": {
+            "project_path": {
+              "type": "string",
+              "description": "Optional absolute path to a locald project root (useful in multi-project or multi-worktree windows)"
+            },
             "service": {
               "type": "string",
               "description": "Name of a specific service to get logs from"
@@ -126,12 +158,16 @@
           "locald"
         ],
         "displayName": "Open in Browser",
-        "modelDescription": "Open a locald-owned stable service origin in VS Code's Simple Browser, including unavailable published-service guidance",
+        "modelDescription": "Ensure readiness and open a locald-owned stable service origin in VS Code's integrated browser, including unavailable published-service guidance",
         "canBeReferencedInPrompt": true,
         "icon": "$(globe)",
         "inputSchema": {
           "type": "object",
           "properties": {
+            "project_path": {
+              "type": "string",
+              "description": "Optional absolute path to a locald project root (useful in multi-project or multi-worktree windows)"
+            },
             "service": {
               "type": "string",
               "description": "Name of the service to open (opens first service with a URL if omitted)"

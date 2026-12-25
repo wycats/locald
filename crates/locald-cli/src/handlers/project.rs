@@ -638,6 +638,7 @@ pub(super) fn handle_project(command: &ProjectCommands) -> CliResult<()> {
                     match client::send_request(&IpcRequest::EditorEnsureProject {
                         project_path,
                         editor,
+                        respect_pause: false,
                     }) {
                         Ok(IpcResponse::ProjectEnsured(result)) => {
                             if *json {

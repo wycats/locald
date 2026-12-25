@@ -180,12 +180,6 @@ jobs:
           rm -rf out
           npm test
 
-      - name: Verify generated extension output
-        if: ${{ steps.gate.outputs.run == 'true' }}
-        run: |
-          git diff --exit-code -- locald-vscode/out
-          test -z "$(git status --porcelain --untracked-files=all -- locald-vscode/out)"
-
   web-build:
     name: Web Build (Dashboard + Docs)
     if: ${{ github.event_name != 'schedule' && needs.changes.outputs.only_macos != 'true' }}

@@ -7,9 +7,12 @@
     "sourceMap": false
   },
   "include": [
+    "src/daemon-client.ts",
     "src/editor-controller.ts",
-    "src/plumbing.ts",
+    "src/ipc-client.ts",
+    "src/project-discovery.ts",
     "src/project-selection.ts",
+    "src/service-presentation.ts",
     "test/**/*.ts"
   ],
   "exclude": ["node_modules", "out", ".test-out"]

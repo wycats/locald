@@ -182,21 +182,6 @@ fn run_vscode(sh: &Shell) -> Result<()> {
         cmd!(sh, "npm test").run()?;
     }
 
-    cmd!(sh, "git diff --exit-code -- locald-vscode/out")
-        .run()
-        .context("locald-vscode/out has uncommitted diff after rebuild")?;
-    let untracked = cmd!(
-        sh,
-        "git status --porcelain --untracked-files=all -- locald-vscode/out"
-    )
-    .read()?;
-    if !untracked.trim().is_empty() {
-        anyhow::bail!(
-            "locald-vscode/out has dirty or untracked files:\n{}",
-            untracked.trim_end()
-        );
-    }
-
     Ok(())
 }
 

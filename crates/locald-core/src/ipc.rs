@@ -484,6 +484,10 @@ pub enum IpcRequest {
         project_path: PathBuf,
         /// Private editor provenance validated against the IPC peer.
         editor: EditorSession,
+        /// Preserve an explicit project Pause barrier instead of crossing it
+        /// (used by ambient VS Code window activation/focus).
+        #[serde(default)]
+        respect_pause: bool,
     },
     /// Passively renew one live VS Code window demand.
     ///
@@ -892,6 +896,12 @@ mod tests {
             IpcRequest::EditorEnsureProject {
                 project_path: project_path.clone(),
                 editor: editor.clone(),
+                respect_pause: false,
+            },
+            IpcRequest::EditorEnsureProject {
+                project_path: project_path.clone(),
+                editor: editor.clone(),
+                respect_pause: true,
             },
             IpcRequest::EditorRenewProject {
                 project_path: project_path.clone(),
@@ -917,6 +927,24 @@ mod tests {
                 serde_json::from_value(encoded).expect("deserialize editor request");
             assert_eq!(decoded, request);
         }
+
+        let legacy_ensure: IpcRequest = serde_json::from_value(serde_json::json!({
+            "EditorEnsureProject": {
+                "project_path": "/project",
+                "editor": {
+                    "window_id": "window-a",
+                    "host_pid": 42
+                }
+            }
+        }))
+        .expect("deserialize legacy EditorEnsureProject without respect_pause");
+        assert!(matches!(
+            legacy_ensure,
+            IpcRequest::EditorEnsureProject {
+                respect_pause: false,
+                ..
+            }
+        ));
     }
 
     #[test]
