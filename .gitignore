@@ -46,3 +46,8 @@ locald-vscode/*.vsix
 # Exosuit generated SQL projections
 docs/agent-context/*.sql
 
+# Vercel local project link & env files
+.vercel/
+.env.local
+
+

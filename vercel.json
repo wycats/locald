@@ -1,7 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "astro",
+  "framework": null,
   "installCommand": "pnpm install --frozen-lockfile",
   "buildCommand": "LOCALD_DOCS_CHANNEL=stable pnpm --filter locald-docs build",
-  "outputDirectory": "locald-docs/dist"
+  "outputDirectory": "locald-docs/dist",
+  "ignoreCommand": "sh locald-docs/scripts/vercel-ignore.sh"
 }

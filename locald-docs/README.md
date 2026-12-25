@@ -22,9 +22,14 @@ pnpm build
 
 The build output is written to `dist/`.
 
-## Repository integration
+## Repository integration & hosted deployment
 
-In this repository, the docs site is also embedded into the `locald-server` binary at build time. If you’re changing docs as part of a feature, verify both:
+The same Astro Starlight codebase serves two targets:
+
+1. **Embedded offline docs (`https://docs.locald.localhost`):** Embedded into `locald-server` at build time (`crates/locald-server/build.rs`), which pins `LOCALD_DOCS_SITE=https://docs.locald.localhost` and matches `LOCALD_DOCS_CHANNEL` to compiled Cargo features.
+2. **Hosted docs (`https://locald.wycats.dev`):** Deployed automatically via the Vercel Git integration (`locald-docs` project, configured by root [`vercel.json`](../vercel.json)), publishing production from `main` and preview URLs on pull requests while skipping commits that do not touch docs inputs (`ignoreCommand`).
+
+If you’re changing docs as part of a feature, verify both:
 
 1. The site builds (`pnpm build`).
-2. The repo docs checks pass (`cargo xtask verify docs`).
+2. The repo docs checks pass (`cargo xtask check --docs`).
