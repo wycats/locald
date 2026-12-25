@@ -1,7 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "astro",
+  "framework": null,
   "installCommand": "pnpm install --frozen-lockfile",
   "buildCommand": "LOCALD_DOCS_CHANNEL=stable pnpm --filter locald-docs build",
-  "outputDirectory": "locald-docs/dist"
+  "outputDirectory": "locald-docs/dist",
+  "ignoreCommand": "if [ -z \"$VERCEL_GIT_PREVIOUS_SHA\" ] || ! git cat-file -e \"$VERCEL_GIT_PREVIOUS_SHA^{commit}\" 2>/dev/null; then exit 1; fi; git diff --quiet \"$VERCEL_GIT_PREVIOUS_SHA\" HEAD -- locald-docs docs/design features.toml vercel.json pnpm-lock.yaml pnpm-workspace.yaml package.json"
 }
