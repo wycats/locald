@@ -814,6 +814,26 @@ mod tests {
     }
 
     #[test]
+    fn pnpm_install_needed_detects_missing_vscode_node_modules() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let vscode = root.join("locald-vscode");
+        std::fs::create_dir_all(&vscode)?;
+        std::fs::create_dir_all(root.join("node_modules"))?;
+        std::fs::write(
+            root.join("node_modules/.modules.yaml"),
+            "hoistedDependencies: {}\n",
+        )?;
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+        std::fs::write(root.join("package.json"), "{}\n")?;
+        std::fs::write(vscode.join("package.json"), "{}\n")?;
+
+        assert!(pnpm_install_needed(root, &vscode));
+
+        Ok(())
+    }
+
+    #[test]
     fn check_sandbox_cleans_up_on_drop() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let base = tmp.path().join("sb");
