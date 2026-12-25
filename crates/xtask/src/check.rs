@@ -165,22 +165,14 @@ fn run_vscode(sh: &Shell) -> Result<()> {
     let repo_root = sh.current_dir();
     let vscode_dir = repo_root.join("locald-vscode");
 
-    {
-        let _dir = sh.push_dir(&vscode_dir);
-        if npm_ci_needed(&vscode_dir) {
-            println!("Installing locald-vscode dependencies (npm ci)...");
-            cmd!(sh, "npm ci").run()?;
-        } else {
-            println!("Skipping npm ci for locald-vscode (node_modules up to date).");
-        }
+    ensure_pnpm_deps(sh, &repo_root, &vscode_dir, "locald-vscode")?;
 
-        let out_dir = vscode_dir.join("out");
-        if out_dir.exists() {
-            std::fs::remove_dir_all(&out_dir)
-                .with_context(|| format!("Failed to clean {}", out_dir.display()))?;
-        }
-        cmd!(sh, "npm test").run()?;
+    let out_dir = vscode_dir.join("out");
+    if out_dir.exists() {
+        std::fs::remove_dir_all(&out_dir)
+            .with_context(|| format!("Failed to clean {}", out_dir.display()))?;
     }
+    cmd!(sh, "pnpm --filter locald-vscode test").run()?;
 
     Ok(())
 }
@@ -617,25 +609,6 @@ fn pnpm_install_needed(repo_root: &Path, pkg_dir: &Path) -> bool {
     )
 }
 
-fn npm_ci_needed(vscode_dir: &Path) -> bool {
-    let lock_marker = vscode_dir.join("node_modules/.package-lock.json");
-    if !lock_marker.is_file() {
-        return true;
-    }
-
-    let Ok(marker_mtime) = std::fs::metadata(&lock_marker).and_then(|m| m.modified()) else {
-        return true;
-    };
-
-    is_newer_than(
-        &[
-            vscode_dir.join("package-lock.json"),
-            vscode_dir.join("package.json"),
-        ],
-        marker_mtime,
-    )
-}
-
 fn is_newer_than(candidates: &[PathBuf], baseline: SystemTime) -> bool {
     candidates.iter().any(|path| {
         path.exists()
@@ -813,27 +786,29 @@ mod tests {
     }
 
     #[test]
-    fn npm_ci_needed_checks_presence_and_staleness() -> Result<()> {
+    fn pnpm_install_needed_tracks_vscode_package_manifest() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let vscode = tmp.path();
-        std::fs::write(vscode.join("package-lock.json"), "{}\n")?;
+        let root = tmp.path();
+        let vscode = root.join("locald-vscode");
+        std::fs::create_dir_all(vscode.join("node_modules"))?;
+        std::fs::create_dir_all(root.join("node_modules"))?;
+        let modules_yaml = root.join("node_modules/.modules.yaml");
+        std::fs::write(&modules_yaml, "hoistedDependencies: {}\n")?;
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+        std::fs::write(root.join("package.json"), "{}\n")?;
         std::fs::write(vscode.join("package.json"), "{}\n")?;
 
-        assert!(npm_ci_needed(vscode));
-
-        std::fs::create_dir_all(vscode.join("node_modules"))?;
-        let marker = vscode.join("node_modules/.package-lock.json");
-        std::fs::write(&marker, "{}\n")?;
         let old = FileTime::from_unix_time(1_700_000_000, 0);
         let fresh = FileTime::from_unix_time(1_700_000_100, 0);
-        filetime::set_file_mtime(vscode.join("package-lock.json"), old)?;
+        filetime::set_file_mtime(root.join("pnpm-lock.yaml"), old)?;
+        filetime::set_file_mtime(root.join("package.json"), old)?;
         filetime::set_file_mtime(vscode.join("package.json"), old)?;
-        filetime::set_file_mtime(&marker, fresh)?;
-        assert!(!npm_ci_needed(vscode));
+        filetime::set_file_mtime(&modules_yaml, fresh)?;
+        assert!(!pnpm_install_needed(root, &vscode));
 
         let newer = FileTime::from_unix_time(1_700_000_200, 0);
-        filetime::set_file_mtime(vscode.join("package-lock.json"), newer)?;
-        assert!(npm_ci_needed(vscode));
+        filetime::set_file_mtime(root.join("pnpm-lock.yaml"), newer)?;
+        assert!(pnpm_install_needed(root, &vscode));
 
         Ok(())
     }

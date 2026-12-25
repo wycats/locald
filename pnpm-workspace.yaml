@@ -1,6 +1,7 @@
 packages:
   - locald-dashboard
   - locald-docs
+  - locald-vscode
   - examples/**
   - e2e/**
   - '!**/node_modules/**'
@@ -9,7 +10,9 @@ packages:
   - '!**/target/**'
 
 ignoredBuiltDependencies:
+  - '@vscode/vsce-sign'
   - esbuild
+  - keytar
   - sharp
 
 onlyBuiltDependencies:

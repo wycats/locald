@@ -179,11 +179,11 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && tsc -p tsconfig.test.json && node --test .test-out/test/*.test.js",
+    "test": "pnpm run build && tsc -p tsconfig.test.json && node --test .test-out/test/*.test.js",
     "watch": "tsc --watch",
-    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --skip-license -o locald-vscode.vsix",
-    "install-ext": "npm run package && code --install-extension locald-vscode.vsix --force",
-    "dev": "npm run install-ext && echo 'Extension installed. Reload VS Code window to activate.'"
+    "package": "pnpm run build && vsce package --no-dependencies --allow-missing-repository --skip-license -o locald-vscode.vsix",
+    "install-ext": "pnpm run package && code --install-extension locald-vscode.vsix --force",
+    "dev": "pnpm run install-ext && echo 'Extension installed. Reload VS Code window to activate.'"
   },
   "devDependencies": {
     "@types/node": "^25.5.2",
