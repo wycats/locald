@@ -1,15 +1,30 @@
 import { createConnection } from "node:net";
+import type {
+  IpcError,
+  IpcErrorCode,
+  IpcRequest,
+  IpcResponse,
+} from "./generated/wire-types.js";
+
+export type { IpcError, IpcErrorCode, IpcRequest, IpcResponse };
 
 const DEFAULT_IPC_SOCKET_PATH = "/tmp/locald.sock";
 const DEFAULT_IPC_TIMEOUT_MS = 10_000;
 
-export type IpcErrorCode =
-  | "service_not_found"
-  | "ambiguous_selector"
-  | "externally_managed"
-  | "unauthorized"
-  | "busy"
-  | "internal";
+export type UnitResponseVariant = Extract<IpcResponse, string>;
+type NonErrorObjectResponse = Exclude<IpcResponse, string | { Error: IpcError }>;
+export type ObjectResponseVariant = NonErrorObjectResponse extends infer R
+  ? R extends Record<string, unknown>
+    ? Extract<keyof R, string>
+    : never
+  : never;
+export type IpcResponseVariant = UnitResponseVariant | ObjectResponseVariant;
+export type IpcResponsePayload<K extends IpcResponseVariant> =
+  K extends UnitResponseVariant
+    ? void
+    : K extends ObjectResponseVariant
+      ? Extract<NonErrorObjectResponse, Record<K, unknown>>[K]
+      : never;
 
 export function resolveIpcSocketPath(
   env: NodeJS.ProcessEnv = process.env,
@@ -48,7 +63,7 @@ export interface IpcRequestOptions {
 }
 
 function sendRawIpcRequest(
-  request: Record<string, unknown>,
+  request: IpcRequest,
   options: IpcRequestOptions = {},
 ): Promise<string> {
   const socketPath = options.socketPath ?? resolveIpcSocketPath();
@@ -110,17 +125,17 @@ function sendRawIpcRequest(
   });
 }
 
-export async function sendIpcRequest<TResponse>(
-  request: Record<string, unknown>,
+export async function sendIpcRequest(
+  request: IpcRequest,
   options: IpcRequestOptions = {},
-): Promise<TResponse> {
+): Promise<IpcResponse> {
   const socketPath = options.socketPath ?? resolveIpcSocketPath();
   const raw = (await sendRawIpcRequest(request, options)).trim();
   if (!raw) {
     throw new Error(`locald IPC socket ${socketPath} closed without a response`);
   }
   try {
-    return JSON.parse(raw) as TResponse;
+    return JSON.parse(raw) as IpcResponse;
   } catch (error) {
     throw new Error(
       `invalid locald IPC JSON response: ${error instanceof Error ? error.message : String(error)}`,
@@ -129,7 +144,7 @@ export async function sendIpcRequest<TResponse>(
 }
 
 export async function sendIpcNdjsonRequest<TLine>(
-  request: Record<string, unknown>,
+  request: IpcRequest,
   options: IpcRequestOptions = {},
 ): Promise<TLine[]> {
   const raw = await sendRawIpcRequest(request, options);
@@ -178,13 +193,13 @@ function throwIfIpcError(response: unknown): void {
   }
 }
 
-export function unwrapIpcResponse<T>(
-  response: unknown,
-  expectedVariant: string,
-): T {
+export function unwrapIpcResponse<K extends IpcResponseVariant>(
+  response: IpcResponse,
+  expectedVariant: K,
+): IpcResponsePayload<K> {
   if (typeof response === "string") {
     if (response === expectedVariant) {
-      return undefined as T;
+      return undefined as IpcResponsePayload<K>;
     }
     throw new Error(`unexpected locald IPC response: ${response}`);
   }
@@ -192,7 +207,7 @@ export function unwrapIpcResponse<T>(
     throwIfIpcError(response);
     const record = response as Record<string, unknown>;
     if (expectedVariant in record) {
-      return record[expectedVariant] as T;
+      return record[expectedVariant] as IpcResponsePayload<K>;
     }
   }
   throw new Error(

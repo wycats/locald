@@ -12,6 +12,7 @@ import {
 import type {
   EnsureProjectResult,
   EnsureProjectSuperseded,
+  IpcResponse,
   LogEntry,
   ProjectListEntry,
   ProjectStatusInfo,
@@ -170,20 +171,17 @@ async function withDaemonBootstrap<T>(
 }
 
 export function decodeEnsureProjectResponse(
-  response: unknown,
+  response: IpcResponse,
 ): EnsureEditorOutcome {
-  if (response && typeof response === "object") {
-    const record = response as Record<string, unknown>;
-    if ("ProjectEnsureSuperseded" in record) {
-      return {
-        kind: "superseded",
-        superseded: record.ProjectEnsureSuperseded as EnsureProjectSuperseded,
-      };
-    }
+  if (typeof response === "object" && "ProjectEnsureSuperseded" in response) {
+    return {
+      kind: "superseded",
+      superseded: response.ProjectEnsureSuperseded,
+    };
   }
   return {
     kind: "ready",
-    result: unwrapIpcResponse<EnsureProjectResult>(response, "ProjectEnsured"),
+    result: unwrapIpcResponse(response, "ProjectEnsured"),
   };
 }
 
@@ -204,7 +202,7 @@ export async function ensureEditorProject(
 
   const response = await withDaemonBootstrap(
     () =>
-      sendIpcRequest<unknown>(
+      sendIpcRequest(
         {
           EditorEnsureProject: {
             project_path: projectPath,
@@ -228,7 +226,7 @@ export async function renewEditorProject(
   hostPid: number,
   options: IpcRequestOptions = {},
 ): Promise<void> {
-  const response = await sendIpcRequest<unknown>(
+  const response = await sendIpcRequest(
     {
       EditorRenewProject: {
         project_path: projectPath,
@@ -237,7 +235,7 @@ export async function renewEditorProject(
     },
     options,
   );
-  unwrapIpcResponse<void>(response, "Ok");
+  unwrapIpcResponse(response, "Ok");
 }
 
 /**
@@ -250,7 +248,7 @@ export async function releaseEditorProject(
   options: IpcRequestOptions = {},
 ): Promise<void> {
   try {
-    const response = await sendIpcRequest<unknown>(
+    const response = await sendIpcRequest(
       {
         EditorReleaseProject: {
           project_path: projectPath,
@@ -259,7 +257,7 @@ export async function releaseEditorProject(
       },
       { timeoutMs: RELEASE_TIMEOUT_MS, ...options },
     );
-    unwrapIpcResponse<void>(response, "Ok");
+    unwrapIpcResponse(response, "Ok");
   } catch (error) {
     if (isDaemonUnavailableError(error)) {
       return;
@@ -278,13 +276,13 @@ export async function projectStatus(
 ): Promise<ProjectStatusInfo> {
   const response = await withDaemonBootstrap(
     () =>
-      sendIpcRequest<unknown>(
+      sendIpcRequest(
         { ProjectStatus: { project_path: projectPath } },
         options,
       ),
     options.bootstrap ?? false,
   );
-  return unwrapIpcResponse<ProjectStatusInfo>(response, "ProjectStatus");
+  return unwrapIpcResponse(response, "ProjectStatus");
 }
 
 /**
@@ -294,22 +292,22 @@ export async function projectStatus(
 export async function listProjects(
   options: IpcRequestOptions = {},
 ): Promise<ProjectListEntry[]> {
-  const response = await sendIpcRequest<unknown>(
+  const response = await sendIpcRequest(
     { ProjectList: { filter: null } },
     options,
   );
-  return unwrapIpcResponse<ProjectListEntry[]>(response, "ProjectList");
+  return unwrapIpcResponse(response, "ProjectList");
 }
 
 export async function pauseProject(
   projectPath: string,
   options: IpcRequestOptions = {},
 ): Promise<void> {
-  const response = await sendIpcRequest<unknown>(
+  const response = await sendIpcRequest(
     { PauseProject: { project_path: projectPath } },
     { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
   );
-  unwrapIpcResponse<void>(response, "Ok");
+  unwrapIpcResponse(response, "Ok");
 }
 
 export async function setAlwaysOn(
@@ -319,13 +317,13 @@ export async function setAlwaysOn(
 ): Promise<void> {
   const response = await withDaemonBootstrap(
     () =>
-      sendIpcRequest<unknown>(
+      sendIpcRequest(
         { SetAlwaysOn: { project_path: projectPath, enabled } },
         { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
       ),
     options.bootstrap ?? enabled,
   );
-  unwrapIpcResponse<void>(response, "Ok");
+  unwrapIpcResponse(response, "Ok");
 }
 
 export async function restartProject(
@@ -334,13 +332,13 @@ export async function restartProject(
 ): Promise<void> {
   const response = await withDaemonBootstrap(
     () =>
-      sendIpcRequest<unknown>(
+      sendIpcRequest(
         { ProjectRestart: { project_path: projectPath } },
         { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
       ),
     options.bootstrap ?? true,
   );
-  unwrapIpcResponse<void>(response, "Ok");
+  unwrapIpcResponse(response, "Ok");
 }
 
 export async function restartService(
@@ -350,13 +348,13 @@ export async function restartService(
 ): Promise<void> {
   const response = await withDaemonBootstrap(
     () =>
-      sendIpcRequest<unknown>(
+      sendIpcRequest(
         { Restart: { name: serviceName, project_path: projectPath } },
         { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
       ),
     options.bootstrap ?? true,
   );
-  unwrapIpcResponse<void>(response, "Ok");
+  unwrapIpcResponse(response, "Ok");
 }
 
 /**
@@ -376,7 +374,7 @@ export async function getProjectLogs(
       Logs: {
         service: options.service ?? null,
         project_path: projectPath,
-        mode: "Snapshot",
+        mode: "snapshot",
       },
     },
     options,

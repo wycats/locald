@@ -15,8 +15,8 @@ const VSCODE_GENERATED_PATH: &str = "locald-vscode/src/generated/wire-types.ts";
 
 pub fn run(sh: &Shell, check: bool) -> Result<()> {
     let repo_root = sh.current_dir();
-    let dashboard_content = render_wire_types(Style::Dashboard)?;
-    let vscode_content = render_wire_types(Style::Vscode)?;
+    let dashboard_content = render_wire_types::<WireTypeBundle>(Style::Dashboard)?;
+    let vscode_content = render_wire_types::<VscodeWireTypeBundle>(Style::Vscode)?;
 
     let targets = [
         (
@@ -107,8 +107,16 @@ struct WireTypeBundle {
     ensure_project_superseded: locald_core::ipc::EnsureProjectSuperseded,
 }
 
-fn render_wire_types(style: Style) -> Result<String> {
-    let root = serde_json::to_value(schemars::schema_for!(WireTypeBundle))?;
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct VscodeWireTypeBundle {
+    shared: WireTypeBundle,
+    ipc_request: locald_core::ipc::IpcRequest,
+    ipc_response: locald_core::ipc::IpcResponse,
+}
+
+fn render_wire_types<T: JsonSchema>(style: Style) -> Result<String> {
+    let root = serde_json::to_value(schemars::schema_for!(T))?;
     let defs = root
         .get("$defs")
         .or_else(|| root.get("definitions"))
@@ -117,6 +125,9 @@ fn render_wire_types(style: Style) -> Result<String> {
 
     let mut ordered = BTreeMap::new();
     for (name, schema) in defs {
+        if name == "WireTypeBundle" {
+            continue;
+        }
         ordered.insert(name.as_str(), schema);
     }
 
@@ -156,6 +167,29 @@ fn emit_definition(out: &mut String, name: &str, schema: &Value, style: Style) -
                 let suffix = if idx + 1 == variants.len() { ";" } else { "" };
                 writeln!(out, "{}| {q}{variant}{q}{suffix}", style.indent())?;
             }
+        }
+        return Ok(());
+    }
+
+    if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
+        let mut rendered_variants = Vec::with_capacity(one_of.len());
+        for entry in one_of {
+            let (ts_type, nullable) = render_type(entry, style)?;
+            let full = if nullable {
+                format!("{ts_type} | null")
+            } else {
+                ts_type
+            };
+            rendered_variants.push(full);
+        }
+        writeln!(out, "export type {name} =")?;
+        for (idx, variant) in rendered_variants.iter().enumerate() {
+            let suffix = if idx + 1 == rendered_variants.len() {
+                ";"
+            } else {
+                ""
+            };
+            writeln!(out, "{}| {variant}{suffix}", style.indent())?;
         }
         return Ok(());
     }
@@ -268,6 +302,24 @@ fn render_type(schema: &Value, style: Style) -> Result<(String, bool)> {
         return Ok((joined, false));
     }
 
+    if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
+        let mut nullable = false;
+        let mut parts = Vec::new();
+        for variant in one_of {
+            if is_null_schema(variant) {
+                nullable = true;
+            } else {
+                let (part, inner_null) = render_type(variant, style)?;
+                nullable |= inner_null;
+                parts.push(part);
+            }
+        }
+        if parts.is_empty() {
+            return Ok(("null".to_owned(), false));
+        }
+        return Ok((parts.join(" | "), nullable));
+    }
+
     if let Some(type_val) = obj.get("type") {
         match type_val {
             Value::String(kind) => return render_primitive(kind, obj, style),
@@ -320,6 +372,25 @@ fn render_primitive(kind: &str, obj: &Map<String, Value>, style: Style) -> Resul
             Ok((format!("{inner}[]"), false))
         }
         "object" => {
+            if let Some(properties) = obj.get("properties").and_then(Value::as_object) {
+                let required = obj
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let mut fields = Vec::with_capacity(properties.len());
+                for (prop_name, prop_schema) in properties {
+                    let is_required = required.contains(&prop_name.as_str());
+                    let (ts_type, nullable) = render_type(prop_schema, style)?;
+                    let optional = if is_required { "" } else { "?" };
+                    let null_suffix = if nullable { " | null" } else { "" };
+                    fields.push(format!("{prop_name}{optional}: {ts_type}{null_suffix}"));
+                }
+                if fields.is_empty() {
+                    return Ok(("Record<string, never>".to_owned(), false));
+                }
+                return Ok((format!("{{ {} }}", fields.join("; ")), false));
+            }
             if let Some(additional) = obj.get("additionalProperties")
                 && additional.is_object()
             {
@@ -347,3 +418,37 @@ fn is_null_schema(value: &Value) -> bool {
 
 #[allow(dead_code)]
 fn _assert_paths(_: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vscode_bundle_renders_typed_ipc_envelopes_and_lowercase_log_mode() {
+        let rendered =
+            render_wire_types::<VscodeWireTypeBundle>(Style::Vscode).expect("render vscode types");
+
+        assert!(rendered.contains("export type IpcRequest ="));
+        assert!(rendered.contains("| \"Ping\""));
+        assert!(rendered.contains(
+            "| { EditorEnsureProject: { editor: EditorSession; project_path: string; respect_pause?: boolean } }"
+        ));
+        assert!(rendered.contains("export type LogMode = \"follow\" | \"snapshot\";"));
+        assert!(rendered.contains("export type IpcResponse ="));
+        assert!(rendered.contains("| \"Ok\""));
+        assert!(rendered.contains("| { ProjectEnsured: EnsureProjectResult }"));
+        assert!(rendered.contains("| { ProjectEnsureSuperseded: EnsureProjectSuperseded }"));
+        assert!(rendered.contains("| { Error: IpcError }"));
+        assert!(!rendered.contains("WireTypeBundle"));
+    }
+
+    #[test]
+    fn dashboard_bundle_omits_uds_ipc_envelopes() {
+        let rendered =
+            render_wire_types::<WireTypeBundle>(Style::Dashboard).expect("render dashboard types");
+
+        assert!(!rendered.contains("export type IpcRequest"));
+        assert!(!rendered.contains("export type IpcResponse"));
+        assert!(rendered.contains("export interface ProjectStatusInfo {"));
+    }
+}
