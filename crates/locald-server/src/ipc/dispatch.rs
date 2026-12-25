@@ -256,11 +256,18 @@ pub(super) async fn handle_connection(
         IpcRequest::EditorEnsureProject {
             project_path,
             editor,
-        } => match auth::validate_editor_session(&stream, &editor) {
+            respect_pause,
+        } => match auth::validate_editor_session(&stream, &editor).await {
             Ok(()) => {
-                let result = manager
-                    .editor_ensure_project(project_path.clone(), &editor)
-                    .await;
+                let result = if respect_pause {
+                    manager
+                        .editor_ensure_project_respecting_pause(project_path.clone(), &editor)
+                        .await
+                } else {
+                    manager
+                        .editor_ensure_project(project_path.clone(), &editor)
+                        .await
+                };
                 ensure_project_response(&manager, &project_path, result).await
             }
             Err(error) => unauthorized_error(&error),
@@ -268,7 +275,7 @@ pub(super) async fn handle_connection(
         IpcRequest::EditorRenewProject {
             project_path,
             editor,
-        } => match auth::validate_editor_session(&stream, &editor) {
+        } => match auth::validate_editor_session(&stream, &editor).await {
             Ok(()) => map_or_error(
                 manager.editor_renew_project(&project_path, &editor).await,
                 |renewed| {
@@ -286,7 +293,7 @@ pub(super) async fn handle_connection(
         IpcRequest::EditorReleaseProject {
             project_path,
             editor,
-        } => match auth::validate_editor_session(&stream, &editor) {
+        } => match auth::validate_editor_session(&stream, &editor).await {
             Ok(()) => ok_or_error(manager.editor_release_project(project_path, &editor).await),
             Err(error) => unauthorized_error(&error),
         },

@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  IpcProtocolError,
   isDaemonUnavailableError,
+  sendIpcNdjsonRequest,
   sendIpcRequest,
   unwrapIpcResponse,
 } from "../src/ipc-client.js";
-import { stopProject } from "../src/plumbing.js";
 
 test("sendIpcRequest round-trips JSON over a Unix socket", async () => {
   const dir = mkdtempSync(join(tmpdir(), "locald-vscode-ipc-"));
@@ -43,12 +44,35 @@ test("sendIpcRequest round-trips JSON over a Unix socket", async () => {
     assert.deepEqual(JSON.parse(received), {
       ProjectStatus: { project_path: "/tmp/app" },
     });
-    const status = unwrapIpcResponse<{ project_name: string; is_running: boolean }>(
-      response,
-      "ProjectStatus",
-    );
+    const status = unwrapIpcResponse<{
+      project_name: string;
+      is_running: boolean;
+    }>(response, "ProjectStatus");
     assert.equal(status.project_name, "app");
     assert.equal(status.is_running, true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sendIpcNdjsonRequest parses newline-delimited JSON records", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "locald-vscode-ndjson-"));
+  const socketPath = join(dir, "locald.sock");
+  const server = createServer((socket) => {
+    socket.resume();
+    socket.on("end", () => {
+      socket.end('{"a":1}\n{"a":2}\n');
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  try {
+    const lines = await sendIpcNdjsonRequest<{ a: number }>(
+      { Logs: { service: null, project_path: "/tmp/app", mode: "Snapshot" } },
+      { socketPath },
+    );
+    assert.deepEqual(lines, [{ a: 1 }, { a: 2 }]);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
@@ -66,7 +90,7 @@ test("sendIpcRequest classifies missing socket as DaemonUnavailableError", async
   );
 });
 
-test("unwrapIpcResponse throws daemon Error variant message", () => {
+test("unwrapIpcResponse preserves structured error codes and next steps", () => {
   assert.throws(
     () =>
       unwrapIpcResponse(
@@ -79,35 +103,17 @@ test("unwrapIpcResponse throws daemon Error variant message", () => {
         },
         "ProjectStatus",
       ),
-    /Service web not found \(Run locald up first\)/,
+    (error: unknown) =>
+      error instanceof IpcProtocolError &&
+      error.code === "service_not_found" &&
+      error.nextStep === "Run locald up first" &&
+      /Service web not found \(Run locald up first\)/.test(error.message),
   );
   assert.throws(
     () => unwrapIpcResponse({ Error: "project not found" }, "ProjectStatus"),
-    /project not found/,
+    (error: unknown) =>
+      error instanceof IpcProtocolError &&
+      error.code === "internal" &&
+      /project not found/.test(error.message),
   );
-});
-
-test("stopProject sends the PauseProject IPC variant", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "locald-vscode-pause-"));
-  const socketPath = join(dir, "locald.sock");
-  let received = "";
-  const server = createServer((socket) => {
-    socket.on("data", (chunk) => {
-      received += chunk.toString("utf8");
-    });
-    socket.on("end", () => {
-      socket.end(JSON.stringify("Ok"));
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-  try {
-    await stopProject("/tmp/app", { socketPath });
-    assert.deepEqual(JSON.parse(received), {
-      PauseProject: { project_path: "/tmp/app" },
-    });
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    rmSync(dir, { recursive: true, force: true });
-  }
 });

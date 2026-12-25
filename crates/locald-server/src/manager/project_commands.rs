@@ -31,6 +31,7 @@ use std::time::SystemTime;
 
 pub(super) enum EnsureProjectIntent {
     Demand(DemandKey),
+    DemandRespectingPause(DemandKey),
     KeepAvailable,
 }
 
@@ -99,6 +100,24 @@ impl ProcessManager {
     ) -> Result<EnsureProjectResult> {
         self.ensure_project_with_trusted_launch_path(project_path, demand, None, None, false, None)
             .await
+    }
+
+    /// Acquire or renew an ambient editor demand while respecting an explicit
+    /// project Pause barrier.
+    pub(super) async fn ensure_project_respecting_pause(
+        &self,
+        project_path: PathBuf,
+        demand: DemandKey,
+    ) -> Result<EnsureProjectResult> {
+        self.ensure_project_with_intent(
+            project_path,
+            EnsureProjectIntent::DemandRespectingPause(demand),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
     }
 
     /// Resume the active project that owns one concrete domain and wait for readiness.
@@ -301,6 +320,27 @@ impl ProcessManager {
             "project identity changed during ensure: expected {instance_id}, discovered {}",
             target.instance_id
         );
+        if matches!(&intent, EnsureProjectIntent::DemandRespectingPause(_))
+            && self.availability.record_exists(instance_id).await?
+        {
+            let availability = self
+                .availability
+                .load(instance_id)
+                .await?
+                .snapshot()
+                .await?;
+            if availability.is_paused() {
+                drop(publication_guard);
+                drop(pending_initial);
+                return Err(Self::availability_start_superseded(
+                    instance_id,
+                    ConvergenceDecision::EnsureDown,
+                    &availability,
+                    self.availability.now(),
+                )
+                .into());
+            }
+        }
         let mut batch = AvailabilityBatch::new(self.availability.now());
         let trusted_launch_path = if agent_conversation.is_some()
             && self
@@ -317,7 +357,10 @@ impl ProcessManager {
         }
         batch.push(match intent {
             EnsureProjectIntent::KeepAvailable => AvailabilityBatchOperation::SetAlwaysOn(true),
-            EnsureProjectIntent::Demand(demand) => AvailabilityBatchOperation::EnsureDemand(demand),
+            EnsureProjectIntent::Demand(demand)
+            | EnsureProjectIntent::DemandRespectingPause(demand) => {
+                AvailabilityBatchOperation::EnsureDemand(demand)
+            }
         });
         let durability_error = self
             .commit_project_lifecycle_change_locked(&publication_guard, target, &batch, |_| false)
@@ -675,11 +718,18 @@ impl ProcessManager {
                 availability.renew_demand(demand).await,
             )?;
             drop(publication_guard);
+            // Extending an already-live lease does not transition desired
+            // availability, so avoid blocking passive 30s heartbeats behind
+            // per-instance runtime locks and host syncs.
+            if matches!(result, Some(RenewDemandResult::Renewed(_))) {
+                AvailabilityRuntime::surface_availability_durability(Ok(()), durability_error)?;
+                return Ok(true);
+            }
             let convergence = self
                 .converge_managed_instance_automatic(instance_id, None, false, false)
                 .await;
             AvailabilityRuntime::surface_availability_durability(convergence, durability_error)?;
-            Ok(matches!(result, Some(RenewDemandResult::Renewed(_))))
+            Ok(false)
         })
         .await
     }

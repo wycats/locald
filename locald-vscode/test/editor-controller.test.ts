@@ -1,30 +1,57 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { EnsureEditorOutcome } from "../src/daemon-client.js";
 import {
   EDITOR_RENEWAL_INTERVAL_MS,
   EditorAvailabilityController,
   type EditorLifecycleClient,
 } from "../src/editor-controller.js";
-import type { EnsureProjectResult } from "../src/plumbing.js";
+import { DaemonUnavailableError } from "../src/ipc-client.js";
+import type { WorkspaceTarget } from "../src/project-selection.js";
 
-function ready(projectPath: string): EnsureProjectResult {
+function ready(projectPath: string): EnsureEditorOutcome {
   return {
-    project_path: projectPath,
-    project_name: "project",
-    state: "ready",
-    services: [],
-    urls: [],
+    kind: "ready",
+    result: {
+      project_path: projectPath,
+      project_name: "project",
+      state: "ready",
+      services: [],
+      urls: [],
+    },
   };
 }
 
-function setup(initialPath = "/work/project") {
-  let projectPath: string | undefined = initialPath;
+function paused(projectPath: string): EnsureEditorOutcome {
+  return {
+    kind: "superseded",
+    superseded: {
+      project_path: projectPath,
+      project_name: "project",
+      state: "paused",
+      reasons: [{ code: "paused", message: "Project is paused" }],
+    },
+  };
+}
+
+function single(projectPath: string): WorkspaceTarget {
+  return {
+    kind: "single",
+    projectPath,
+    allProjects: [projectPath],
+  };
+}
+
+function setup(initialTarget: WorkspaceTarget = single("/work/project")) {
+  let target: WorkspaceTarget = initialTarget;
   let scheduledRenewal: (() => void) | undefined;
-  let cancelled = false;
+  let heartbeatActive = false;
+  let cancelledCount = 0;
   const calls: string[] = [];
   const client: EditorLifecycleClient = {
-    async ensure(path, windowId, hostPid) {
-      calls.push(`ensure:${path}:${windowId}:${hostPid}`);
+    async ensure(path, windowId, hostPid, options) {
+      const mode = options?.respectPause ? "ambient" : "explicit";
+      calls.push(`ensure:${mode}:${path}:${windowId}:${hostPid}`);
       return ready(path);
     },
     async renew(path, windowId, hostPid) {
@@ -37,14 +64,16 @@ function setup(initialPath = "/work/project") {
   const controller = new EditorAvailabilityController({
     windowId: "window-a",
     hostPid: 42,
-    resolveProject: async () => projectPath,
+    resolveTarget: async () => target,
     client,
     log: { info() {}, warn() {} },
     scheduleRenewal(renew, intervalMs) {
       assert.equal(intervalMs, EDITOR_RENEWAL_INTERVAL_MS);
       scheduledRenewal = renew;
+      heartbeatActive = true;
       return () => {
-        cancelled = true;
+        heartbeatActive = false;
+        cancelledCount += 1;
       };
     },
   });
@@ -55,29 +84,84 @@ function setup(initialPath = "/work/project") {
     get scheduledRenewal() {
       return scheduledRenewal;
     },
-    set projectPath(path: string | undefined) {
-      projectPath = path;
+    get heartbeatActive() {
+      return heartbeatActive;
     },
-    get cancelled() {
-      return cancelled;
+    get cancelledCount() {
+      return cancelledCount;
+    },
+    set target(next: WorkspaceTarget) {
+      target = next;
     },
   };
 }
 
-test("activation ensures readiness with authenticated window provenance", async () => {
+test("activation ensures readiness with respectPause and starts heartbeat", async () => {
   const fixture = setup();
 
-  const result = await fixture.controller.activate();
+  const outcome = await fixture.controller.activate();
 
-  assert.equal(result?.state, "ready");
+  assert.equal(outcome?.kind, "ready");
   assert.equal(fixture.controller.projectPath, "/work/project");
+  assert.equal(fixture.heartbeatActive, true);
   assert.deepEqual(fixture.calls, [
-    "ensure:/work/project:window-a:42",
+    "ensure:ambient:/work/project:window-a:42",
   ]);
-  assert.ok(fixture.scheduledRenewal);
 });
 
-test("heartbeat passively renews without performing a semantic ensure", async () => {
+test("activation stays completely inert on non-locald workspaces", async () => {
+  const fixture = setup({ kind: "none" });
+
+  const outcome = await fixture.controller.activate();
+
+  assert.equal(outcome, undefined);
+  assert.equal(fixture.controller.hasProjects, false);
+  assert.equal(fixture.heartbeatActive, false);
+  assert.deepEqual(fixture.calls, []);
+});
+
+test("activation stays quiet and inert on unfocused multi-project windows", async () => {
+  const fixture = setup({
+    kind: "multiple",
+    projectPaths: ["/work/one", "/work/two"],
+  });
+
+  const outcome = await fixture.controller.activate();
+
+  assert.equal(outcome, undefined);
+  assert.equal(fixture.controller.hasProjects, true);
+  assert.deepEqual(fixture.controller.workspaceProjects, [
+    "/work/one",
+    "/work/two",
+  ]);
+  assert.equal(fixture.controller.projectPath, undefined);
+  assert.equal(fixture.heartbeatActive, false);
+  assert.deepEqual(fixture.calls, []);
+});
+
+test("paused project stays tracked without starting heartbeat until explicitly resumed", async () => {
+  const fixture = setup();
+  fixture.client.ensure = async (path, windowId, hostPid, options) => {
+    const mode = options?.respectPause ? "ambient" : "explicit";
+    fixture.calls.push(`ensure:${mode}:${path}:${windowId}:${hostPid}`);
+    return options?.respectPause ? paused(path) : ready(path);
+  };
+
+  const ambient = await fixture.controller.activate();
+  assert.equal(ambient?.kind, "superseded");
+  assert.equal(fixture.controller.projectPath, "/work/project");
+  assert.equal(fixture.heartbeatActive, false);
+
+  const resumed = await fixture.controller.ensureExplicit("explicit resume");
+  assert.equal(resumed?.kind, "ready");
+  assert.equal(fixture.heartbeatActive, true);
+  assert.deepEqual(fixture.calls, [
+    "ensure:ambient:/work/project:window-a:42",
+    "ensure:explicit:/work/project:window-a:42",
+  ]);
+});
+
+test("heartbeat passively renews without performing an ensure", async () => {
   const fixture = setup();
   await fixture.controller.activate();
 
@@ -85,238 +169,181 @@ test("heartbeat passively renews without performing a semantic ensure", async ()
   await fixture.controller.releaseCurrent();
 
   assert.deepEqual(fixture.calls, [
-    "ensure:/work/project:window-a:42",
+    "ensure:ambient:/work/project:window-a:42",
     "renew:/work/project:window-a:42",
     "release:/work/project:window-a:42",
   ]);
 });
 
-test("refocus performs a semantic ensure that can cross a pause barrier", async () => {
-  const fixture = setup();
-  await fixture.controller.activate();
-
-  await fixture.controller.ensureCurrent("window refocus");
-
-  assert.deepEqual(fixture.calls, [
-    "ensure:/work/project:window-a:42",
-    "ensure:/work/project:window-a:42",
-  ]);
-});
-
 test("changing projects ensures the new project before releasing the old one", async () => {
-  const fixture = setup("/work/one");
+  const fixture = setup(single("/work/one"));
   await fixture.controller.activate();
-  fixture.projectPath = "/work/two";
+  fixture.target = single("/work/two");
 
-  await fixture.controller.ensureCurrent("active editor change");
+  await fixture.controller.syncCurrent("active editor change");
 
   assert.equal(fixture.controller.projectPath, "/work/two");
   assert.deepEqual(fixture.calls, [
-    "ensure:/work/one:window-a:42",
-    "ensure:/work/two:window-a:42",
+    "ensure:ambient:/work/one:window-a:42",
+    "ensure:ambient:/work/two:window-a:42",
     "release:/work/one:window-a:42",
   ]);
 });
 
 test("canonical project paths prevent alias switches from releasing the live demand", async () => {
-  const fixture = setup("/work/project-alias");
-  fixture.client.ensure = async (path, windowId, hostPid) => {
-    fixture.calls.push(`ensure:${path}:${windowId}:${hostPid}`);
+  const fixture = setup(single("/work/project-alias"));
+  fixture.client.ensure = async (path, windowId, hostPid, options) => {
+    const mode = options?.respectPause ? "ambient" : "explicit";
+    fixture.calls.push(`ensure:${mode}:${path}:${windowId}:${hostPid}`);
     return ready("/work/project");
   };
 
   await fixture.controller.activate();
-  fixture.projectPath = "/work/other-project-alias";
-  await fixture.controller.ensureCurrent("workspace folder change");
+  fixture.target = single("/work/other-project-alias");
+  await fixture.controller.syncCurrent("workspace folder change");
 
   assert.equal(fixture.controller.projectPath, "/work/project");
   assert.deepEqual(fixture.calls, [
-    "ensure:/work/project-alias:window-a:42",
-    "ensure:/work/other-project-alias:window-a:42",
+    "ensure:ambient:/work/project-alias:window-a:42",
+    "ensure:ambient:/work/other-project-alias:window-a:42",
   ]);
 });
 
-test("daemon recovery semantically restores an expired editor demand", async () => {
+test("explicit ensure for a sibling project does not steal the focused editor project", async () => {
+  const fixture = setup(single("/work/focused"));
+  await fixture.controller.activate();
+
+  const outcome = await fixture.controller.ensureExplicit(
+    "language-model readiness request",
+    "/work/sibling",
+  );
+
+  assert.equal(outcome?.kind, "ready");
+  assert.equal(fixture.controller.projectPath, "/work/focused");
+  assert.deepEqual(fixture.calls, [
+    "ensure:ambient:/work/focused:window-a:42",
+    "ensure:explicit:/work/sibling:window-a:42",
+  ]);
+});
+
+test("daemon recovery restores demand unless the project is paused", async () => {
   const fixture = setup();
   await fixture.controller.activate();
 
-  await fixture.controller.recoverAfterDaemonReconnect(false);
+  const pausedResult = await fixture.controller.recoverAfterDaemonReconnect(true);
+  assert.equal(pausedResult, undefined);
+  assert.equal(fixture.heartbeatActive, false);
 
+  const recovered = await fixture.controller.recoverAfterDaemonReconnect(false);
+  assert.equal(recovered?.kind, "ready");
+  assert.equal(fixture.heartbeatActive, true);
   assert.deepEqual(fixture.calls, [
-    "ensure:/work/project:window-a:42",
-    "ensure:/work/project:window-a:42",
+    "ensure:ambient:/work/project:window-a:42",
+    "ensure:ambient:/work/project:window-a:42",
   ]);
 });
 
-test("daemon recovery preserves an explicit project pause", async () => {
-  const fixture = setup();
+test("failed project switch renews both confirmed and possibly-published demands, then cleans up on success", async () => {
+  const fixture = setup(single("/work/one"));
   await fixture.controller.activate();
-
-  const result = await fixture.controller.recoverAfterDaemonReconnect(true);
-
-  assert.equal(result, undefined);
-  assert.deepEqual(fixture.calls, [
-    "ensure:/work/project:window-a:42",
-  ]);
-});
-
-test("restart work keeps its original project target until readiness returns", async () => {
-  const fixture = setup("/work/one");
-  await fixture.controller.activate();
-  let queuedSwitch: Promise<EnsureProjectResult | undefined> | undefined;
-
-  const result = await fixture.controller.withCurrentProject(
-    "prepare restart",
-    async (initial, ensureTarget) => {
-      assert.equal(initial.project_path, "/work/one");
-      fixture.projectPath = "/work/two";
-      queuedSwitch = fixture.controller.ensureCurrent("active editor change");
-      return ensureTarget("wait for restart");
-    },
-  );
-  await queuedSwitch;
-
-  assert.equal(result?.project_path, "/work/one");
-  assert.equal(fixture.controller.projectPath, "/work/two");
-  assert.deepEqual(fixture.calls, [
-    "ensure:/work/one:window-a:42",
-    "ensure:/work/one:window-a:42",
-    "ensure:/work/one:window-a:42",
-    "ensure:/work/two:window-a:42",
-    "release:/work/one:window-a:42",
-  ]);
-});
-
-test("heartbeat renews the fixed target during long restart work", async () => {
-  const fixture = setup("/work/one");
-  await fixture.controller.activate();
-  let finishRestart: (() => void) | undefined;
-  let restartStarted: (() => void) | undefined;
-  const started = new Promise<void>((resolve) => {
-    restartStarted = resolve;
-  });
-  const restartGate = new Promise<void>((resolve) => {
-    finishRestart = resolve;
-  });
-
-  const restart = fixture.controller.withCurrentProject(
-    "prepare restart",
-    async (initial) => {
-      restartStarted?.();
-      await restartGate;
-      return initial;
-    },
-  );
-  await started;
-
-  await fixture.controller.renewCurrent();
-
-  assert.deepEqual(fixture.calls, [
-    "ensure:/work/one:window-a:42",
-    "ensure:/work/one:window-a:42",
-    "renew:/work/one:window-a:42",
-  ]);
-
-  finishRestart?.();
-  await restart;
-});
-
-test("failed project switch renews both confirmed and possibly-published demands", async () => {
-  const fixture = setup("/work/one");
-  await fixture.controller.activate();
-  fixture.projectPath = "/work/two";
-  fixture.client.ensure = async (path, windowId, hostPid) => {
-    fixture.calls.push(`ensure:${path}:${windowId}:${hostPid}`);
-    throw new Error("readiness failed");
-  };
-
-  await assert.rejects(
-    fixture.controller.ensureCurrent("active editor change"),
-    /readiness failed/,
-  );
-  await fixture.controller.renewCurrent();
-
-  assert.equal(fixture.controller.projectPath, "/work/one");
-  assert.deepEqual(fixture.calls, [
-    "ensure:/work/one:window-a:42",
-    "ensure:/work/two:window-a:42",
-    "renew:/work/two:window-a:42",
-    "renew:/work/one:window-a:42",
-  ]);
-});
-
-test("failed initial readiness keeps a possibly-published demand renewable", async () => {
-  const fixture = setup("/work/one");
-  fixture.client.ensure = async (path, windowId, hostPid) => {
-    fixture.calls.push(`ensure:${path}:${windowId}:${hostPid}`);
-    throw new Error("readiness failed");
-  };
-
-  await assert.rejects(fixture.controller.activate(), /readiness failed/);
-  await fixture.controller.renewCurrent();
-  await fixture.controller.releaseCurrent();
-
-  assert.equal(fixture.controller.projectPath, undefined);
-  assert.deepEqual(fixture.calls, [
-    "ensure:/work/one:window-a:42",
-    "renew:/work/one:window-a:42",
-    "release:/work/one:window-a:42",
-  ]);
-});
-
-test("successful selection releases earlier uncertain demands", async () => {
-  const fixture = setup("/work/one");
-  await fixture.controller.activate();
-  fixture.projectPath = "/work/two";
-  fixture.client.ensure = async (path, windowId, hostPid) => {
-    fixture.calls.push(`ensure:${path}:${windowId}:${hostPid}`);
+  fixture.target = single("/work/two");
+  fixture.client.ensure = async (path, windowId, hostPid, options) => {
+    const mode = options?.respectPause ? "ambient" : "explicit";
+    fixture.calls.push(`ensure:${mode}:${path}:${windowId}:${hostPid}`);
     if (path === "/work/two") {
       throw new Error("readiness failed");
     }
     return ready(path);
   };
+
   await assert.rejects(
-    fixture.controller.ensureCurrent("active editor change"),
+    fixture.controller.syncCurrent("active editor change"),
     /readiness failed/,
   );
+  await fixture.controller.renewCurrent();
 
-  fixture.projectPath = "/work/three";
-  await fixture.controller.ensureCurrent("active editor change");
+  fixture.target = single("/work/three");
+  await fixture.controller.syncCurrent("active editor change");
   await fixture.controller.renewCurrent();
 
   assert.equal(fixture.controller.projectPath, "/work/three");
   assert.deepEqual(fixture.calls, [
-    "ensure:/work/one:window-a:42",
-    "ensure:/work/two:window-a:42",
-    "ensure:/work/three:window-a:42",
+    "ensure:ambient:/work/one:window-a:42",
+    "ensure:ambient:/work/two:window-a:42",
+    "renew:/work/two:window-a:42",
+    "renew:/work/one:window-a:42",
+    "ensure:ambient:/work/three:window-a:42",
     "release:/work/two:window-a:42",
     "release:/work/one:window-a:42",
     "renew:/work/three:window-a:42",
   ]);
 });
 
-test("leaving the last locald workspace releases the window demand", async () => {
+test("daemon-unavailable error does not schedule futile renewal heartbeats", async () => {
+  const fixture = setup();
+  fixture.client.ensure = async () => {
+    const cause = Object.assign(new Error("connect ENOENT"), {
+      code: "ENOENT",
+    });
+    throw new DaemonUnavailableError("/tmp/locald.sock", cause);
+  };
+
+  await assert.rejects(fixture.controller.activate(), DaemonUnavailableError);
+  assert.equal(fixture.controller.projectPath, "/work/project");
+  assert.equal(fixture.heartbeatActive, false);
+});
+
+test("markPaused stops heartbeat immediately while keeping tracked project", async () => {
   const fixture = setup();
   await fixture.controller.activate();
-  fixture.projectPath = undefined;
+  assert.equal(fixture.heartbeatActive, true);
 
-  const result = await fixture.controller.ensureCurrent(
+  fixture.controller.markPaused("/work/project");
+  assert.equal(fixture.heartbeatActive, false);
+  assert.equal(fixture.controller.projectPath, "/work/project");
+});
+
+test("releaseForShutdown releases immediately without wedging behind a stalled ensure", async () => {
+  const fixture = setup(single("/work/one"));
+  await fixture.controller.activate();
+
+  let resolveStalled: (() => void) | undefined;
+  fixture.target = single("/work/two");
+  fixture.client.ensure = async (path, windowId, hostPid, options) => {
+    const mode = options?.respectPause ? "ambient" : "explicit";
+    fixture.calls.push(`ensure:${mode}:${path}:${windowId}:${hostPid}`);
+    await new Promise<void>((resolve) => {
+      resolveStalled = resolve;
+    });
+    return ready(path);
+  };
+
+  const stalledEnsure = fixture.controller.syncCurrent("active editor change");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  await fixture.controller.releaseForShutdown();
+  assert.equal(fixture.heartbeatActive, false);
+  assert.ok(fixture.calls.includes("release:/work/one:window-a:42"));
+  assert.ok(fixture.calls.includes("release:/work/two:window-a:42"));
+
+  resolveStalled?.();
+  await stalledEnsure.catch(() => undefined);
+});
+
+test("leaving the last locald workspace releases demand and stops heartbeat", async () => {
+  const fixture = setup();
+  await fixture.controller.activate();
+  fixture.target = { kind: "none" };
+
+  const outcome = await fixture.controller.syncCurrent(
     "workspace folder change",
   );
 
-  assert.equal(result, undefined);
+  assert.equal(outcome, undefined);
   assert.equal(fixture.controller.projectPath, undefined);
+  assert.equal(fixture.heartbeatActive, false);
   assert.deepEqual(fixture.calls, [
-    "ensure:/work/project:window-a:42",
+    "ensure:ambient:/work/project:window-a:42",
     "release:/work/project:window-a:42",
   ]);
-});
-
-test("dispose cancels heartbeat scheduling", async () => {
-  const fixture = setup();
-  await fixture.controller.activate();
-
-  fixture.controller.dispose();
-
-  assert.equal(fixture.cancelled, true);
 });

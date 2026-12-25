@@ -156,6 +156,64 @@ async fn semantic_editor_ensure_resumes_pause_and_waits_for_readiness() {
 }
 
 #[tokio::test]
+async fn ambient_editor_ensure_starts_stopped_projects_but_respects_explicit_pause() {
+    let dir = tempdir().expect("create temporary directory");
+    let project_path = dir.path().join("ambient-editor-project");
+    let (mut manager, instance_id, _availability_data_dir) =
+        availability_manager(dir.path(), &project_path, "ambient-editor").await;
+    manager.set_http_port(Some(80)).await;
+    manager.set_https_port(Some(443)).await;
+    write_availability_worker_config(
+        &project_path,
+        "ambient-editor",
+        "ambient-editor.localhost",
+        &["web"],
+    );
+    manager.factories.insert(
+        0,
+        MockServiceFactory::retry_prepare(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+        ),
+    );
+    let editor = EditorSession::new("window-ambient".to_owned(), std::process::id())
+        .expect("construct editor session");
+
+    let ensured = manager
+        .editor_ensure_project_respecting_pause(project_path.clone(), &editor)
+        .await
+        .expect("ambient editor ensure starts an unpaused stopped project");
+    assert_eq!(ensured.state, EnsureProjectState::Ready);
+    assert!(manager.project_runtime_is_ready(instance_id).await);
+
+    manager
+        .project_pause_availability(&project_path)
+        .await
+        .expect("pause project");
+    assert!(!manager.project_runtime_exists(instance_id).await);
+
+    let err = manager
+        .editor_ensure_project_respecting_pause(project_path.clone(), &editor)
+        .await
+        .expect_err("ambient editor ensure must preserve an explicit Pause barrier");
+    let superseded = manager
+        .ensure_project_superseded_result(&project_path, &err)
+        .await
+        .expect("project superseded result")
+        .expect("ambient pause preservation projects as superseded");
+    assert_eq!(superseded.state, ProjectLifecycleState::Paused);
+    assert_eq!(superseded.project_path, ensured.project_path);
+    assert!(!manager.project_runtime_exists(instance_id).await);
+
+    let resumed = manager
+        .editor_ensure_project(project_path, &editor)
+        .await
+        .expect("explicit editor ensure still resumes a paused project");
+    assert_eq!(resumed.state, EnsureProjectState::Ready);
+    assert!(manager.project_runtime_is_ready(instance_id).await);
+}
+
+#[tokio::test]
 async fn semantic_editor_ensure_waits_for_https_proxy_startup() {
     let dir = tempdir().expect("create temporary directory");
     let project_path = dir.path().join("editor-proxy-startup-project");

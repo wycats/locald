@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use locald_core::DemandKey;
 use locald_core::project::EditorSession;
-use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::net::UnixStream;
 
 pub(super) fn authenticated_peer_pid(stream: &UnixStream) -> Result<u32> {
@@ -143,16 +143,18 @@ pub(super) fn validate_editor_process_chain(
     host_pid: u32,
     expected_uid: u32,
 ) -> Result<()> {
-    let system = System::new_with_specifics(
-        RefreshKind::nothing().with_processes(
-            ProcessRefreshKind::nothing()
-                .with_user(UpdateKind::OnlyIfNotSet)
-                .with_cmd(UpdateKind::OnlyIfNotSet)
-                .with_exe(UpdateKind::OnlyIfNotSet),
-        ),
-    );
+    let mut system = System::new();
     let peer = sysinfo::Pid::from_u32(peer_pid);
     let host = sysinfo::Pid::from_u32(host_pid);
+    let pids: &[sysinfo::Pid] = if peer == host { &[peer] } else { &[peer, host] };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(pids),
+        false,
+        ProcessRefreshKind::nothing()
+            .with_user(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_exe(UpdateKind::OnlyIfNotSet),
+    );
     let peer_process = system
         .process(peer)
         .context("kernel-authenticated editor IPC peer process was no longer live")?;
@@ -204,6 +206,20 @@ where
     Ok(())
 }
 
-pub(super) fn validate_editor_session(stream: &UnixStream, editor: &EditorSession) -> Result<()> {
-    validate_editor_session_with(stream, editor, validate_editor_process_chain)
+pub(super) async fn validate_editor_session(
+    stream: &UnixStream,
+    editor: &EditorSession,
+) -> Result<()> {
+    let mut validated_pids = None;
+    validate_editor_session_with(stream, editor, |peer_pid, host_pid, daemon_uid| {
+        validated_pids = Some((peer_pid, host_pid, daemon_uid));
+        Ok(())
+    })?;
+    let (peer_pid, host_pid, daemon_uid) =
+        validated_pids.context("editor session validation did not capture peer credentials")?;
+    tokio::task::spawn_blocking(move || {
+        validate_editor_process_chain(peer_pid, host_pid, daemon_uid)
+    })
+    .await
+    .context("editor process verification task failed")?
 }

@@ -1,6 +1,14 @@
-export const LOCALD_CONFIG_GLOB = "**/{locald.toml,Procfile}";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+
+/**
+ * Explicit opt-in configuration file for automatic workspace discovery.
+ * Bare Procfiles are intentionally excluded from automatic activation/discovery
+ * so opening an arbitrary repo with a Heroku/Foreman Procfile never auto-starts
+ * services without explicit user action.
+ */
+export const LOCALD_CONFIG_GLOB = "**/locald.toml";
 export const LOCALD_CONFIG_EXCLUDE =
-  "**/{.git,node_modules,target,dist,build,.next}/**";
+  "**/{.git,node_modules,target,dist,build,out,coverage,.next,.nuxt,.vercel,.output,.svelte-kit,.astro,.turbo,.cache,.venv,venv,__pycache__,vendor}/**";
 
 export interface ProjectConfigUri {
   fsPath: string;
@@ -11,42 +19,102 @@ export type ProjectConfigFinder = (
   exclude: string,
 ) => PromiseLike<readonly ProjectConfigUri[]>;
 
-export async function findProjectConfigPaths(
+export function isPathWithin(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
+/**
+ * Walk upward from a file or directory to find the nearest enclosing locald
+ * project root (matching CLI nearest-config precedence). Prefers `locald.toml`;
+ * checks `Procfile` only when explicitly requested (user command / LM tool) and
+ * never lets a nested `Procfile` shadow an enclosing `locald.toml`.
+ */
+export function findNearestProjectRoot(
+  startPath: string,
+  options: {
+    exists(path: string): boolean;
+    includeProcfile?: boolean;
+    boundaryRoots?: readonly string[];
+  },
+): string | undefined {
+  const boundaries = options.boundaryRoots ?? [];
+  const withinBoundary = (dir: string): boolean =>
+    boundaries.length === 0 ||
+    boundaries.some((root) => isPathWithin(root, dir));
+
+  let current = startPath;
+  let nearestProcfileDir: string | undefined;
+
+  while (true) {
+    if (!withinBoundary(current)) {
+      break;
+    }
+    if (options.exists(join(current, "locald.toml"))) {
+      return current;
+    }
+    if (
+      options.includeProcfile &&
+      nearestProcfileDir === undefined &&
+      options.exists(join(current, "Procfile"))
+    ) {
+      nearestProcfileDir = current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+
+  return nearestProcfileDir;
+}
+
+export async function findWorkspaceConfigRoots(
   findFiles: ProjectConfigFinder,
 ): Promise<string[]> {
-  const configs = await findFiles(
-    LOCALD_CONFIG_GLOB,
-    LOCALD_CONFIG_EXCLUDE,
-  );
-  // If a directory has both `locald.toml` and `Procfile`, prefer `locald.toml`
-  // so the same project root is never listed twice.
-  const byDir = new Map<string, string>();
+  const configs = await findFiles(LOCALD_CONFIG_GLOB, LOCALD_CONFIG_EXCLUDE);
+  const roots = new Set<string>();
   for (const config of configs) {
-    const fsPath = config.fsPath;
-    const sep = Math.max(fsPath.lastIndexOf("/"), fsPath.lastIndexOf("\\"));
-    const dir = sep >= 0 ? fsPath.slice(0, sep) : "";
-    const existing = byDir.get(dir);
-    if (!existing || fsPath.endsWith("locald.toml")) {
-      byDir.set(dir, fsPath);
+    roots.add(dirname(config.fsPath));
+  }
+  return [...roots].sort();
+}
+
+/**
+ * Project daemon-known checkouts (including unsaved `locald try` drafts and
+ * explicitly registered Procfile checkouts) into the current VS Code workspace
+ * folders.
+ */
+export function filterRegisteredWorkspaceProjects(
+  workspaceFolders: readonly string[],
+  registeredPaths: readonly string[],
+): string[] {
+  if (workspaceFolders.length === 0) {
+    return [];
+  }
+  const matches = new Set<string>();
+  for (const projectPath of registeredPaths) {
+    if (workspaceFolders.some((folder) => isPathWithin(folder, projectPath))) {
+      matches.add(projectPath);
     }
   }
-  // Ignore a nested `Procfile` when an ancestor directory already declares
-  // `locald.toml`, so sub-package Procfiles don't shadow or create ambiguity
-  // against the enclosing locald project.
-  const tomlDirs = [...byDir.entries()]
-    .filter(([, filePath]) => filePath.endsWith("locald.toml"))
-    .map(([dir]) => dir);
-  return [...byDir.entries()]
-    .filter(([dir, filePath]) => {
-      if (filePath.endsWith("locald.toml")) {
-        return true;
+  return [...matches].sort();
+}
+
+export function mergeProjectRoots(
+  ...groups: readonly (readonly string[])[]
+): string[] {
+  const roots = new Set<string>();
+  for (const group of groups) {
+    for (const root of group) {
+      if (root.length > 0) {
+        roots.add(root);
       }
-      return !tomlDirs.some(
-        (parent) =>
-          parent.length > 0 &&
-          dir !== parent &&
-          (dir.startsWith(`${parent}/`) || dir.startsWith(`${parent}\\`)),
-      );
-    })
-    .map(([, filePath]) => filePath);
+    }
+  }
+  return [...roots].sort();
 }

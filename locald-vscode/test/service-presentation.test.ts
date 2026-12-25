@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EnsuredServiceStatus, ServiceStatus } from "../src/plumbing.js";
+import type {
+  EnsuredServiceStatus,
+  ProjectStatusInfo,
+  ServiceStatus,
+} from "../src/daemon-client.js";
 import {
+  dashboardProjectUrl,
   defaultServiceWithOrigin,
   managedLifecycleServices,
   managedServiceHealthSummary,
   matchProjectService,
   openedServiceMessage,
+  projectStatusPresentation,
+  publicationStateLabel,
   restartedServicesMessage,
-  serviceDisplayOrigin,
+  serviceDestination,
   serviceTooltipLines,
   servicesWithStableOrigins,
 } from "../src/service-presentation.js";
@@ -16,6 +23,7 @@ import {
 function service(overrides: Partial<ServiceStatus> = {}): ServiceStatus {
   return {
     name: "example:web",
+    service_name: "web",
     url: "https://example.localhost",
     port: 3000,
     status: "running",
@@ -30,6 +38,7 @@ function service(overrides: Partial<ServiceStatus> = {}): ServiceStatus {
 
 const published = service({
   name: "example:workbench",
+  service_name: "workbench",
   service_type: "published",
   status: "externally_managed",
   health_status: "Unknown",
@@ -44,6 +53,27 @@ const published = service({
   },
 });
 
+function statusInfo(
+  overrides: Partial<ProjectStatusInfo> = {},
+): ProjectStatusInfo {
+  return {
+    project_path: "/work/example",
+    project_name: "example",
+    services: ["example:web"],
+    service_details: [service()],
+    is_running: true,
+    availability: {
+      always_on: false,
+      demands: [],
+      desired: true,
+      paused: false,
+      reasons: [],
+      state: "ready",
+    },
+    ...overrides,
+  };
+}
+
 test("published identities do not lower managed health", () => {
   assert.deepEqual(managedServiceHealthSummary([service(), published]), {
     total: 1,
@@ -56,7 +86,16 @@ test("published stable origins remain openable while no publisher is active", ()
   assert.deepEqual(servicesWithStableOrigins([published]), [published]);
 });
 
-test("published display origins preserve explicit sandbox HTTPS ports", () => {
+test("serviceDestination honors publication origin, open_url, url, and sandbox ports", () => {
+  assert.equal(
+    serviceDestination(
+      service({
+        url: "https://example.localhost",
+        open_url: "https://example.localhost/app",
+      }),
+    ),
+    "https://example.localhost/app",
+  );
   const sandbox = service({
     ...published,
     domain: "workbench.example.localhost",
@@ -67,27 +106,75 @@ test("published display origins preserve explicit sandbox HTTPS ports", () => {
     },
   });
   assert.equal(
-    serviceDisplayOrigin(sandbox),
+    serviceDestination(sandbox),
     "https://workbench.example.localhost:8443",
   );
 });
 
-test("managed service tooltips preserve explicit sandbox HTTPS ports", () => {
-  const sandbox = service({
-    domain: "example.localhost",
-    url: "https://example.localhost:8443",
-  });
-  assert.deepEqual(serviceTooltipLines(sandbox), [
-    "● example:web  https://example.localhost:8443",
-  ]);
+test("publicationStateLabel matches dashboard terminology", () => {
+  assert.equal(publicationStateLabel("waiting_for_publisher"), "Waiting for app");
+  assert.equal(publicationStateLabel("checking_endpoint"), "Checking connection");
+  assert.equal(publicationStateLabel("endpoint_unhealthy"), "Unavailable");
+  assert.equal(publicationStateLabel("ready"), "Ready");
+  assert.equal(publicationStateLabel("route_paused"), "Paused");
+  assert.equal(publicationStateLabel("instance_missing"), "Worktree missing");
 });
 
 test("published tooltips explain state and next step", () => {
   assert.deepEqual(serviceTooltipLines(published), [
-    "◇ example:workbench  https://workbench.example.localhost — Waiting for publisher",
+    "◇ example:workbench  https://workbench.example.localhost — Waiting for app",
     "  Waiting for an external owner.",
     "  Next: Start it through the owning workflow.",
   ]);
+});
+
+test("projectStatusPresentation renders lifecycle states truthfully without warning on pause", () => {
+  const paused = projectStatusPresentation(
+    statusInfo({
+      is_running: false,
+      service_details: [service({ status: "stopped", health_status: "Unknown" })],
+      availability: {
+        always_on: false,
+        demands: [],
+        desired: false,
+        paused: true,
+        reasons: [],
+        state: "paused",
+      },
+    }),
+  );
+  assert.equal(paused.text, "$(debug-pause) example · paused");
+  assert.match(paused.tooltip, /stays paused until you explicitly resume/i);
+
+  const starting = projectStatusPresentation(
+    statusInfo({
+      availability: {
+        always_on: false,
+        demands: [],
+        desired: true,
+        paused: false,
+        reasons: [],
+        state: "starting",
+      },
+    }),
+  );
+  assert.equal(starting.text, "$(sync~spin) example · starting");
+
+  const draft = projectStatusPresentation(
+    statusInfo({
+      draft: { configuration: "pnpm dev" },
+    }),
+  );
+  assert.equal(draft.text, "$(server) example · 1 managed · draft");
+  assert.match(draft.tooltip, /locald try draft/);
+});
+
+test("dashboardProjectUrl links by canonical project path for worktree disambiguation", () => {
+  assert.equal(
+    dashboardProjectUrl("/work/repo.worktrees/feat"),
+    "https://locald.localhost/?project=%2Fwork%2Frepo.worktrees%2Ffeat",
+  );
+  assert.equal(dashboardProjectUrl(), "https://locald.localhost");
 });
 
 test("opening a published origin reports its current availability", () => {
@@ -162,7 +249,6 @@ test("matchProjectService resolves structured service_name without colon-suffix 
     matchProjectService([apiWorker, plainWorker], "alpha:api:worker"),
     apiWorker,
   );
-  // Fallback when service_name is absent (EnsuredServiceStatus) splits on first colon only.
   const withoutLocal = [
     { name: "alpha:api:worker" },
     { name: "alpha:worker" },

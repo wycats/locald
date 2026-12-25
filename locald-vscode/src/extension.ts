@@ -1,23 +1,50 @@
+import { basename } from "node:path";
 import * as vscode from "vscode";
-import { EditorAvailabilityController } from "./editor-controller.js";
 import {
   ensureEditorProject,
   formatBinaryIdentity,
+  pauseProject,
+  projectStatus,
   releaseEditorProject,
   renewEditorProject,
   restartProject,
-  status,
-  stopProject,
-} from "./plumbing.js";
+  setAlwaysOn,
+} from "./daemon-client.js";
+import { EditorAvailabilityController } from "./editor-controller.js";
+import { isDaemonUnavailableError } from "./ipc-client.js";
+import {
+  dashboardProjectUrl,
+  isPublishedService,
+  managedLifecycleServices,
+  matchProjectService,
+  serviceDisplayName,
+  serviceOpenUrl,
+} from "./service-presentation.js";
 import { StatusBar } from "./status-bar.js";
 import { registerTools } from "./tools.js";
-import { managedLifecycleServices } from "./service-presentation.js";
-import { resolveCurrentProjectPath } from "./workspace-project.js";
+import { discoverWorkspaceTarget } from "./workspace-project.js";
 
 let statusBar: StatusBar | undefined;
 let editorController: EditorAvailabilityController | undefined;
 
 export const log = vscode.window.createOutputChannel("locald", { log: true });
+
+export async function openInBrowser(
+  url: string,
+  reuseFilter?: string,
+): Promise<void> {
+  try {
+    await vscode.commands.executeCommand("workbench.action.browser.open", {
+      url,
+      ...(reuseFilter ? { reuseUrlFilter: reuseFilter } : {}),
+    });
+  } catch {
+    await vscode.commands.executeCommand(
+      "simpleBrowser.show",
+      vscode.Uri.parse(url),
+    );
+  }
+}
 
 export async function activate(
   context: vscode.ExtensionContext,
@@ -26,20 +53,40 @@ export async function activate(
   log.info("Extension activating...");
   log.info(`Using locald binary ${formatBinaryIdentity()}`);
 
+  const syncContextAndStatusBar = (): void => {
+    const controller = editorController;
+    if (!controller) {
+      return;
+    }
+    void vscode.commands.executeCommand(
+      "setContext",
+      "locald:projectDetected",
+      controller.hasProjects,
+    );
+    statusBar?.sync();
+  };
+
   editorController = new EditorAvailabilityController({
     windowId: vscode.env.sessionId,
     hostPid: process.pid,
-    resolveProject: resolveCurrentProjectPath,
+    resolveTarget: (stickyProjectPath) =>
+      discoverWorkspaceTarget({ stickyProjectPath }),
     client: {
       ensure: ensureEditorProject,
       renew: renewEditorProject,
       release: releaseEditorProject,
     },
     log,
+    onStateChange: syncContextAndStatusBar,
   });
 
   statusBar = new StatusBar(
-    () => editorController?.projectPath,
+    () =>
+      editorController?.snapshot() ?? {
+        projectPath: undefined,
+        workspaceProjects: [],
+        hasLiveDemand: false,
+      },
     log,
     (paused) => {
       void editorController
@@ -52,43 +99,48 @@ export async function activate(
     },
   );
   context.subscriptions.push(statusBar);
-  statusBar.start();
 
-  registerTools(context, editorController, resolveCurrentProjectPath);
-  registerCommands(context, editorController);
+  const resolveToolWorkspace = () =>
+    discoverWorkspaceTarget({
+      stickyProjectPath: editorController?.projectPath,
+      includeActiveProcfile: true,
+    });
+
+  registerTools(context, editorController, resolveToolWorkspace);
+  registerCommands(context, editorController, syncContextAndStatusBar);
   registerSemanticActivity(context, editorController);
 
   try {
-    const result = await editorController.activate();
-    await vscode.commands.executeCommand(
-      "setContext",
-      "locald:projectDetected",
-      result !== undefined,
-    );
-    if (!result) {
-      log.info("No locald.toml found in the current workspace");
+    const outcome = await editorController.activate();
+    if (!outcome && !editorController.hasProjects) {
+      log.info("No locald project detected in the current workspace");
     }
   } catch (error) {
-    await vscode.commands.executeCommand(
-      "setContext",
-      "locald:projectDetected",
-      editorController.projectPath !== undefined,
-    );
-    vscode.window.showWarningMessage(
-      `locald: project activation failed — ${formatError(error)}`,
-    );
+    if (isDaemonUnavailableError(error)) {
+      log.warn(
+        `locald daemon unavailable during activation: ${formatError(error)}`,
+      );
+    } else {
+      log.warn(`locald project activation failed: ${formatError(error)}`);
+      vscode.window.showWarningMessage(
+        `locald: project activation failed — ${formatError(error)}`,
+      );
+    }
+  } finally {
+    syncContextAndStatusBar();
   }
 }
 
 export async function deactivate(): Promise<void> {
   const controller = editorController;
   editorController = undefined;
+  statusBar = undefined;
   if (!controller) {
     return;
   }
 
   try {
-    await controller.releaseCurrent();
+    await controller.releaseForShutdown();
   } catch {
     // Best effort. The daemon also expires and reaps stale window ownership.
   } finally {
@@ -100,19 +152,12 @@ function registerSemanticActivity(
   context: vscode.ExtensionContext,
   controller: EditorAvailabilityController,
 ): void {
-  const ensureAfterActivity = (reason: string): void => {
+  const syncAfterActivity = (reason: string): void => {
     void controller
-      .ensureCurrent(reason)
-      .then((result) =>
-        vscode.commands.executeCommand(
-          "setContext",
-          "locald:projectDetected",
-          result !== undefined,
-        ),
-      )
+      .syncCurrent(reason, { respectPause: true, bootstrap: true })
       .catch((error: unknown) => {
         log.warn(
-          `Editor activity could not ensure locald: ${formatError(error)}`,
+          `Editor activity could not sync locald: ${formatError(error)}`,
         );
       });
   };
@@ -120,17 +165,17 @@ function registerSemanticActivity(
   context.subscriptions.push(
     vscode.window.onDidChangeWindowState((state) => {
       if (state.focused) {
-        ensureAfterActivity("window refocus");
+        syncAfterActivity("window refocus");
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(() => {
       if (vscode.window.state.focused) {
-        ensureAfterActivity("active editor change");
+        syncAfterActivity("active editor change");
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       if (vscode.window.state.focused) {
-        ensureAfterActivity("workspace folder change");
+        syncAfterActivity("workspace folder change");
       }
     }),
   );
@@ -139,34 +184,139 @@ function registerSemanticActivity(
 function registerCommands(
   context: vscode.ExtensionContext,
   controller: EditorAvailabilityController,
+  syncUi: () => void,
 ): void {
-  const openInBrowser = (url: string, reuseFilter: string): void => {
-    void vscode.commands.executeCommand("workbench.action.browser.open", {
-      url,
-      reuseUrlFilter: reuseFilter,
+  const pickCommandProject = async (
+    placeHolder: string,
+  ): Promise<string | undefined> => {
+    const target = await discoverWorkspaceTarget({
+      stickyProjectPath: controller.projectPath,
+      includeActiveProcfile: true,
     });
+    if (target.kind === "single") {
+      return target.projectPath;
+    }
+    if (target.kind === "multiple") {
+      const picked = await vscode.window.showQuickPick(
+        target.projectPaths.map((projectPath) => ({
+          label: basename(projectPath),
+          description: projectPath,
+        })),
+        { placeHolder },
+      );
+      return picked?.description;
+    }
+    throw new Error(
+      "no locald project (locald.toml, Procfile, or active draft) found in the current workspace",
+    );
   };
 
   context.subscriptions.push(
     vscode.commands.registerCommand("locald.openDashboard", async () => {
       try {
-        const projectPath = await resolveRequiredProjectPath();
-        const info = await status(projectPath);
-        const url = info.project_name
-          ? `https://locald.localhost/?project=${encodeURIComponent(info.project_name)}`
-          : "https://locald.localhost";
-        openInBrowser(url, "https://locald.localhost/**");
+        const projectPath = controller.projectPath;
+        const url = dashboardProjectUrl(projectPath);
+        await openInBrowser(url, "https://locald.localhost/**");
       } catch (error) {
         vscode.window.showErrorMessage(
           `locald: dashboard unavailable — ${formatError(error)}`,
         );
       }
     }),
+    vscode.commands.registerCommand("locald.selectProject", async () => {
+      try {
+        const target = await discoverWorkspaceTarget({
+          stickyProjectPath: controller.projectPath,
+          includeActiveProcfile: true,
+        });
+        if (target.kind === "none") {
+          await openInBrowser(
+            dashboardProjectUrl(),
+            "https://locald.localhost/**",
+          );
+          return;
+        }
+        const projects =
+          target.kind === "single" ? target.allProjects : target.projectPaths;
+        const picked = await vscode.window.showQuickPick(
+          [
+            ...projects.map((projectPath) => ({
+              label: basename(projectPath),
+              description: projectPath,
+              action: "project" as const,
+            })),
+            {
+              label: "$(globe) Open locald Dashboard",
+              description: "https://locald.localhost",
+              action: "dashboard" as const,
+            },
+          ],
+          { placeHolder: "Select a locald project for this window" },
+        );
+        if (!picked) {
+          return;
+        }
+        if (picked.action === "dashboard") {
+          await openInBrowser(
+            dashboardProjectUrl(),
+            "https://locald.localhost/**",
+          );
+          return;
+        }
+        await controller.selectProject(picked.description);
+        syncUi();
+      } catch (error) {
+        vscode.window.showErrorMessage(
+          `locald: project selection failed — ${formatError(error)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand("locald.ensureProject", async () => {
+      try {
+        const projectPath = await pickCommandProject(
+          "Select a locald project to ensure / resume",
+        );
+        if (!projectPath) {
+          return;
+        }
+        const outcome = await controller.selectProject(
+          projectPath,
+          "explicit resume",
+        );
+        syncUi();
+        if (outcome.kind === "superseded") {
+          vscode.window.showInformationMessage(
+            `locald: ${outcome.superseded.project_name ?? basename(projectPath)} is ${outcome.superseded.state}`,
+          );
+        }
+      } catch (error) {
+        vscode.window.showErrorMessage(
+          `locald: ensure failed — ${formatError(error)}`,
+        );
+      }
+    }),
     vscode.commands.registerCommand("locald.openWebService", async () => {
       try {
-        const result = await controller.ensureCurrent("open web service");
-        const webServices =
-          result?.services.filter((service) => service.url) ?? [];
+        const projectPath = await pickCommandProject(
+          "Select a locald project to open",
+        );
+        if (!projectPath) {
+          return;
+        }
+        const outcome = await controller.selectProject(
+          projectPath,
+          "open web service",
+        );
+        syncUi();
+        if (outcome.kind === "superseded") {
+          vscode.window.showInformationMessage(
+            `locald: project is ${outcome.superseded.state}`,
+          );
+          return;
+        }
+        const webServices = outcome.result.services.filter(
+          (service) => service.url,
+        );
 
         if (webServices.length === 0) {
           vscode.window.showInformationMessage(
@@ -175,24 +325,41 @@ function registerCommands(
           return;
         }
 
+        const info = await projectStatus(outcome.result.project_path).catch(
+          () => undefined,
+        );
+        const resolveUrl = (serviceName: string, fallbackUrl: string) => {
+          const detailed = info
+            ? matchProjectService(info.service_details, serviceName)
+            : undefined;
+          return (detailed ? serviceOpenUrl(detailed) : undefined) ?? fallbackUrl;
+        };
+
         if (webServices.length === 1) {
           const service = webServices[0];
           if (service.url) {
-            openInBrowser(service.url, `${service.url}/**`);
+            const url = resolveUrl(service.name, service.url);
+            await openInBrowser(url, `${service.url}/**`);
           }
           return;
         }
 
         const picked = await vscode.window.showQuickPick(
           webServices.map((service) => ({
-            label: service.name.split(":").pop() ?? service.name,
-            description: service.url ?? undefined,
+            label: serviceDisplayName(service),
+            description: service.url
+              ? resolveUrl(service.name, service.url)
+              : undefined,
+            reuseOrigin: service.url ?? undefined,
             detail: service.publication?.explanation,
           })),
           { placeHolder: "Open web service" },
         );
         if (picked?.description) {
-          openInBrowser(picked.description, `${picked.description}/**`);
+          await openInBrowser(
+            picked.description,
+            picked.reuseOrigin ? `${picked.reuseOrigin}/**` : undefined,
+          );
         }
       } catch (error) {
         vscode.window.showErrorMessage(
@@ -202,8 +369,13 @@ function registerCommands(
     }),
     vscode.commands.registerCommand("locald.restartServices", async () => {
       try {
-        const projectPath = await resolveRequiredProjectPath();
-        const initial = await status(projectPath);
+        const projectPath = await pickCommandProject(
+          "Select a locald project to restart",
+        );
+        if (!projectPath) {
+          return;
+        }
+        const initial = await projectStatus(projectPath);
         const managed = managedLifecycleServices(initial.service_details);
         if (managed.length === 0) {
           throw new Error(
@@ -211,10 +383,11 @@ function registerCommands(
           );
         }
         await restartProject(projectPath);
-        const final = await status(projectPath);
-        const published = final.service_details.filter(
-          (service) => service.service_type === "published",
+        const final = await projectStatus(projectPath);
+        const published = final.service_details.filter((service) =>
+          isPublishedService(service),
         ).length;
+        syncUi();
         vscode.window.showInformationMessage(
           published > 0
             ? `locald: managed services restarted; ${published} published service${published === 1 ? " remains" : "s remain"} externally managed`
@@ -228,8 +401,15 @@ function registerCommands(
     }),
     vscode.commands.registerCommand("locald.stopServices", async () => {
       try {
-        const projectPath = await resolveRequiredProjectPath();
-        await stopProject(projectPath);
+        const projectPath = await pickCommandProject(
+          "Select a locald project to pause",
+        );
+        if (!projectPath) {
+          return;
+        }
+        await pauseProject(projectPath);
+        controller.markPaused(projectPath);
+        syncUi();
         vscode.window.showInformationMessage("locald: project paused");
       } catch (error) {
         vscode.window.showErrorMessage(
@@ -237,15 +417,30 @@ function registerCommands(
         );
       }
     }),
+    vscode.commands.registerCommand("locald.toggleAlwaysOn", async () => {
+      try {
+        const projectPath = await pickCommandProject(
+          "Select a locald project to toggle Always On",
+        );
+        if (!projectPath) {
+          return;
+        }
+        const info = await projectStatus(projectPath);
+        const nextEnabled = !(info.availability?.always_on === true);
+        await setAlwaysOn(projectPath, nextEnabled);
+        syncUi();
+        vscode.window.showInformationMessage(
+          nextEnabled
+            ? "locald: Always On enabled"
+            : "locald: Always On disabled",
+        );
+      } catch (error) {
+        vscode.window.showErrorMessage(
+          `locald: Always On toggle failed — ${formatError(error)}`,
+        );
+      }
+    }),
   );
-}
-
-async function resolveRequiredProjectPath(): Promise<string> {
-  const projectPath = await resolveCurrentProjectPath();
-  if (!projectPath) {
-    throw new Error("no locald.toml found in the current workspace");
-  }
-  return projectPath;
 }
 
 function formatError(error: unknown): string {
