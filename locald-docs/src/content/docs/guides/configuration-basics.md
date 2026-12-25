@@ -1,71 +1,70 @@
 ---
 title: Basic Configuration
-description: Common configuration patterns for everyday use.
+description: Common locald.toml configuration patterns for everyday projects.
 ---
 
-This guide covers the most common configuration scenarios you'll encounter when setting up `locald` for your applications.
+If you want to start without writing a config file, use `locald try '<command>'` (or `locald up` in a repository that already has a `Procfile`). When you are ready to commit configuration to the repository, run `locald save` or write a `locald.toml` directly.
 
-## The Minimal Config
+Validate any edit offline before starting services with `locald config check --json`.
 
-At its core, `locald` just needs to know what command to run.
+## Minimal Configuration
 
-```toml
-[project]
-name = "my-website"
-
-[services]
-# The 'web' service runs your server
-web = { command = "python3 -m http.server $PORT" }
-```
-
-**Key Concept**: `locald` assigns a random free port to your service and passes it via the `$PORT` environment variable. Your app **must** listen on this port.
-
-## Adding a Local Domain
-
-Accessing your app via `localhost:45123` is tedious. You can assign a `.localhost` domain to make it easier to remember.
+At minimum, `locald.toml` names the project and declares a service command:
 
 ```toml
 [project]
 name = "my-website"
-domain = "my-website.localhost"
 
-[services]
-web = { command = "python3 -m http.server $PORT" }
+[services.web]
+command = "python3 -m http.server $PORT"
 ```
 
-After adding this, you'll need to run:
+`locald` assigns a free loopback port to each network service and injects it via `$PORT`. Your server listens on `$PORT`, and `locald`'s proxy exposes it at `https://my-website.localhost`.
 
-1.  `locald up` to reload the config.
-2.  `sudo locald admin sync-hosts` to update your `/etc/hosts` file (only needed once per new domain).
+## Customizing the Project Domain
 
-Now you can visit `https://my-website.localhost`!
+By default, the project domain is `<project-name>.localhost`. Set `domain` under `[project]` when you want a different hostname:
 
-## Setting Environment Variables
+```toml
+[project]
+name = "my-website"
+domain = "site.localhost"
 
-You often need to pass configuration or secrets to your app.
+[services.web]
+command = "python3 -m http.server $PORT"
+```
+
+Run `locald up` (or let the file watcher reload while running). `locald` updates its routing table and TLS SNI automatically—no manual `/etc/hosts` edit is needed for `.localhost` domains.
+
+## Environment Variables and Service Wiring
+
+Declare service environment variables under `[services.<name>.env]`. Reference sibling services with `${services.<name>.url}` or `${services.<name>.origin}` instead of hardcoding localhost ports:
 
 ```toml
 [project]
 name = "backend-api"
 
-[services.api]
-command = "npm start"
+[services.db]
+type = "postgres"
 
-# Add environment variables to a specific service
+[services.api]
+command = "pnpm dev --port $PORT"
+depends_on = ["db"]
+
 [services.api.env]
 NODE_ENV = "development"
-DATABASE_URL = "postgres://localhost:5432/mydb"
+DATABASE_URL = "${services.db.url}"
 ```
 
 ## Running in a Subdirectory
 
-If your `locald.toml` is in the root, but your code is in a `backend/` folder, use `workdir`.
+When `locald.toml` lives at the repository root and a service runs from a nested folder, set `workdir`:
 
 ```toml
 [project]
 name = "fullstack-app"
 
-[services]
-# Runs 'npm start' inside the 'backend' directory
-api = { command = "npm start", workdir = "./backend" }
+[services.api]
+command = "pnpm dev --port $PORT"
+workdir = "./backend"
 ```

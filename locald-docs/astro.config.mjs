@@ -2,6 +2,7 @@
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import { resolveDocsChannel, resolveDocsSite } from "./scripts/build-config.mjs";
+import { rehypeInlineCodeNowrap } from "./scripts/rehype-inline-code-nowrap.mjs";
 
 const docsChannel = resolveDocsChannel();
 const docsSite = resolveDocsSite();
@@ -42,6 +43,9 @@ const experimentalSidebar = isNightlyDocs
 // https://astro.build/config
 export default defineConfig({
   site: docsSite,
+  markdown: {
+    rehypePlugins: [rehypeInlineCodeNowrap],
+  },
   integrations: [
     starlight({
       title: isNightlyDocs ? "locald (nightly)" : "locald",

@@ -1,94 +1,80 @@
 ---
 title: Frontend Development
-description: Developing React, Vue, Svelte, and other frontend apps with locald.
+description: Running Vite, Next.js, SvelteKit, and Astro dev servers behind locald HTTPS and HTTP/2.
 ---
 
-`locald` is a great companion for modern frontend development. It handles the "glue" between your frontend dev server and your backend services, ensuring everything runs on a consistent `.localhost` domain with valid SSL.
+Frontend dev servers (Vite, Next.js, SvelteKit, Astro) run directly as host `exec` services in `locald`, receiving a dynamic `$PORT` and serving over trusted `.localhost` HTTPS with HTTP/2 and WebSocket HMR.
 
-## The Dev Server Pattern
+## Passing `$PORT` to Your Dev Server
 
-Most modern frontend frameworks (Vite, Next.js, Remix, Astro) come with a fast development server that supports Hot Module Replacement (HMR).
+`locald` assigns a free port and exports it in `PORT`. Make sure your dev server binds to it instead of a hardcoded default.
 
-When using `locald`, you simply tell it to run your dev server command.
+### Vite (and SvelteKit / Astro)
+
+Pass `--port $PORT` in `locald.toml`:
 
 ```toml
 [services.web]
-command = "npm run dev"
+command = "pnpm dev --port $PORT --strictPort"
 workdir = "./frontend"
 ```
 
-## Port Configuration
-
-`locald` assigns a random, free port to every service and injects it as the `PORT` environment variable. **Your dev server must listen on this port** to be accessible via the `locald` proxy.
-
-### Vite
-
-By default, Vite ignores the `PORT` environment variable. You need to configure it in `vite.config.ts`:
+Or read `process.env.PORT` in `vite.config.ts`:
 
 ```typescript
-// vite.config.ts
 export default defineConfig({
   server: {
-    // Use the PORT env var if available, otherwise default to 5173
-    port: process.env.PORT ? parseInt(process.env.PORT) : 5173,
-    strictPort: true, // Fail if the port is already in use
+    port: process.env.PORT ? Number.parseInt(process.env.PORT, 10) : 5173,
+    strictPort: true,
   },
 });
 ```
 
 ### Next.js
 
-Next.js accepts the port as a CLI argument. You can pass the `$PORT` variable in your `locald.toml`:
+Pass `-p $PORT` (or `--port $PORT`) in `locald.toml`:
 
 ```toml
 [services.web]
-# Pass the injected $PORT to the next dev command
-command = "npm run dev -- -p $PORT"
+command = "pnpm dev --port $PORT"
 ```
 
-### Create React App (Webpack)
+## Connecting to Backend Services
 
-Create React App respects the `PORT` environment variable automatically, but it might ask for confirmation if the default port is taken. To force it to run without interaction:
+`locald` routes services by hostname (not by URL path). There are two clean ways to connect a frontend to a sibling `api` service:
+
+### 1. Direct HTTPS Origin (`${services.api.origin}`)
+
+Inject the backend's resolved origin so the same `locald.toml` works in both your main checkout (`https://api.my-app.localhost`) and linked Git worktrees (`https://api.billing-v2.on.my-app.localhost`):
 
 ```toml
 [services.web]
-command = "npm start"
-env = { BROWSER = "none" } # Prevent opening a new tab
+command = "pnpm dev --port $PORT"
+depends_on = ["api"]
+domains = ["@"]
+
+[services.web.env]
+NEXT_PUBLIC_API_URL = "${services.api.origin}"
 ```
 
-## Connecting to Backends
+Because `web` and `api` use distinct subdomains, configure CORS on `api` to allow the active frontend origin.
 
-One of the biggest benefits of `locald` is simplified networking.
+### 2. Dev-Server Proxy (`${services.api.url}`)
 
-### Using `.localhost` Domains
+To keep API requests same-origin with no CORS setup, proxy `/api` from your frontend dev server to `api`'s internal loopback URL:
 
-If you have a backend service running in `locald` (e.g., `api`), it is accessible at `https://<project-name>.localhost`.
-
-You can configure your frontend to make requests directly to this URL. Since `locald` provides valid SSL certificates, you won't get "Mixed Content" warnings.
-
-```javascript
-// In your frontend code
-const API_URL = "https://my-app.localhost/api";
-fetch(`${API_URL}/users`);
+```toml
+[services.web.env]
+API_URL = "${services.api.url}"
 ```
-
-**Note on CORS**: Since your frontend (`web.my-app.localhost`) and backend (`my-app.localhost` or `api.my-app.localhost`) are on different subdomains, you will need to enable CORS on your backend.
-
-### Using a Proxy (Recommended)
-
-To avoid CORS issues, you can configure your frontend dev server to proxy API requests to your backend.
-
-**Vite Example:**
 
 ```typescript
 // vite.config.ts
 export default defineConfig({
   server: {
-    port: process.env.PORT ? parseInt(process.env.PORT) : 5173,
     proxy: {
       "/api": {
-        // Use the backend's service URL
-        target: process.env.API_URL || "http://localhost:3000",
+        target: process.env.API_URL || "http://127.0.0.1:3000",
         changeOrigin: true,
       },
     },
@@ -96,27 +82,30 @@ export default defineConfig({
 });
 ```
 
-In `locald.toml`, inject the backend's URL:
+## WebSockets and HMR
 
-```toml
-[services.web.env]
-# Inject the backend URL (e.g., http://127.0.0.1:45231)
-API_URL = "${services.api.url}"
-```
+`locald` negotiates HTTP/2 for ordinary HTTPS requests and tunnels HTTP/1.1 `Upgrade: websocket` handshakes so Vite and Next.js HMR stay connected.
 
-## WebSocket & HMR
-
-`locald` fully supports WebSockets, so Hot Module Replacement (HMR) works out of the box. The proxy correctly upgrades connections for live reloading.
-
-If you encounter issues with HMR, ensure your dev server is configured to use the correct client port (443) since `locald` serves everything over HTTPS.
-
-**Vite HMR Config:**
+If a Vite-based tool tries to connect its HMR WebSocket directly to the internal `$PORT` instead of port `443`, pin `clientPort: 443` in `vite.config.ts`:
 
 ```typescript
-server: {
-  hmr: {
-    // Force the client to connect via the standard HTTPS port
-    clientPort: 443,
+export default defineConfig({
+  server: {
+    hmr: {
+      protocol: "wss",
+      clientPort: 443,
+    },
   },
-}
+});
+```
+
+## Static Sites (`type = "site"`)
+
+For a built static bundle (such as documentation or a compiled SPA), use `type = "site"` instead of keeping a dev server process running:
+
+```toml
+[services.docs]
+type = "site"
+path = "./dist"
+build = "pnpm build"
 ```

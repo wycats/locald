@@ -114,24 +114,19 @@ Most web frameworks allow you to configure the listening port via an environment
 
 ## Frontend Development (SPA)
 
-For Single Page Applications (React, Vue, Svelte), you typically run a dev server (Vite, Webpack).
+For Vite, SvelteKit, or Astro apps, pass `--port $PORT` explicitly (Vite does not read `PORT` automatically unless configured in `vite.config.ts`):
 
 <Tabs syncKey="lang">
   <TabItem label="Node.js" icon="node">
     **Tool**: Vite
-
-    Vite needs to know which port to listen on.
 
     ```toml
     [project]
     name = "my-frontend"
 
     [services.app]
-    # Vite supports the PORT env var out of the box
-    command = "npm run dev"
+    command = "pnpm dev --port $PORT --strictPort"
     ```
-
-    *Note: If your tool doesn't support `PORT`, you might need to pass it as a flag, e.g., `npm start -- --port $PORT`.*
 
   </TabItem>
 </Tabs>
@@ -229,10 +224,10 @@ You can easily add a managed Postgres database and connect your app to it.
 
 ## Background Workers
 
-Workers often don't need a port, but they need access to the same environment variables (like DB credentials).
+Workers that do not bind an HTTP port should use `type = "worker"` so `locald` supervises them without assigning a port or proxy route:
 
 ```toml
 [services.worker]
-command = "npm run worker"
-# locald will still assign a PORT, but you can ignore it.
+type = "worker"
+command = "pnpm run worker"
 ```

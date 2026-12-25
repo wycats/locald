@@ -1,78 +1,57 @@
 ---
 title: DNS and Domains
-description: How to configure local domains and SSL for your services.
+description: How locald assigns .localhost origins, terminates HTTPS with HTTP/2, and keeps /etc/hosts in sync.
 ---
 
-`locald` gives every workspace a stable domain and HTTPS by default, so your local environment behaves like production.
+`locald` gives every project checkout a stable `.localhost` origin and trusted HTTPS over ports `80` and `443`, so your local apps use standard origins without port numbers.
 
-> **Platform note**: `locald` supports macOS and Linux. The OS running your browser must trust the `locald` Root CA (installed once by `sudo locald admin setup`). Native Windows support is not implemented yet.
+> **Platform note:** `locald` runs on macOS (primary target) and Linux. The OS running your browser must trust the `locald` Root CA (installed once by `sudo locald admin setup`). Native Windows and WSL2 support is planned next after Linux parity.
 
-## Configuration
+## Project and Service Domains
 
-To enable domain access, add a `domain` field to the `[project]` section of your `locald.toml`. If omitted, it defaults to `<project-name>.localhost`.
+If you omit `domain` in `[project]`, `locald` defaults to `<project-name>.localhost`. You can override the project domain or claim explicit subdomains per service:
 
 ```toml
 [project]
 name = "my-app"
 domain = "my-app.localhost"
 
-[services]
-web = { command = "npm start", port = 3000 }
+[services.api]
+command = "pnpm --filter api dev --port $PORT"
+domains = ["api"]
+
+[services.web]
+command = "pnpm --filter web dev --port $PORT"
+domains = ["@", "*"]
 ```
 
-## Zero-Config HTTPS
+- `"@"` claims the project root (`https://my-app.localhost`).
+- Plain labels like `"api"` claim `<label>.<project-domain>` (`https://api.my-app.localhost`).
+- `"*"` claims single-label wildcards (`https://<tenant>.my-app.localhost`).
+- Linked Git worktrees automatically receive a `<slug>.on.<project-domain>` namespace (for example, `https://billing-v2.on.my-app.localhost`) so parallel branches keep distinct origins.
 
-`locald` automatically generates valid SSL certificates for any `.localhost` domain. This lets you develop with HTTPS on day one, enabling features like Secure Cookies and Service Workers without extra setup.
+## Trusted HTTPS and HTTP/2
 
-### Trusting the CA
+`locald` generates a machine-local Root CA in pure Rust (`rcgen` and `rustls`, with no external `openssl` or `mkcert` dependency) and mints leaf certificates on demand only for hostnames currently owned in its domain index.
 
-To make your browser trust these certificates, install the `locald` Root CA once:
+The HTTPS listener negotiates HTTP/2 ahead of HTTP/1.1 via ALPN, preventing Chromium's six-connection HTTP/1.1 limit from stalling streaming or SSE endpoints, while keeping HTTP/1.1 WebSocket upgrades working for HMR and live reload.
 
-```bash
-locald trust
-```
+## One-Time Privileged Setup
 
-This command (which may require `sudo`) generates a root certificate and adds it to your system's trust store (and Firefox's if installed).
-
-For current platform support (including Windows/WSL status), see [Integrations & Platform Support](/reference/integrations/).
-
-## Setup
-
-### 1. Port Binding
-
-`locald` listens on ports 80 (HTTP) and 443 (HTTPS) to route traffic using the same network shape you’ll use in production.
-On Linux, binding these low ports requires special permissions.
-
-To allow this without running `locald` as root, run:
+Run the privileged setup once after installing `locald`:
 
 ```bash
 sudo locald admin setup
 ```
 
-This grants the `cap_net_bind_service` capability to the `locald` binary.
+This installs a narrow platform helper (`com.locald.helper` XPC `LaunchDaemon` on macOS; setuid leaf `locald-shim` on Linux) that:
 
-### 2. Hosts File
+1. **Binds ports `80` and `443`** and hands the listening descriptors back to the unprivileged `locald` daemon.
+2. **Installs and verifies Root CA trust** in the system trust store. (You can also re-run trust repair directly with `locald trust`.)
+3. **Converges `/etc/hosts` automatically** when needed. On macOS, `localhost` and `*.localhost` resolve natively without touching `/etc/hosts`, so `locald` only publishes custom non-`.localhost` claims. On Linux, `locald` keeps its `# BEGIN locald` / `# END locald` section updated automatically as catalog claims change.
 
-While `.localhost` is technically a reserved TLD that should resolve to loopback, some browsers and tools still rely on `/etc/hosts`.
-`locald` can manage this for you to ensure maximum compatibility.
+Manual `sudo locald admin sync-hosts` is only a recovery command if `/etc/hosts` was edited externally—you do not need to run it after adding a domain.
 
-After starting your services, run:
+Check `locald status` at any time to see the active URLs for your checkout, or `locald doctor` to verify host readiness. When a project is paused, its domain stays owned and renders an offline-safe status page with a **Resume project** action rather than a dead connection.
 
-```bash
-sudo locald admin sync-hosts
-```
-
-This will safely add the necessary entries to your `/etc/hosts` file (or Windows equivalent).
-`locald` uses a marked section (`# BEGIN locald`) to ensure it doesn't mess up your existing configuration.
-
-## Usage
-
-Once configured, you can access your service at:
-
-```
-https://my-app.localhost
-```
-
-Check `locald status` to see the active URL for your services.
-
-If a service is disabled, the domain still resolves and shows a short enable page instead of a dead link.
+For platform details, see [Integrations & Platform Support](/reference/integrations/) and [Architecture: Networking](/internals/architecture/networking/).
