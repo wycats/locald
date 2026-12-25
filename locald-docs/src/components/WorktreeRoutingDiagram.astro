@@ -1,0 +1,62 @@
+---
+---
+<figure class="diagram-frame">
+  <svg
+    viewBox="0 0 820 278"
+    role="img"
+    aria-label="Diagram showing two Git checkouts of acme routed through one locald HTTPS and HTTP/2 front door on port 443 to distinct origins and dynamic local ports."
+    class="locald-diagram"
+  >
+    <defs>
+      <marker id="arrow-wt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sl-color-gray-3)" />
+      </marker>
+    </defs>
+
+    <!-- Left column: Origins -->
+    <text x="20" y="24" class="diag-eyebrow">BROWSER ORIGINS (HTTPS · HTTP/2)</text>
+
+    <rect x="20" y="38" width="268" height="96" rx="8" class="diag-card" />
+    <text x="34" y="61" class="diag-label-muted">Main checkout</text>
+    <text x="34" y="86" class="diag-mono diag-accent">https://acme.localhost</text>
+    <text x="34" y="109" class="diag-mono diag-accent">https://api.acme.localhost</text>
+
+    <rect x="20" y="156" width="268" height="96" rx="8" class="diag-card" />
+    <text x="34" y="179" class="diag-label-muted">Linked worktree · feat/billing-v2</text>
+    <text x="34" y="204" class="diag-mono diag-accent">https://billing-v2.on.acme.localhost</text>
+    <text x="34" y="227" class="diag-mono diag-accent">https://api.billing-v2.on.acme.localhost</text>
+
+    <!-- Center: locald front door -->
+    <rect x="336" y="72" width="156" height="146" rx="10" class="diag-card-emphasis" />
+    <text x="414" y="106" text-anchor="middle" class="diag-title">locald</text>
+    <text x="414" y="128" text-anchor="middle" class="diag-label-muted">HTTPS proxy :443</text>
+    <line x1="354" y1="145" x2="474" y2="145" class="diag-divider" />
+    <text x="414" y="168" text-anchor="middle" class="diag-small">DomainIndex SNI</text>
+    <text x="414" y="188" text-anchor="middle" class="diag-small">ALPN h2 + http/1.1</text>
+    <text x="414" y="206" text-anchor="middle" class="diag-small">Dynamic $PORT map</text>
+
+    <!-- Right column: Checkouts & processes -->
+    <text x="540" y="24" class="diag-eyebrow">ISOLATED CHECKOUTS &amp; PROCESSES</text>
+
+    <rect x="540" y="38" width="260" height="96" rx="8" class="diag-card" />
+    <text x="556" y="61" class="diag-mono diag-strong">~/Code/acme</text>
+    <circle cx="562" cy="83" r="4" class="diag-dot-green" />
+    <text x="574" y="87" class="diag-mono diag-small">web   127.0.0.1:63665</text>
+    <circle cx="562" cy="107" r="4" class="diag-dot-green" />
+    <text x="574" y="111" class="diag-mono diag-small">api   127.0.0.1:63664</text>
+
+    <rect x="540" y="156" width="260" height="96" rx="8" class="diag-card" />
+    <text x="556" y="179" class="diag-mono diag-strong">~/Code/acme-wt-billing</text>
+    <circle cx="562" cy="201" r="4" class="diag-dot-green" />
+    <text x="574" y="205" class="diag-mono diag-small">web   127.0.0.1:63389</text>
+    <circle cx="562" cy="225" r="4" class="diag-dot-green" />
+    <text x="574" y="229" class="diag-mono diag-small">api   127.0.0.1:63388</text>
+
+    <!-- Connecting paths -->
+    <path d="M 288 86 C 312 86, 312 124, 334 124" class="diag-edge" marker-end="url(#arrow-wt)" />
+    <path d="M 288 204 C 312 204, 312 166, 334 166" class="diag-edge" marker-end="url(#arrow-wt)" />
+    <path d="M 492 124 C 516 124, 516 86, 538 86" class="diag-edge" marker-end="url(#arrow-wt)" />
+    <path d="M 492 166 C 516 166, 516 204, 538 204" class="diag-edge" marker-end="url(#arrow-wt)" />
+  </svg>
+  <figcaption>Each Git checkout and linked worktree receives its own persistent hostname namespace and ephemeral loopback ports, routed through one HTTPS front door.</figcaption>
+</figure>

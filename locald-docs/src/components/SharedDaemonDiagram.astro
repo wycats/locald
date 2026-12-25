@@ -1,0 +1,54 @@
+---
+---
+<figure class="diagram-frame">
+  <svg
+    viewBox="0 0 820 242"
+    role="img"
+    aria-label="Diagram showing Browser Dashboard, VS Code extension, and Coding Agents all observing and controlling one shared locald daemon."
+    class="locald-diagram"
+  >
+    <defs>
+      <marker id="arrow-obs" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sl-color-gray-3)" />
+      </marker>
+    </defs>
+
+    <text x="20" y="24" class="diag-eyebrow">OBSERVERS</text>
+    <text x="456" y="24" class="diag-eyebrow">ONE SHARED SOURCE OF TRUTH</text>
+
+    <!-- Observer 1: Dashboard -->
+    <rect x="20" y="38" width="310" height="54" rx="8" class="diag-card" />
+    <text x="36" y="61" class="diag-strong">Dashboard &amp; CLI</text>
+    <text x="36" y="79" class="diag-mono diag-small">locald.localhost · locald logs</text>
+
+    <!-- Observer 2: Editor -->
+    <rect x="20" y="104" width="310" height="54" rx="8" class="diag-card" />
+    <text x="36" y="127" class="diag-strong">VS Code extension</text>
+    <text x="36" y="145" class="diag-small">Window demand leases &amp; native LM tools</text>
+
+    <!-- Observer 3: Agents -->
+    <rect x="20" y="170" width="310" height="54" rx="8" class="diag-card" />
+    <text x="36" y="193" class="diag-strong">Coding agents</text>
+    <text x="36" y="211" class="diag-mono diag-small">locald up --json · locald mcp</text>
+
+    <!-- Daemon box -->
+    <rect x="448" y="38" width="352" height="186" rx="10" class="diag-card-emphasis" />
+    <text x="468" y="68" class="diag-title">locald daemon</text>
+    <text x="468" y="88" class="diag-label-muted">Runs unprivileged as your user</text>
+    <line x1="468" y1="102" x2="780" y2="102" class="diag-divider" />
+
+    <text x="468" y="126" class="diag-strong diag-small">Process-group ownership</text>
+    <text x="468" y="143" class="diag-label-muted">Birth-verified lifecycle; clean restart and stop</text>
+
+    <text x="468" y="168" class="diag-strong diag-small">In-memory log buffer &amp; SSE stream</text>
+    <text x="468" y="185" class="diag-label-muted">Bounded snapshots for CLI, dashboard, and agents</text>
+
+    <text x="468" y="209" class="diag-mono diag-small diag-accent">locald.sock · control.sock · publisher-v1.sock</text>
+
+    <!-- Connections -->
+    <path d="M 330 65 C 389 65, 389 94, 446 94" class="diag-edge" marker-end="url(#arrow-obs)" />
+    <path d="M 330 131 L 446 131" class="diag-edge" marker-end="url(#arrow-obs)" />
+    <path d="M 330 197 C 389 197, 389 168, 446 168" class="diag-edge" marker-end="url(#arrow-obs)" />
+  </svg>
+  <figcaption>Your terminal, browser, editor, and coding agents all read from the same daemon instead of starting competing dev servers.</figcaption>
+</figure>

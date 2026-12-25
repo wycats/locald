@@ -22,7 +22,7 @@
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
 }
 
-.screenshot-wide a {
+.screenshot-wide > p > a {
   display: block;
 }
 
@@ -34,33 +34,181 @@
   text-align: center;
 }
 
-.platform-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.6rem;
-  margin: 0.75rem 0 1.5rem;
+/* Terminal specimen for authentic CLI output on the landing page */
+.terminal-specimen {
+  margin: 1rem 0 1.5rem;
+  border-radius: 10px;
+  border: 1px solid var(--sl-color-gray-5);
+  background: var(--sl-color-bg-nav);
+  overflow: hidden;
 }
 
-.platform-pill {
-  display: inline-flex;
+.terminal-specimen-bar {
+  display: flex;
   align-items: center;
-  gap: 0.35rem;
-  padding: 0.4rem 0.75rem;
-  border-radius: 999px;
+  justify-content: space-between;
+  padding: 0.5rem 0.9rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.8rem;
+  color: var(--sl-color-gray-3);
+  border-bottom: 1px solid var(--sl-color-gray-5);
+}
+
+.terminal-specimen pre {
+  margin: 0;
+  padding: 0.95rem 1.1rem;
+  border: 0;
+  background: transparent;
   font-size: 0.875rem;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+/* Inline SVG architectural diagrams */
+.diagram-frame {
+  margin: 1.25rem 0 1.75rem;
+}
+
+.locald-diagram {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
   border: 1px solid var(--sl-color-gray-5);
   background: var(--sl-color-bg-nav);
 }
 
-.platform-ready {
-  border-color: var(--sl-color-green);
+.diagram-frame figcaption {
+  margin-top: 0.55rem;
+  font-size: 0.875rem;
+  color: var(--sl-color-gray-3);
 }
 
-.platform-partial {
-  border-color: var(--sl-color-orange);
+.locald-diagram .diag-card {
+  fill: var(--sl-color-bg);
+  stroke: var(--sl-color-gray-5);
+  stroke-width: 1.25;
 }
 
-.platform-planned {
-  border-color: var(--sl-color-gray-4);
+.locald-diagram .diag-card-emphasis {
+  fill: var(--sl-color-bg);
+  stroke: var(--sl-color-accent);
+  stroke-width: 1.5;
+}
+
+.locald-diagram .diag-card-dashed {
+  fill: var(--sl-color-bg);
+  stroke: var(--sl-color-gray-4);
+  stroke-width: 1.25;
+  stroke-dasharray: 5 4;
+}
+
+.locald-diagram .diag-divider {
+  stroke: var(--sl-color-gray-5);
+  stroke-width: 1;
+}
+
+.locald-diagram .diag-edge {
+  fill: none;
+  stroke: var(--sl-color-gray-3);
+  stroke-width: 1.5;
+}
+
+.locald-diagram .diag-eyebrow {
+  font-family: var(--sl-font-system);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  fill: var(--sl-color-gray-3);
+}
+
+.locald-diagram .diag-title {
+  font-family: var(--sl-font-system);
+  font-size: 17px;
+  font-weight: 700;
+  fill: var(--sl-color-white);
+}
+
+.locald-diagram .diag-strong {
+  font-family: var(--sl-font-system);
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--sl-color-white);
+}
+
+.locald-diagram .diag-small {
+  font-family: var(--sl-font-system);
+  font-size: 12px;
+  fill: var(--sl-color-gray-2);
+}
+
+.locald-diagram .diag-label-muted {
+  font-family: var(--sl-font-system);
+  font-size: 11.5px;
+  fill: var(--sl-color-gray-3);
+}
+
+.locald-diagram .diag-mono {
+  font-family: var(--sl-font-mono);
+  font-size: 12px;
+}
+
+.locald-diagram .diag-accent {
+  fill: var(--sl-color-text-accent);
+}
+
+.locald-diagram .diag-dot-green {
+  fill: var(--sl-color-green);
+}
+
+/* Split layout for pairing a real config or snippet with concise prose */
+.split-showcase {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: start;
+  margin: 1rem 0 1.5rem;
+}
+
+@media (max-width: 50rem) {
+  .split-showcase {
+    grid-template-columns: 1fr;
+  }
+}
+
+.split-showcase > :first-child {
+  margin-top: 0;
+}
+
+.split-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  font-size: 0.95rem;
+}
+
+.split-notes p {
+  margin: 0;
+}
+
+.platform-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.75rem;
+}
+
+.platform-item {
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  border: 1px solid var(--sl-color-gray-5);
+  background: var(--sl-color-bg-nav);
+  font-size: 0.9rem;
+}
+
+.platform-item strong {
+  display: block;
+  margin-bottom: 0.25rem;
+  color: var(--sl-color-white);
 }
 
