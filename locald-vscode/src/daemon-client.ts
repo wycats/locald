@@ -17,10 +17,12 @@ import type {
   ProjectStatusInfo,
 } from "./generated/wire-types.js";
 
-// Slightly above the daemon's 5-minute cold-start readiness budget so ensure
-// operations do not prematurely abort cold builds while still never wedging
-// window teardown indefinitely.
-export const ENSURE_TIMEOUT_MS = 330_000;
+// Lifecycle requests (ensure, restart, pause, Always On) defer readiness
+// deadlines to the daemon, because multi-service cold builds run `prepare()`
+// plus per-service readiness waits sequentially. Window teardown uses
+// `releaseForShutdown()` with its own short timeout so it never wedges behind
+// an in-flight lifecycle request.
+export const LIFECYCLE_IPC_TIMEOUT_MS = 0;
 const BOOTSTRAP_TIMEOUT_MS = 30_000;
 const RELEASE_TIMEOUT_MS = 3_000;
 
@@ -198,7 +200,7 @@ export async function ensureEditorProject(
 ): Promise<EnsureEditorOutcome> {
   const respectPause = options.respectPause ?? false;
   const allowBootstrap = options.bootstrap ?? true;
-  const timeoutMs = options.timeoutMs ?? ENSURE_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? LIFECYCLE_IPC_TIMEOUT_MS;
 
   const response = await withDaemonBootstrap(
     () =>
@@ -305,7 +307,7 @@ export async function pauseProject(
 ): Promise<void> {
   const response = await sendIpcRequest<unknown>(
     { PauseProject: { project_path: projectPath } },
-    { timeoutMs: ENSURE_TIMEOUT_MS, ...options },
+    { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
   );
   unwrapIpcResponse<void>(response, "Ok");
 }
@@ -319,7 +321,7 @@ export async function setAlwaysOn(
     () =>
       sendIpcRequest<unknown>(
         { SetAlwaysOn: { project_path: projectPath, enabled } },
-        { timeoutMs: ENSURE_TIMEOUT_MS, ...options },
+        { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
       ),
     options.bootstrap ?? enabled,
   );
@@ -334,7 +336,7 @@ export async function restartProject(
     () =>
       sendIpcRequest<unknown>(
         { ProjectRestart: { project_path: projectPath } },
-        { timeoutMs: ENSURE_TIMEOUT_MS, ...options },
+        { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
       ),
     options.bootstrap ?? true,
   );
@@ -350,7 +352,7 @@ export async function restartService(
     () =>
       sendIpcRequest<unknown>(
         { Restart: { name: serviceName, project_path: projectPath } },
-        { timeoutMs: ENSURE_TIMEOUT_MS, ...options },
+        { timeoutMs: LIFECYCLE_IPC_TIMEOUT_MS, ...options },
       ),
     options.bootstrap ?? true,
   );
