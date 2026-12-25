@@ -211,7 +211,7 @@ test("getProjectLogs reads NDJSON snapshot records directly over UDS IPC", async
         Logs: {
           service: "web",
           project_path: "/work/app",
-          mode: "Snapshot",
+          mode: "snapshot",
         },
       });
       assert.equal(output, "[web [stderr]] second\n[web] third\n");

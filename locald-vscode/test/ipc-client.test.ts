@@ -37,17 +37,14 @@ test("sendIpcRequest round-trips JSON over a Unix socket", async () => {
 
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   try {
-    const response = await sendIpcRequest<unknown>(
+    const response = await sendIpcRequest(
       { ProjectStatus: { project_path: "/tmp/app" } },
       { socketPath },
     );
     assert.deepEqual(JSON.parse(received), {
       ProjectStatus: { project_path: "/tmp/app" },
     });
-    const status = unwrapIpcResponse<{
-      project_name: string;
-      is_running: boolean;
-    }>(response, "ProjectStatus");
+    const status = unwrapIpcResponse(response, "ProjectStatus");
     assert.equal(status.project_name, "app");
     assert.equal(status.is_running, true);
   } finally {
@@ -69,7 +66,7 @@ test("sendIpcNdjsonRequest parses newline-delimited JSON records", async () => {
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   try {
     const lines = await sendIpcNdjsonRequest<{ a: number }>(
-      { Logs: { service: null, project_path: "/tmp/app", mode: "Snapshot" } },
+      { Logs: { service: null, project_path: "/tmp/app", mode: "snapshot" } },
       { socketPath },
     );
     assert.deepEqual(lines, [{ a: 1 }, { a: 2 }]);
@@ -85,7 +82,7 @@ test("sendIpcRequest classifies missing socket as DaemonUnavailableError", async
     `locald-missing-${process.pid}-${Date.now()}.sock`,
   );
   await assert.rejects(
-    () => sendIpcRequest({ Ping: null }, { socketPath: missing }),
+    () => sendIpcRequest("Ping", { socketPath: missing }),
     (error) => isDaemonUnavailableError(error),
   );
 });
@@ -110,7 +107,13 @@ test("unwrapIpcResponse preserves structured error codes and next steps", () => 
       /Service web not found \(Run locald up first\)/.test(error.message),
   );
   assert.throws(
-    () => unwrapIpcResponse({ Error: "project not found" }, "ProjectStatus"),
+    () =>
+      unwrapIpcResponse(
+        { Error: "project not found" } as unknown as Parameters<
+          typeof unwrapIpcResponse
+        >[0],
+        "ProjectStatus",
+      ),
     (error: unknown) =>
       error instanceof IpcProtocolError &&
       error.code === "internal" &&
