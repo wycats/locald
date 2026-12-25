@@ -44,8 +44,8 @@ importers:
   locald-dashboard:
     dependencies:
       '@design-axioms/layout':
-        specifier: 0.1.0-alpha.20
-        version: 0.1.0-alpha.20
+        specifier: 0.1.0-alpha.21
+        version: 0.1.0-alpha.21
       '@fontsource-variable/geist-mono':
         specifier: ^5.2.7
         version: 5.2.7
@@ -63,8 +63,8 @@ importers:
         version: 0.555.0(svelte@5.46.0)
     devDependencies:
       '@design-axioms/devtools':
-        specifier: 0.1.0-alpha.9
-        version: 0.1.0-alpha.9(@playwright/test@1.57.0)
+        specifier: 0.1.0-alpha.13
+        version: 0.1.0-alpha.13(@playwright/test@1.57.0)
       '@eslint/compat':
         specifier: ^1.4.0
         version: 1.4.1(eslint@9.39.2)
@@ -197,8 +197,8 @@ packages:
     resolution: {integrity: sha512-kzyuwOAQnXJNLS9PSyrk0CWk35nWJW/zl/6KvnTBMFK65gm7U1/Z5BqjxeapjZCIhQcM/DsrEmcbRwDyXyXK4A==}
     engines: {node: '>=14'}
 
-  '@design-axioms/devtools@0.1.0-alpha.9':
-    resolution: {integrity: sha512-CBB+fVYfrQjKwm7EoJeeb9dJY2V7q7UsPaA6vxaBlzDIzvAQB4E1xQsU/ukbiqm72D9hHre63nRm4tMq/feLQw==}
+  '@design-axioms/devtools@0.1.0-alpha.13':
+    resolution: {integrity: sha512-1F3sz4TKnm1UnGwXQoFNFKF5Wl13SJrrcO/G9NxdxllR4M+uOp4Cn79sSEjmsaVA0F6hFm9hziGmj7tuZaLipQ==}
     hasBin: true
     peerDependencies:
       '@playwright/test': '>=1.40.0'
@@ -206,11 +206,11 @@ packages:
       '@playwright/test':
         optional: true
 
-  '@design-axioms/interaction@0.1.0-alpha.9':
-    resolution: {integrity: sha512-2/z8dszFe3L0RfSldsSf/X7jcFSY6QdIWkutj27ysqcv2fo+mqTfk9Bk1JLT9QQWNiOHJK96owt9zbYh98n5AA==}
+  '@design-axioms/interaction@0.1.0-alpha.10':
+    resolution: {integrity: sha512-em+Gbb51Oi66VGwflBBjcMMnFI3rKQAUzYyLZMExD0eGVNdLpC+9vPjEJrbjMQ3bTHYwwha0CSm7ADU04MRY2Q==}
 
-  '@design-axioms/layout@0.1.0-alpha.20':
-    resolution: {integrity: sha512-C9BTSZY38crRNto7d+1vWnsn9bFv6+54wBUXCDAdZ5llRXPqlpaDfR4AlEj/BaZf5Gul9Ei8IM1uQY4yT8A04Q==}
+  '@design-axioms/layout@0.1.0-alpha.21':
+    resolution: {integrity: sha512-cYuy7muf1rw7hbfXgCfm+ZKF3MkBTJaW9ZDDof7nu9woBScl/Nu87uBUdrJKKyUdFonIEvJch8tEBx2tAFcSBg==}
 
   '@emnapi/runtime@1.7.1':
     resolution: {integrity: sha512-PVtJr5CmLwYAU9PZDMITZoR5iAOShYREoR45EyyLrbntV50mdePTgUn4AmOw90Ifcj+x2kRjdzr1HP3RrNiHGA==}
@@ -3132,17 +3132,17 @@ snapshots:
 
   '@ctrl/tinycolor@4.2.0': {}
 
-  '@design-axioms/devtools@0.1.0-alpha.9(@playwright/test@1.57.0)':
+  '@design-axioms/devtools@0.1.0-alpha.13(@playwright/test@1.57.0)':
     dependencies:
-      '@design-axioms/interaction': 0.1.0-alpha.9
+      '@design-axioms/interaction': 0.1.0-alpha.10
     optionalDependencies:
       '@playwright/test': 1.57.0
 
-  '@design-axioms/interaction@0.1.0-alpha.9':
+  '@design-axioms/interaction@0.1.0-alpha.10':
     dependencies:
       dom-accessibility-api: 0.7.1
 
-  '@design-axioms/layout@0.1.0-alpha.20': {}
+  '@design-axioms/layout@0.1.0-alpha.21': {}
 
   '@emnapi/runtime@1.7.1':
     dependencies:
