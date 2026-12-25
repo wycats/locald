@@ -16,7 +16,7 @@
 		"test": "vitest run"
 	},
 	"devDependencies": {
-		"@design-axioms/devtools": "0.1.0-alpha.9",
+		"@design-axioms/devtools": "0.1.0-alpha.13",
 		"@eslint/compat": "^1.4.0",
 		"@eslint/js": "^9.39.1",
 		"@sveltejs/adapter-auto": "^7.0.0",
@@ -38,7 +38,7 @@
 		"vitest": "^4.0.15"
 	},
 	"dependencies": {
-		"@design-axioms/layout": "0.1.0-alpha.20",
+		"@design-axioms/layout": "0.1.0-alpha.21",
 		"@fontsource-variable/geist-mono": "^5.2.7",
 		"@fontsource/geist": "^5.2.8",
 		"ansi-to-html": "^0.7.2",
