@@ -10,18 +10,17 @@
 
 ## Current Epic
 
-**`v0.2.1` Public Docs, Positioning & Vercel Hosted Docs** *(following shipped [`v0.2.0`](https://github.com/wycats/locald/releases/tag/v0.2.0))*
+**Platform Parity: Linux Lifecycle Parity & Minimal Stable Shim** *(following shipped [`v0.2.1`](https://github.com/wycats/locald/releases/tag/v0.2.1) and hosted docs at [`locald.wycats.dev`](https://locald.wycats.dev))*
 
-- Complete the [`2026-12` Positioning & Messaging Dossier](../research/2026-12-positioning-and-messaging-dossier.md) review and redesign `locald-docs` for public OSS developers (removing placeholder landing copy, adding a polished monorepo/worktree/agent case study, and shipping one Starlight codebase for both embedded `https://docs.locald.localhost` and hosted Vercel docs).
+- [`0158-linux-lifecycle-parity-and-minimal-stable-shim.md`](0158-linux-lifecycle-parity-and-minimal-stable-shim.md) (`proposal → accepted → available`): feature-minimal stable `locald-shim` (gating `libcontainer`/cgroups behind `experimental-containers`), native `linux_trust` replacing `ca_injector`, uniform `sudo`, transactional `admin setup` / `admin teardown` / `LinuxUpgradePlatform`, standard-mode `RFC 0155` `InstallationRecord` v1 activation, `RFC 0110` `Privileged::acquire` sealing, and privileged Linux CI E2E coverage.
 
 ## Next Epic
 
-**Platform Parity (Linux → Windows/WSL2) & `guest-sandbox` Composition**
+**Windows & WSL2 Support, followed by `guest-sandbox` Composition**
 
-- [`ideas/linux-lifecycle-parity.md`](ideas/linux-lifecycle-parity.md): Linux `admin teardown`, transactional `LinuxUpgradePlatform` `selfupgrade`, minimal non-container `locald-shim`, and standard-mode atomic `InstallationRecord` (unlocking RFC `0155` on Linux).
 - [`ideas/windows-and-wsl-support.md`](ideas/windows-and-wsl-support.md): native Windows vs. WSL2 + thin Windows host helper for CA trust and ports `80`/`443`, plus `windows-latest` CI.
 - [`ideas/guest-sandbox-composition.md`](ideas/guest-sandbox-composition.md): thin composition boundary with `guest-sandbox` over `locald-publisher-protocol` (`0155`) for isolated microVM/OCI workloads.
-- *(Near-term interoperability & security hardening items from the `2026-12` recon: explore `portless/sdk` interoperability alongside `RFC 0155`, and study X.509 Name Constraints, Linux Chromium NSS, and WSL2 trust patterns as part of Platform Parity. Follow-on tracks: [`ideas/nightly-release-channel.md`](ideas/nightly-release-channel.md) for automated nightly binaries + `nightly.docs`, and a WASM plugins distillation/cleanup/enhancement pass on Stage 3 RFCs `0038`/`0129`.)*
+- *(Follow-on tracks: [`ideas/ca-name-constraints.md`](ideas/ca-name-constraints.md) for cross-platform Root CA X.509 Name Constraints & custom-domain TLS policy, `portless/sdk` interoperability alongside `RFC 0155`, [`ideas/nightly-release-channel.md`](ideas/nightly-release-channel.md) for automated nightly binaries + `nightly.docs`, and a WASM plugins distillation/cleanup/enhancement pass on Stage 3 RFCs `0038`/`0129`.)*
 
 ## Architecture Map
 
