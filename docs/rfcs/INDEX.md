@@ -11,15 +11,15 @@ _None._
 - [RFC 38: Extensibility & Plugins](0038-extensibility.md) _(amended by 0129)_
 - [RFC 129: WASM Plugins as Plan Transforms](0129-wasm-plugins-as-plan-transforms.md)
 
-## Stage 1: Proposal (0)
+## Stage 1: Proposal (1)
 
-_None._
+- [RFC 0158: Linux Lifecycle Parity and Minimal Stable Shim](0158-linux-lifecycle-parity-and-minimal-stable-shim.md)
 
 ## Stage 0: Ideas (7)
 
+- [Root CA X.509 Name Constraints & Custom Domain TLS Policy](ideas/ca-name-constraints.md)
 - [Guest-Sandbox Composition via Publisher Protocol](ideas/guest-sandbox-composition.md)
 - [Host-Level Build Commands](ideas/host-level-builds.md)
-- [Linux Lifecycle Parity & Minimal Stable Shim](ideas/linux-lifecycle-parity.md)
 - [Nightly Release Channel & Feature Graduation](ideas/nightly-release-channel.md)
 - [Remote Host/IP Domain Mapping](ideas/remote-host-ip-domain-mapping.md)
 - [Repository-Declared Toolchains and Explainable Runtime Resolution](ideas/repository-declared-toolchains.md)
