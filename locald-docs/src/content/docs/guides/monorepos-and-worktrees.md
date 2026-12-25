@@ -74,7 +74,7 @@ locald up
 
 Each worktree gets:
 
-- **Isolated origins & cookies:** Signing in on `billing-v2.on.acme.localhost` never clobbers session cookies or `localStorage` on your main checkout, and `${services.api.origin}` keeps the worktree frontend talking to `https://api.billing-v2.on.acme.localhost`.
+- **Isolated origins & storage:** `billing-v2.on.acme.localhost` gets its own browser origin for `localStorage`, IndexedDB, and host-only cookies, and `${services.api.origin}` keeps the worktree frontend talking to `https://api.billing-v2.on.acme.localhost`. *(Note: if your app sets cross-subdomain cookies with an explicit `Domain=`, scope that `Domain` to the active checkout rather than hardcoding the parent `acme.localhost` domain so worktree sessions stay separate from the main checkout.)*
 - **Independent lifecycle & logs:** Pause one worktree with `locald stop` while keeping another active, and inspect each checkout's logs separately in `https://locald.localhost`.
 - **Clean teardown:** Removing a worktree never leaves orphaned dev servers holding ports behind—`locald` tracks every process group it spawns by process birth identity.
 
