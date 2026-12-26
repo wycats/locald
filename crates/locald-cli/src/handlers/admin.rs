@@ -59,25 +59,22 @@ fn ensure_root_or_reexec(subcommand_label: &str) -> CliResult<()> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn run_admin_setup() -> CliResult<()> {
-    if !nix::unistd::geteuid().is_root() {
-        if !std::io::stdin().is_terminal() {
-            return Err(CliError::message(
-                "This command requires root privileges. Re-run with `sudo locald admin setup`.",
-            ));
-        }
+pub fn ensure_root_for_trust() -> CliResult<()> {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
 
-        let args = [
-            std::ffi::OsString::from("admin"),
-            std::ffi::OsString::from("setup"),
-        ];
-        return Err(exec_current_exe_as_root(
-            &args,
-            "Failed to exec sudo for admin setup",
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::message(
+            "This command requires root privileges. Re-run with `sudo locald trust` (or `sudo locald admin setup`).",
         ));
     }
 
-    handle_setup()
+    let args = [std::ffi::OsString::from("trust")];
+    Err(exec_current_exe_as_root(
+        &args,
+        "Failed to exec sudo for trust",
+    ))
 }
 
 fn handle_setup() -> CliResult<()> {

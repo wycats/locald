@@ -8,7 +8,7 @@ mod tests;
 mod tray;
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) use admin::run_admin_setup;
+pub use admin::ensure_root_for_trust;
 
 #[cfg(feature = "experimental-cnb")]
 use crate::build;

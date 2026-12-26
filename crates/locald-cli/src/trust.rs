@@ -13,9 +13,7 @@ pub fn run() -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         #[cfg(unix)]
-        if !nix::unistd::geteuid().is_root() {
-            return crate::handlers::run_admin_setup().map_err(|error| anyhow::anyhow!("{error}"));
-        }
+        crate::handlers::ensure_root_for_trust().map_err(|error| anyhow::anyhow!("{error}"))?;
 
         let ensure = locald_utils::cert::ensure_root_ca()?;
         let ca_cert_path = ensure.paths.cert_path;

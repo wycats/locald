@@ -29,8 +29,8 @@ On Linux (`crates/locald-shim/`, `crates/locald-utils/src/{shim,privileged}.rs`)
 
 - **Strict discovery**: `locald_utils::shim::find` and `find_privileged` inspect only `<exe_dir>/locald-shim` (and `<exe_dir>/../locald-shim` for `cargo test` binaries under `deps/`). There is no environment-variable override and no `PATH` lookup.
 - **Exact byte integrity & usability**: `locald doctor` and `admin setup` verify on-disk bytes against the embedded `SHIM_BYTES` payload (falling back to `--shim-version` only when raw bytes are not supplied) and run `locald-shim admin self-check` to catch `nosuid` mounts or MAC policy denials.
-- **No self-update**: `locald-shim` never updates itself; `sudo` or `pkexec` (`admin setup`) is the trust anchor for installing or replacing it. Every invocation strips `LD_LIBRARY_PATH` and verifies `geteuid() == 0`.
-- **Nightly-only container surface**: `bundle run` (`libcontainer` with user-namespace UID mapping) and `admin cleanup` (requiring an absolute path containing a `.locald` segment) are reachable only when nightly container/CNB features are enabled.
+- **No self-update**: `locald-shim` never updates itself; `sudo locald admin setup` is the trust anchor for installing or replacing it. Every invocation strips `LD_LIBRARY_PATH` and verifies `geteuid() == 0`.
+- **Nightly-only container surface**: `bundle run` (`libcontainer`), `admin cgroup setup|kill`, and `admin cleanup` (requiring an absolute path containing a `.locald` segment) are compiled into `locald-shim` only when `experimental-containers` is enabled.
 
 ## 3. IPC Socket and Peer Authentication
 
