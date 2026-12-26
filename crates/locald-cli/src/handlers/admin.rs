@@ -17,7 +17,6 @@ pub(super) fn handle_admin(command: &AdminCommands) -> CliResult<()> {
 #[cfg(unix)]
 pub(super) fn exec_current_exe_as_root(
     args: &[std::ffi::OsString],
-    prefer_polkit: bool,
     error_context: &str,
 ) -> CliError {
     use std::os::unix::process::CommandExt;
@@ -32,23 +31,6 @@ pub(super) fn exec_current_exe_as_root(
         }
     };
 
-    // On Linux, prefer pkexec when polkit is available (GUI auth dialog).
-    #[cfg(target_os = "linux")]
-    if prefer_polkit && locald_utils::shim::is_polkit_available() {
-        eprintln!(
-            "{} Using polkit for privilege escalation (GUI auth dialog)...",
-            style::INFO
-        );
-        let err = Command::new("pkexec").arg(&exe_path).args(args).exec();
-        eprintln!(
-            "{} pkexec failed ({err}), falling back to sudo...",
-            style::WARN
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = prefer_polkit;
-
-    // Fall back to sudo (works on both Linux and macOS).
     let err = Command::new("sudo")
         .arg("--")
         .arg(&exe_path)
@@ -58,7 +40,7 @@ pub(super) fn exec_current_exe_as_root(
 }
 
 #[cfg(unix)]
-fn ensure_root_or_reexec(subcommand_label: &str, prefer_polkit: bool) -> CliResult<()> {
+fn ensure_root_or_reexec(subcommand_label: &str) -> CliResult<()> {
     if nix::unistd::geteuid().is_root() {
         return Ok(());
     }
@@ -72,17 +54,38 @@ fn ensure_root_or_reexec(subcommand_label: &str, prefer_polkit: bool) -> CliResu
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     Err(exec_current_exe_as_root(
         &args,
-        prefer_polkit,
         &format!("Failed to exec sudo for {subcommand_label}"),
     ))
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn run_admin_setup() -> CliResult<()> {
+    if !nix::unistd::geteuid().is_root() {
+        if !std::io::stdin().is_terminal() {
+            return Err(CliError::message(
+                "This command requires root privileges. Re-run with `sudo locald admin setup`.",
+            ));
+        }
+
+        let args = [
+            std::ffi::OsString::from("admin"),
+            std::ffi::OsString::from("setup"),
+        ];
+        return Err(exec_current_exe_as_root(
+            &args,
+            "Failed to exec sudo for admin setup",
+        ));
+    }
+
+    handle_setup()
+}
+
 fn handle_setup() -> CliResult<()> {
     // `admin setup` requires root for privileged operations.
-    // On Linux: shim install, cgroup setup, port binding.
+    // On Linux: shim install, CA trust, port binding (and cgroups under experimental-containers).
     // On macOS: CA trust, privileged helper install.
     #[cfg(unix)]
-    ensure_root_or_reexec("admin setup", true)?;
+    ensure_root_or_reexec("admin setup")?;
 
     #[cfg(target_os = "linux")]
     {
@@ -127,31 +130,6 @@ fn run_linux_setup() -> CliResult<()> {
         s.stop("Privileged helper installed");
     }
 
-    // Install polkit policy for GUI privilege escalation (optional).
-    // This enables `pkexec locald admin setup` to show a graphical auth dialog.
-    // Note: We delegate to the shim binary so the write runs in a known-privileged context.
-    {
-        let s = cliclack::spinner();
-        s.start("Installing polkit policy (optional)...");
-
-        if locald_utils::shim::is_polkit_available() {
-            let output = std::process::Command::new(&shim_path)
-                .arg("admin")
-                .arg("install-polkit")
-                .output()
-                .context("Failed to run locald-shim admin install-polkit")?;
-
-            if output.status.success() {
-                s.stop("Polkit policy installed");
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                s.stop(format!("Polkit policy not installed: {}", stderr.trim()));
-            }
-        } else {
-            s.stop("Polkit not available (skipped)");
-        }
-    }
-
     // Best-effort: configure HTTPS Root CA + system trust during admin setup.
     // This avoids requiring a separate step on fresh machines.
     let mut trust_installed = false;
@@ -176,6 +154,7 @@ fn run_linux_setup() -> CliResult<()> {
         );
     }
 
+    #[cfg(any(feature = "experimental-containers", feature = "experimental-cnb"))]
     {
         let s = cliclack::spinner();
         s.start("Configuring cgroup root...");
@@ -258,7 +237,7 @@ fn run_linux_setup() -> CliResult<()> {
 
 fn handle_teardown() -> CliResult<()> {
     #[cfg(unix)]
-    ensure_root_or_reexec("admin teardown", false)?;
+    ensure_root_or_reexec("admin teardown")?;
 
     #[cfg(target_os = "macos")]
     {

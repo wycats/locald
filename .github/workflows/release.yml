@@ -125,18 +125,20 @@ jobs:
           pnpm -C locald-docs install --frozen-lockfile
           LOCALD_DOCS_CHANNEL=stable pnpm -C locald-docs build
 
+      - name: Build locald-shim (minimal stable)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p locald-shim --bin locald-shim --target ${{ matrix.target }}
+          echo "LOCALD_PREBUILT_SHIM_PATH=$PWD/target/${{ matrix.target }}/release/locald-shim" >> "$GITHUB_ENV"
+
       - name: Build locald
         run: cargo build --locked --release -p locald-cli --bin locald --features channel-stable --target ${{ matrix.target }}
-
-      - name: Build locald-shim
-        run: cargo build --locked --release -p locald-shim --bin locald-shim --target ${{ matrix.target }}
 
       - name: Package binaries
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/locald dist/
-          cp target/${{ matrix.target }}/release/locald-shim dist/
-          tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist locald locald-shim
+          tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist locald
           sha256sum ${{ matrix.artifact_name }}.tar.gz > ${{ matrix.artifact_name }}.tar.gz.sha256
 
       - name: Smoke test

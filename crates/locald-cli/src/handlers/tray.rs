@@ -23,7 +23,6 @@ pub(super) fn handle_tray(command: &TrayCommands) -> CliResult<()> {
                         ];
                         return Err(super::admin::exec_current_exe_as_root(
                             &args,
-                            false,
                             "Failed to run admin setup",
                         ));
                     }

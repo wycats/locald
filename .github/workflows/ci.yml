@@ -458,7 +458,10 @@ jobs:
 
       - name: Lint with Clippy
         if: ${{ steps.gate.outputs.run == 'true' }}
-        run: cargo clippy --workspace -- -D warnings
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace -- -D warnings
+          cargo clippy -p locald-shim --features experimental-containers --all-targets -- -D warnings
 
   # ==========================================================================
   # M2.0: macOS Build Verification (Tier 1)
@@ -874,13 +877,15 @@ jobs:
         if: ${{ github.event_name == 'schedule' }}
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Pre-build embedded locald-shim (cached in workspace target)
+      - name: Pre-build embedded locald-shim variants (cached in workspace target)
         if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
           cargo build --locked --release -p locald-shim
-          echo "LOCALD_PREBUILT_SHIM_PATH=$PWD/target/release/locald-shim" >> "$GITHUB_ENV"
+          cp "$PWD/target/release/locald-shim" "$PWD/target/locald-shim-stable"
+          cargo build --locked --release -p locald-shim --features experimental-containers
+          cp "$PWD/target/release/locald-shim" "$PWD/target/locald-shim-containers"
 
       - name: Run doctests (workspace)
         if: ${{ github.event_name == 'schedule' || steps.gate.outputs.run == 'true' }}
@@ -891,9 +896,11 @@ jobs:
           echo "::group::Doctests (workspace)"
           if [[ "${{ github.event_name }}" == "pull_request" && "${{ !contains(github.event.pull_request.labels.*.name, 'ci-fix') }}" == "true" ]]; then
             # Match the PR fast lane feature set so doctests share one build.
-            cargo test --doc --workspace --all-features
+            LOCALD_PREBUILT_SHIM_PATH="$PWD/target/locald-shim-containers" \
+              cargo test --doc --workspace --all-features
           else
-            cargo test --doc --workspace
+            LOCALD_PREBUILT_SHIM_PATH="$PWD/target/locald-shim-stable" \
+              cargo test --doc --workspace
           fi
           echo "::endgroup::"
 
@@ -905,6 +912,7 @@ jobs:
           set -euo pipefail
 
           echo "::group::Testing with all features (nightly channel)"
+          export LOCALD_PREBUILT_SHIM_PATH="$PWD/target/locald-shim-containers"
           cargo build -p locald-cli -p locald-shim --all-features
 
           # Exercise Stop with the same privileged helper/cgroup setup as main.
@@ -921,7 +929,10 @@ jobs:
             cargo test -p locald-e2e --test daemon_lifecycle --all-features
           echo "::endgroup::"
 
-          echo "::group::Testing stable CLI snapshots (help.md)"
+          echo "::group::Testing minimal stable shim & CLI snapshots (help.md)"
+          export LOCALD_PREBUILT_SHIM_PATH="$PWD/target/locald-shim-stable"
+          cargo test -p locald-shim
+          cargo test -p locald-utils --lib privileged::
           cargo test -p locald-cli --test cli
           echo "::endgroup::"
 
@@ -941,6 +952,7 @@ jobs:
           set -euo pipefail
 
           echo "::group::Testing with stable features (default)"
+          export LOCALD_PREBUILT_SHIM_PATH="$PWD/target/locald-shim-stable"
           cargo build -p locald-cli -p locald-shim
           cargo test --tests --workspace --exclude locald-e2e
           echo "::endgroup::"
@@ -953,6 +965,7 @@ jobs:
           set -euo pipefail
 
           echo "::group::Testing with all features (nightly channel)"
+          export LOCALD_PREBUILT_SHIM_PATH="$PWD/target/locald-shim-containers"
           cargo build -p locald-cli -p locald-shim --all-features
           sudo target/debug/locald admin setup
           cargo test --tests --workspace --all-features --exclude locald-e2e
@@ -992,10 +1005,11 @@ jobs:
           export LLVM_PROFILE_FILE="$CARGO_TARGET_DIR/dotlocal-%p-%m.profraw"
           export CARGO_LLVM_COV_TARGET_DIR="$CARGO_TARGET_DIR"
           export CARGO_LLVM_COV_BUILD_DIR="$CARGO_TARGET_DIR"
+          export LOCALD_PREBUILT_SHIM_PATH="$PWD/target/locald-shim-containers"
 
           echo "::group::Testing with all features (nightly channel) + coverage"
           cargo build -p locald-cli --all-features
-          cargo build -p locald-shim
+          cargo build -p locald-shim --features experimental-containers
           sudo "$CARGO_TARGET_DIR/debug/locald" admin setup
 
           # Run most tests first. This may rebuild workspace binaries (including `locald-shim`).

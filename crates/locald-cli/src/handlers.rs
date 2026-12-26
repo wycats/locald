@@ -7,6 +7,9 @@ mod server;
 mod tests;
 mod tray;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use admin::run_admin_setup;
+
 #[cfg(feature = "experimental-cnb")]
 use crate::build;
 use crate::cli::{Cli, Commands, SurfaceCommands};
