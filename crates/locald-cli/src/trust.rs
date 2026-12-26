@@ -4,9 +4,6 @@ use crate::style;
 use anyhow::Context;
 use anyhow::Result;
 
-#[cfg(all(unix, not(target_os = "macos")))]
-use std::os::unix::process::CommandExt;
-
 pub fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -15,19 +12,8 @@ pub fn run() -> Result<()> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        // If we're not root and a privileged shim exists, delegate the entire operation to it.
         #[cfg(unix)]
-        if !nix::unistd::geteuid().is_root() {
-            if let Ok(Some(shim_path)) = locald_utils::shim::find_privileged() {
-                if std::env::var("LOCALD_SHIM_ACTIVE").is_err() {
-                    let err = std::process::Command::new(&shim_path)
-                        .arg("admin")
-                        .arg("trust")
-                        .exec();
-                    anyhow::bail!("Failed to exec shim for trust install: {err}");
-                }
-            }
-        }
+        crate::handlers::ensure_root_for_trust().map_err(|error| anyhow::anyhow!("{error}"))?;
 
         let ensure = locald_utils::cert::ensure_root_ca()?;
         let ca_cert_path = ensure.paths.cert_path;

@@ -20,7 +20,9 @@
 
 use crate::cert;
 #[cfg(target_os = "linux")]
-use crate::cgroup::{CgroupRootStrategy, cgroup_fs_root, is_root_ready};
+use crate::cgroup::CgroupRootStrategy;
+#[cfg(all(target_os = "linux", feature = "experimental-containers"))]
+use crate::cgroup::{cgroup_fs_root, is_root_ready};
 #[cfg(target_os = "linux")]
 use crate::container;
 use crate::shim;
@@ -351,60 +353,60 @@ pub fn collect_report(config: AcquireConfig<'_>) -> Result<DoctorReport> {
         why: strategy_why,
     };
 
-    // Cgroup readiness
-    let cgroup_root = cgroup_fs_root();
-    let cgroup_v2_available = cgroup_root.join("cgroup.controllers").exists();
+    // Cgroup readiness is only required when experimental container/CNB
+    // execution is compiled in; stable host services use process groups.
+    #[cfg(feature = "experimental-containers")]
+    let cgroup_ready = {
+        let cgroup_root = cgroup_fs_root();
+        let cgroup_v2_available = cgroup_root.join("cgroup.controllers").exists();
 
-    if !cgroup_v2_available {
-        problems.push(Problem {
-            id: "cgroup.v2".to_string(),
-            severity: Severity::Critical,
-            status: Status::Fail,
-            summary: "cgroup v2 does not appear to be available".to_string(),
-            details: Some("missing /sys/fs/cgroup/cgroup.controllers".to_string()),
-            remediation: vec!["locald admin setup".to_string()],
-            evidence: if config.verbose {
-                vec![EvidenceItem {
-                    key: "cgroup.root".to_string(),
-                    value: cgroup_root.display().to_string(),
-                }]
-            } else {
-                vec![]
-            },
-            fix: Some(FixKey::RunAdminSetup),
-        });
-    }
+        if !cgroup_v2_available {
+            problems.push(Problem {
+                id: "cgroup.v2".to_string(),
+                severity: Severity::Critical,
+                status: Status::Fail,
+                summary: "cgroup v2 does not appear to be available".to_string(),
+                details: Some("missing /sys/fs/cgroup/cgroup.controllers".to_string()),
+                remediation: vec!["locald admin setup".to_string()],
+                evidence: if config.verbose {
+                    vec![EvidenceItem {
+                        key: "cgroup.root".to_string(),
+                        value: cgroup_root.display().to_string(),
+                    }]
+                } else {
+                    vec![]
+                },
+                fix: Some(FixKey::RunAdminSetup),
+            });
+        }
 
-    let root_ready = is_root_ready(strategy);
-    if cgroup_v2_available && !root_ready {
-        let expected = match strategy {
-            CgroupRootStrategy::Systemd => "/sys/fs/cgroup/locald.slice",
-            CgroupRootStrategy::Direct => "/sys/fs/cgroup/locald",
-        };
+        let root_ready = is_root_ready(strategy);
+        if cgroup_v2_available && !root_ready {
+            let expected = match strategy {
+                CgroupRootStrategy::Systemd => "/sys/fs/cgroup/locald.slice",
+                CgroupRootStrategy::Direct => "/sys/fs/cgroup/locald",
+            };
 
-        problems.push(Problem {
-            id: "cgroup.root_ready".to_string(),
-            severity: Severity::Critical,
-            status: Status::Fail,
-            summary: "locald cgroup root is not established".to_string(),
-            details: Some(format!("missing expected root: {expected}")),
-            remediation: vec!["locald admin setup".to_string()],
-            evidence: if config.verbose {
-                vec![EvidenceItem {
-                    key: "cgroup.expected_root".to_string(),
-                    value: expected.to_string(),
-                }]
-            } else {
-                vec![]
-            },
-            fix: Some(FixKey::RunAdminSetup),
-        });
-    }
+            problems.push(Problem {
+                id: "cgroup.root_ready".to_string(),
+                severity: Severity::Critical,
+                status: Status::Fail,
+                summary: "locald cgroup root is not established".to_string(),
+                details: Some(format!("missing expected root: {expected}")),
+                remediation: vec!["locald admin setup".to_string()],
+                evidence: if config.verbose {
+                    vec![EvidenceItem {
+                        key: "cgroup.expected_root".to_string(),
+                        value: expected.to_string(),
+                    }]
+                } else {
+                    vec![]
+                },
+                fix: Some(FixKey::RunAdminSetup),
+            });
+        }
 
-    let mode = if cgroup_v2_available && root_ready {
-        CleanupMode::Enabled
-    } else {
-        CleanupMode::Degraded
+        cgroup_v2_available && root_ready
     };
 
     // Shim readiness
@@ -646,6 +648,12 @@ pub fn collect_report(config: AcquireConfig<'_>) -> Result<DoctorReport> {
     check_kvm_integration(&config, &mut problems);
 
     let fixes = consolidate_fixes(&problems);
+
+    #[cfg(feature = "experimental-containers")]
+    let mode = compute_linux_cleanup_mode(&problems, Some(cgroup_ready));
+
+    #[cfg(not(feature = "experimental-containers"))]
+    let mode = compute_linux_cleanup_mode(&problems, None);
 
     Ok(DoctorReport {
         strategy: strategy_report,
@@ -938,10 +946,58 @@ fn shim_self_check(shim_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn compute_linux_cleanup_mode(problems: &[Problem], cgroup_ready: Option<bool>) -> CleanupMode {
+    if let Some(cgroup_ready) = cgroup_ready {
+        return if cgroup_ready {
+            CleanupMode::Enabled
+        } else {
+            CleanupMode::Degraded
+        };
+    }
+
+    if problems
+        .iter()
+        .any(|p| p.severity == Severity::Critical && p.status == Status::Fail)
+    {
+        CleanupMode::Degraded
+    } else {
+        CleanupMode::Enabled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn compute_linux_cleanup_mode_handles_stable_and_container_builds() {
+        let warning = failing_problem("https.root_ca", Severity::Warning, None);
+        let critical = failing_problem(
+            "shim.present",
+            Severity::Critical,
+            Some(FixKey::RunAdminSetup),
+        );
+
+        assert_eq!(compute_linux_cleanup_mode(&[], None), CleanupMode::Enabled);
+        assert_eq!(
+            compute_linux_cleanup_mode(std::slice::from_ref(&warning), None),
+            CleanupMode::Enabled
+        );
+        assert_eq!(
+            compute_linux_cleanup_mode(&[warning, critical], None),
+            CleanupMode::Degraded
+        );
+        assert_eq!(
+            compute_linux_cleanup_mode(&[], Some(false)),
+            CleanupMode::Degraded
+        );
+        assert_eq!(
+            compute_linux_cleanup_mode(&[], Some(true)),
+            CleanupMode::Enabled
+        );
+    }
 
     fn failing_problem(id: &str, severity: Severity, fix: Option<FixKey>) -> Problem {
         Problem {

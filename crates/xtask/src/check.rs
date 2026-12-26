@@ -289,8 +289,19 @@ fn run_rust(sh: &Shell, full: bool, tripwire: bool, pre_push: bool) -> Result<()
 
     if full {
         println!("Running full checks (sudo + e2e)...");
+        #[cfg(target_os = "linux")]
+        let _container_shim_guard = {
+            println!("Building container-enabled Linux shim for full E2E checks...");
+            cmd!(
+                sh,
+                "cargo build -p locald-shim --features experimental-containers"
+            )
+            .run()?;
+            let shim_copy = target_root.join("debug/locald-shim-containers");
+            std::fs::copy(target_root.join("debug/locald-shim"), &shim_copy)?;
+            sh.push_env("LOCALD_PREBUILT_SHIM_PATH", shim_copy)
+        };
         cmd!(sh, "cargo build -p locald-cli --all-features").run()?;
-        cmd!(sh, "cargo build -p locald-shim").run()?;
 
         println!("Installing privileged shim (requires sudo)...");
         cmd!(sh, "sudo {locald} --sandbox=prepush admin setup").run()?;

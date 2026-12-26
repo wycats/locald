@@ -7,6 +7,9 @@ mod server;
 mod tests;
 mod tray;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use admin::ensure_root_for_trust;
+
 #[cfg(feature = "experimental-cnb")]
 use crate::build;
 use crate::cli::{Cli, Commands, SurfaceCommands};

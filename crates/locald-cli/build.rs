@@ -76,6 +76,7 @@ struct EmbeddedBinarySpec<'a> {
     manifest_dir: &'a Path,
     target_dir_name: &'a str,
     binary_name: &'a str,
+    cargo_features: &'a [&'a str],
     fallback_rerun_paths: &'a [&'a str],
 }
 
@@ -94,6 +95,7 @@ fn resolve_embedded_release(
             spec.manifest_dir,
             &target_dir,
             spec.binary_name,
+            spec.cargo_features,
             target,
             target != host,
         )
@@ -104,6 +106,7 @@ fn build_embedded_release(
     manifest_dir: &Path,
     target_dir: &Path,
     binary_name: &str,
+    cargo_features: &[&str],
     target: &str,
     is_cross_compiling: bool,
 ) -> PathBuf {
@@ -114,6 +117,10 @@ fn build_embedded_release(
         .arg(manifest_dir.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(target_dir);
+
+    if !cargo_features.is_empty() {
+        cmd.arg("--features").arg(cargo_features.join(","));
+    }
 
     if is_cross_compiling {
         cmd.arg("--target").arg(target);
@@ -408,6 +415,11 @@ fn main() {
     // Build or embed locald-shim when targeting Linux.
     // Use CARGO_CFG_TARGET_OS (not host OS) so cross-compilation works cleanly.
     if target_os == "linux" {
+        println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EXPERIMENTAL_CONTAINERS");
+        println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EXPERIMENTAL_CNB");
+        let shim_with_containers = env::var_os("CARGO_FEATURE_EXPERIMENTAL_CONTAINERS").is_some()
+            || env::var_os("CARGO_FEATURE_EXPERIMENTAL_CNB").is_some();
+
         let shim_dir = PathBuf::from("../locald-shim");
         let shim_toml = shim_dir.join("Cargo.toml");
         println!("cargo:rerun-if-changed=../locald-shim/Cargo.toml");
@@ -415,18 +427,28 @@ fn main() {
         let shim_version = read_manifest_version(&shim_toml);
         println!("cargo:rustc-env=LOCALD_EXPECTED_SHIM_VERSION={shim_version}");
 
+        let shim_features: &[&str] = if shim_with_containers {
+            &["experimental-containers"]
+        } else {
+            &[]
+        };
+        let shim_target_dir = if shim_with_containers {
+            "shim-target-containers"
+        } else {
+            "shim-target-stable"
+        };
+
         let shim_bin = resolve_embedded_release(
             &EmbeddedBinarySpec {
                 prebuilt_env_var: "LOCALD_PREBUILT_SHIM_PATH",
                 manifest_dir: &shim_dir,
-                target_dir_name: "shim-target",
+                target_dir_name: shim_target_dir,
                 binary_name: "locald-shim",
+                cargo_features: shim_features,
                 fallback_rerun_paths: &[
                     "../locald-shim/src",
                     "../locald-hosts/src",
                     "../locald-hosts/Cargo.toml",
-                    "../locald-utils/src",
-                    "../locald-utils/Cargo.toml",
                 ],
             },
             &out_dir,
@@ -456,6 +478,7 @@ fn main() {
                         manifest_dir: &agent_dir,
                         target_dir_name: "agent-target",
                         binary_name: "locald-agent",
+                        cargo_features: &[],
                         fallback_rerun_paths: &[
                             "../locald-agent/src",
                             "../locald-core/src",
@@ -526,6 +549,7 @@ fn main() {
                         manifest_dir: &helper_dir,
                         target_dir_name: "helper-target",
                         binary_name: "locald-helper",
+                        cargo_features: &[],
                         fallback_rerun_paths: &[
                             "../locald-helper/src",
                             "../locald-helper/Cargo.toml",

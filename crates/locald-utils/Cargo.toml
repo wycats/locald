@@ -5,6 +5,7 @@ edition.workspace = true
 
 [features]
 test-support = []
+experimental-containers = []
 
 [dependencies]
 anyhow = "1.0.100"

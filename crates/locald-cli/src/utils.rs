@@ -270,11 +270,7 @@ fn offer_first_run_setup() -> CliResult<bool> {
     if !std::io::stdin().is_terminal() {
         eprintln!("{} locald-shim is not installed.", style::CROSS);
         eprintln!("This is a machine setup problem; project code is not involved.");
-        if locald_utils::shim::is_polkit_available() {
-            eprintln!("fix (needs an administrator): pkexec locald admin setup");
-        } else {
-            eprintln!("fix (needs an administrator): sudo locald admin setup");
-        }
+        eprintln!("fix (needs an administrator): sudo locald admin setup");
         return Err(CliError::expected(
             "locald privileged setup did not complete",
         ));
@@ -285,25 +281,15 @@ fn offer_first_run_setup() -> CliResult<bool> {
     eprintln!();
     eprintln!("locald requires a one-time privileged setup to:");
     eprintln!(
-        "  {} Install the process supervisor (locald-shim)",
+        "  {} Install the privileged helper (locald-shim)",
         style::DOT
     );
-    eprintln!("  {} Configure cgroups for process isolation", style::DOT);
-    eprintln!("  {} Set up HTTPS certificates (optional)", style::DOT);
+    eprintln!("  {} Bind ports 80/443 and manage /etc/hosts", style::DOT);
+    eprintln!("  {} Set up HTTPS Root CA trust", style::DOT);
     eprintln!();
 
-    // Check if polkit is available for privilege escalation.
-    // This provides a GUI auth dialog instead of requiring terminal sudo.
-    let use_pkexec = locald_utils::shim::is_polkit_available();
-
-    let setup_prompt = if use_pkexec {
-        "Run `pkexec locald admin setup` now? (GUI auth dialog)"
-    } else {
-        "Run `sudo locald admin setup` now?"
-    };
-
     let run_setup = Confirm::new()
-        .with_prompt(setup_prompt)
+        .with_prompt("Run `sudo locald admin setup` now?")
         .default(true)
         .interact()
         .unwrap_or(false);
@@ -322,42 +308,12 @@ fn offer_first_run_setup() -> CliResult<bool> {
         }
     };
 
-    let status = if use_pkexec {
-        // Use pkexec for GUI-based privilege escalation
-        eprintln!(
-            "{} Using polkit for privilege escalation (GUI auth dialog)...",
-            style::INFO
-        );
-        let pkexec_result = std::process::Command::new("pkexec")
-            .arg(&exe_path)
-            .arg("admin")
-            .arg("setup")
-            .status();
-
-        // If pkexec fails (e.g., user cancelled dialog), try sudo as fallback
-        match &pkexec_result {
-            Ok(s) if s.success() => pkexec_result,
-            _ => {
-                eprintln!(
-                    "{} pkexec failed or was cancelled, falling back to sudo...",
-                    style::WARN
-                );
-                std::process::Command::new("sudo")
-                    .arg("--")
-                    .arg(&exe_path)
-                    .arg("admin")
-                    .arg("setup")
-                    .status()
-            }
-        }
-    } else {
-        std::process::Command::new("sudo")
-            .arg("--")
-            .arg(&exe_path)
-            .arg("admin")
-            .arg("setup")
-            .status()
-    };
+    let status = std::process::Command::new("sudo")
+        .arg("--")
+        .arg(&exe_path)
+        .arg("admin")
+        .arg("setup")
+        .status();
 
     match status {
         Ok(s) if s.success() => {

@@ -1,18 +1,14 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use listeners::get_all;
+#[cfg(feature = "experimental-containers")]
 use nix::sys::signal::{Signal, kill};
+#[cfg(feature = "experimental-containers")]
 use nix::unistd::Pid;
 use nix::unistd::{Gid, Uid};
 use std::env;
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf as StdPathBuf;
 use std::path::{Path, PathBuf};
-
-// Constants for prctl
-// const PR_CAP_AMBIENT: i32 = 47;
-// const PR_CAP_AMBIENT_RAISE: i32 = 2;
-// const CAP_NET_BIND_SERVICE: u64 = 10;
 
 #[derive(Debug, Parser)]
 #[command(name = "locald-shim")]
@@ -30,6 +26,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Execute an OCI bundle.
+    #[cfg(feature = "experimental-containers")]
     Bundle {
         #[command(subcommand)]
         command: BundleCommand,
@@ -51,12 +48,14 @@ enum Commands {
     },
 }
 
+#[cfg(feature = "experimental-containers")]
 #[derive(Debug, Subcommand)]
 enum BundleCommand {
     /// Run a bundle as the container init process.
     Run(BundleRunArgs),
 }
 
+#[cfg(feature = "experimental-containers")]
 #[derive(Debug, Args)]
 struct BundleRunArgs {
     /// Path to OCI bundle directory.
@@ -83,132 +82,15 @@ enum AdminCommand {
     SelfCheck,
 
     /// Recursively remove a locald-managed directory.
+    #[cfg(feature = "experimental-containers")]
     Cleanup(AdminCleanupArgs),
 
     /// Cgroup v2 operations.
+    #[cfg(feature = "experimental-containers")]
     Cgroup {
         #[command(subcommand)]
         command: AdminCgroupCommand,
     },
-
-    /// Generate (if needed) and install the locald Root CA into the system trust store.
-    ///
-    /// This runs with privileges and uses the *invoking user's* home directory
-    /// (real uid) for CA material at ~/.locald/certs.
-    Trust,
-
-    /// Install polkit policy for GUI-based privilege escalation.
-    ///
-    /// This must run as root to write to /usr/share/polkit-1/actions/.
-    InstallPolkit,
-}
-
-fn invoking_user_home_dir() -> Result<StdPathBuf> {
-    // When running via pkexec, PKEXEC_UID contains the original user's UID.
-    // When running via sudo, SUDO_USER contains the original username.
-    // Fall back to getuid() for direct invocation.
-    if let Ok(pkexec_uid) = std::env::var("PKEXEC_UID")
-        && let Ok(uid) = pkexec_uid.parse::<u32>()
-    {
-        let uid = nix::unistd::Uid::from_raw(uid);
-        if let Ok(Some(user)) = nix::unistd::User::from_uid(uid) {
-            return Ok(user.dir);
-        }
-    }
-
-    if let Ok(sudo_user) = std::env::var("SUDO_USER")
-        && let Ok(Some(user)) = nix::unistd::User::from_name(&sudo_user)
-    {
-        return Ok(user.dir);
-    }
-
-    let uid = nix::unistd::getuid();
-    let user = nix::unistd::User::from_uid(uid)
-        .context("failed to look up invoking user")?
-        .ok_or_else(|| anyhow::anyhow!("invoking user not found for uid {uid}"))?;
-    Ok(user.dir)
-}
-
-fn certs_dir_for_user_home(home: &Path) -> StdPathBuf {
-    home.join(".locald").join("certs")
-}
-
-fn admin_trust() -> Result<i32> {
-    let home = invoking_user_home_dir()?;
-    let certs_dir = certs_dir_for_user_home(&home);
-    let ensure = locald_utils::cert::ensure_root_ca_in_dir(&certs_dir)
-        .context("failed to ensure Root CA")?;
-    let ca_cert_path = ensure.paths.cert_path;
-
-    let ca_str = ca_cert_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("invalid CA path"))?;
-
-    if let Err(e) = ca_injector::install_ca(ca_str) {
-        let msg = e.to_string();
-
-        // Fallback to common Linux trust-store tools.
-        // In practice, ca_injector can fail with generic messages on some distros.
-        #[cfg(target_os = "linux")]
-        {
-            if let Err(fallback_err) = install_ca_linux_fallback(&ca_cert_path) {
-                return Err(fallback_err)
-                    .context("failed to install CA into system trust store")
-                    .with_context(|| format!("ca_injector error: {msg}"));
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            return Err(e).context("failed to install CA into system trust store");
-        }
-    }
-
-    println!("Installed locald Root CA from {}", ca_cert_path.display());
-    Ok(0)
-}
-
-#[cfg(target_os = "linux")]
-#[allow(clippy::disallowed_methods)]
-fn install_ca_linux_fallback(cert_path: &Path) -> Result<()> {
-    use std::process::Command;
-
-    let anchors_dir = Path::new("/etc/pki/ca-trust/source/anchors");
-    if anchors_dir.exists() {
-        let target = anchors_dir.join("locald-rootCA.pem");
-        std::fs::copy(cert_path, &target)
-            .with_context(|| format!("Failed to copy CA to {}", target.display()))?;
-
-        let status = Command::new("update-ca-trust")
-            .arg("extract")
-            .status()
-            .context("Failed to execute update-ca-trust extract")?;
-
-        if !status.success() {
-            anyhow::bail!("update-ca-trust extract failed with status: {status}");
-        }
-        return Ok(());
-    }
-
-    let debian_dir = Path::new("/usr/local/share/ca-certificates");
-    if debian_dir.exists() {
-        let target = debian_dir.join("locald-rootCA.crt");
-        std::fs::copy(cert_path, &target)
-            .with_context(|| format!("Failed to copy CA to {}", target.display()))?;
-
-        let status = Command::new("update-ca-certificates")
-            .status()
-            .context("Failed to execute update-ca-certificates")?;
-
-        if !status.success() {
-            anyhow::bail!("update-ca-certificates failed with status: {status}");
-        }
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "No known Linux trust-store directories found; install p11-kit-trust / update-ca-trust or equivalent"
-    );
 }
 
 #[derive(Debug, Args)]
@@ -216,11 +98,13 @@ struct AdminSyncHostsArgs {
     domains: Vec<String>,
 }
 
+#[cfg(feature = "experimental-containers")]
 #[derive(Debug, Args)]
 struct AdminCleanupArgs {
     path: PathBuf,
 }
 
+#[cfg(feature = "experimental-containers")]
 #[derive(Debug, Subcommand)]
 enum AdminCgroupCommand {
     /// Establish the locald cgroup root (systemd Anchor or direct Driver).
@@ -230,6 +114,7 @@ enum AdminCgroupCommand {
     Kill(AdminCgroupKillArgs),
 }
 
+#[cfg(feature = "experimental-containers")]
 #[derive(Debug, Args)]
 struct AdminCgroupKillArgs {
     /// Absolute cgroupsPath (as used by OCI linux.cgroupsPath), e.g.
@@ -249,6 +134,7 @@ struct DebugPortArgs {
     port: u16,
 }
 
+#[cfg(feature = "experimental-containers")]
 fn run_bundle(bundle_path: &Path, container_id: &str) -> Result<i32> {
     let canonical_bundle_path = bundle_path
         .canonicalize()
@@ -363,6 +249,7 @@ fn check_port(port: u16) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-containers")]
 #[allow(clippy::disallowed_methods)]
 fn is_systemd_present() -> bool {
     // A common failure mode in CI/containers is that systemd-related files exist on disk,
@@ -381,6 +268,7 @@ fn is_systemd_present() -> bool {
     buf.trim() == "systemd"
 }
 
+#[cfg(feature = "experimental-containers")]
 fn ensure_cgroup2_mount() -> Result<()> {
     // Heuristic: cgroup v2 exposes these files at the mount root.
     let root = Path::new("/sys/fs/cgroup");
@@ -392,6 +280,7 @@ fn ensure_cgroup2_mount() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-containers")]
 fn looks_like_systemctl_connectivity_failure(stderr: &str) -> bool {
     // What we see in containers when PID 1 is systemd (host) but the
     // container doesn't have access to systemd's private socket / D-Bus transport.
@@ -401,16 +290,19 @@ fn looks_like_systemctl_connectivity_failure(stderr: &str) -> bool {
         || s.contains("no such file or directory")
 }
 
+#[cfg(feature = "experimental-containers")]
 #[allow(clippy::disallowed_methods)]
 fn write_file(path: &Path, contents: &str) -> Result<()> {
     std::fs::write(path, contents).with_context(|| format!("Failed to write {}", path.display()))
 }
 
+#[cfg(feature = "experimental-containers")]
 #[allow(clippy::disallowed_methods)]
 fn read_to_string(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))
 }
 
+#[cfg(feature = "experimental-containers")]
 fn enable_controllers(parent: &Path) -> Result<()> {
     let controllers_path = parent.join("cgroup.controllers");
     let subtree_control_path = parent.join("cgroup.subtree_control");
@@ -430,6 +322,7 @@ fn enable_controllers(parent: &Path) -> Result<()> {
     write_file(&subtree_control_path, &value)
 }
 
+#[cfg(feature = "experimental-containers")]
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn cgroup_setup_systemd() -> Result<()> {
     // Write /etc/systemd/system/locald.slice
@@ -471,6 +364,7 @@ pub(crate) fn cgroup_setup_systemd() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-containers")]
 pub(crate) fn cgroup_setup_driver() -> Result<()> {
     ensure_cgroup2_mount()?;
     let root = Path::new("/sys/fs/cgroup");
@@ -489,6 +383,7 @@ pub(crate) fn cgroup_setup_driver() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-containers")]
 pub(crate) fn cgroup_setup() -> Result<()> {
     if is_systemd_present() {
         match cgroup_setup_systemd() {
@@ -535,6 +430,7 @@ pub(crate) fn cgroup_setup() -> Result<()> {
     }
 }
 
+#[cfg(feature = "experimental-containers")]
 fn validate_locald_cgroup_path(path: &str) -> Result<()> {
     if !path.starts_with('/') {
         anyhow::bail!("cgroup path must be absolute (start with /)");
@@ -553,12 +449,14 @@ fn validate_locald_cgroup_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-containers")]
 fn cgroup_mount_path(cgroups_path: &str) -> Result<PathBuf> {
     validate_locald_cgroup_path(cgroups_path)?;
     let rel = cgroups_path.trim_start_matches('/');
     Ok(Path::new("/sys/fs/cgroup").join(rel))
 }
 
+#[cfg(feature = "experimental-containers")]
 fn collect_cgroup_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if !root.exists() {
@@ -578,6 +476,7 @@ fn collect_cgroup_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+#[cfg(feature = "experimental-containers")]
 fn kill_all_pids_in_dir(dir: &Path) -> Result<()> {
     let procs_path = dir.join("cgroup.procs");
     if !procs_path.exists() {
@@ -610,6 +509,7 @@ fn kill_all_pids_in_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-containers")]
 pub(crate) fn cgroup_kill_and_prune(cgroups_path: &str) -> Result<()> {
     ensure_cgroup2_mount()?;
     let dir = cgroup_mount_path(cgroups_path)?;
@@ -686,6 +586,7 @@ fn main() -> Result<()> {
     }
 
     match command {
+        #[cfg(feature = "experimental-containers")]
         Commands::Bundle {
             command: BundleCommand::Run(args),
         } => {
@@ -734,109 +635,19 @@ fn main() -> Result<()> {
             // but can’t actually do privileged work” failures (e.g. nosuid setuid ignored).
             //
             // Keep this intentionally conservative: it should not create long-lived state.
-
-            // If cgroup v2 is available, ensure we can at least read the controller list.
-            let root = Path::new("/sys/fs/cgroup");
-            let controllers = root.join("cgroup.controllers");
-            if controllers.exists() {
-                let _ = read_to_string(&controllers)
-                    .context("Failed to read /sys/fs/cgroup/cgroup.controllers")?;
+            #[cfg(feature = "experimental-containers")]
+            {
+                let root = Path::new("/sys/fs/cgroup");
+                let controllers = root.join("cgroup.controllers");
+                if controllers.exists() {
+                    let _ = read_to_string(&controllers)
+                        .context("Failed to read /sys/fs/cgroup/cgroup.controllers")?;
+                }
             }
 
             Ok(())
         }
-        Commands::Admin {
-            command: AdminCommand::Trust,
-        } => {
-            let code = admin_trust()?;
-            std::process::exit(code);
-        }
-        Commands::Admin {
-            command: AdminCommand::InstallPolkit,
-        } => {
-            // Sync I/O is appropriate for one-shot admin commands
-            #[allow(clippy::disallowed_methods)]
-            fn install_polkit_policy_sync() -> anyhow::Result<()> {
-                use std::os::unix::fs::PermissionsExt;
-
-                // Polkit policy content embedded at compile time
-                const POLKIT_POLICY_BYTES: &[u8] =
-                    include_bytes!("../../../assets/dev.locald.policy");
-                const POLKIT_ACTIONS_DIR: &str = "/usr/share/polkit-1/actions";
-                const POLKIT_POLICY_FILENAME: &str = "dev.locald.policy";
-
-                // Alternative location for immutable distros (Bazzite, Silverblue, etc.)
-                const POLKIT_RULES_DIR: &str = "/etc/polkit-1/rules.d";
-                const POLKIT_RULES_FILENAME: &str = "50-dev.locald.rules";
-
-                // JavaScript rules file for immutable distros
-                const POLKIT_RULES_CONTENT: &str = r#"// locald polkit rules - allows locald-shim to run with admin auth
-polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.policykit.exec" &&
-        action.lookup("program") == "/usr/local/bin/locald-shim") {
-        return polkit.Result.AUTH_ADMIN_KEEP;
-    }
-});
-"#;
-
-                let actions_dir = std::path::Path::new(POLKIT_ACTIONS_DIR);
-                if !actions_dir.is_dir() {
-                    anyhow::bail!(
-                        "Polkit actions directory not found at {POLKIT_ACTIONS_DIR}. Is polkit installed?"
-                    );
-                }
-
-                let policy_path = actions_dir.join(POLKIT_POLICY_FILENAME);
-
-                // Try to write the policy file
-                match std::fs::write(&policy_path, POLKIT_POLICY_BYTES) {
-                    Ok(()) => {
-                        // Set appropriate permissions (644 - readable by all, writable by root)
-                        let perms = std::fs::Permissions::from_mode(0o644);
-                        std::fs::set_permissions(&policy_path, perms).with_context(|| {
-                            format!("Failed to set permissions on {}", policy_path.display())
-                        })?;
-                        eprintln!("Installed polkit policy to {}", policy_path.display());
-                        Ok(())
-                    }
-                    Err(e) if e.raw_os_error() == Some(30) => {
-                        // EROFS (30) = Read-only file system - common on immutable distros
-                        // Fall back to /etc/polkit-1/rules.d/ which is typically writable
-                        let rules_dir = std::path::Path::new(POLKIT_RULES_DIR);
-                        if !rules_dir.is_dir() {
-                            anyhow::bail!(
-                                "Cannot install polkit policy: {} is read-only and {} not found.\n\
-                                 This is common on immutable distros (Bazzite, Silverblue, etc.).\n\
-                                 You can manually run: sudo locald-shim admin install-polkit",
-                                POLKIT_ACTIONS_DIR,
-                                POLKIT_RULES_DIR
-                            );
-                        }
-
-                        let rules_path = rules_dir.join(POLKIT_RULES_FILENAME);
-                        std::fs::write(&rules_path, POLKIT_RULES_CONTENT).with_context(|| {
-                            format!("Failed to write polkit rules to {}", rules_path.display())
-                        })?;
-
-                        let perms = std::fs::Permissions::from_mode(0o644);
-                        std::fs::set_permissions(&rules_path, perms).with_context(|| {
-                            format!("Failed to set permissions on {}", rules_path.display())
-                        })?;
-
-                        eprintln!(
-                            "Installed polkit rules to {} (immutable distro fallback)",
-                            rules_path.display()
-                        );
-                        Ok(())
-                    }
-                    Err(e) => Err(e).with_context(|| {
-                        format!("Failed to write polkit policy to {}", policy_path.display())
-                    }),
-                }
-            }
-
-            install_polkit_policy_sync()
-        }
+        #[cfg(feature = "experimental-containers")]
         Commands::Admin {
             command: AdminCommand::Cleanup(args),
         } => {
@@ -854,6 +665,7 @@ polkit.addRule(function(action, subject) {
             std::fs::remove_dir_all(path).context("Failed to remove directory")?;
             Ok(())
         }
+        #[cfg(feature = "experimental-containers")]
         Commands::Admin {
             command:
                 AdminCommand::Cgroup {
@@ -863,6 +675,7 @@ polkit.addRule(function(action, subject) {
             cgroup_setup()?;
             Ok(())
         }
+        #[cfg(feature = "experimental-containers")]
         Commands::Admin {
             command:
                 AdminCommand::Cgroup {
@@ -883,7 +696,51 @@ polkit.addRule(function(action, subject) {
 
 #[cfg(test)]
 mod tests {
-    use super::update_hosts_file_at;
+    use super::{Cli, update_hosts_file_at};
+    use clap::Parser;
+
+    #[test]
+    fn stable_subcommands_parse_and_retired_subcommands_are_rejected() {
+        assert!(Cli::try_parse_from(["locald-shim", "--shim-version"]).is_ok());
+        assert!(Cli::try_parse_from(["locald-shim", "bind", "80", "/tmp/fd.sock"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["locald-shim", "admin", "sync-hosts", "app.localhost"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["locald-shim", "admin", "self-check"]).is_ok());
+        assert!(Cli::try_parse_from(["locald-shim", "debug", "port", "80"]).is_ok());
+
+        assert!(Cli::try_parse_from(["locald-shim", "admin", "trust"]).is_err());
+        assert!(Cli::try_parse_from(["locald-shim", "admin", "install-polkit"]).is_err());
+    }
+
+    #[test]
+    fn container_and_cgroup_subcommands_follow_feature_gate() {
+        let bundle = Cli::try_parse_from([
+            "locald-shim",
+            "bundle",
+            "run",
+            "--bundle",
+            "/tmp/b",
+            "--id",
+            "svc",
+        ]);
+        let cgroup = Cli::try_parse_from(["locald-shim", "admin", "cgroup", "setup"]);
+        let cleanup = Cli::try_parse_from(["locald-shim", "admin", "cleanup", "/tmp/.locald/x"]);
+
+        #[cfg(feature = "experimental-containers")]
+        {
+            assert!(bundle.is_ok());
+            assert!(cgroup.is_ok());
+            assert!(cleanup.is_ok());
+        }
+
+        #[cfg(not(feature = "experimental-containers"))]
+        {
+            assert!(bundle.is_err());
+            assert!(cgroup.is_err());
+            assert!(cleanup.is_err());
+        }
+    }
 
     #[test]
     fn empty_host_sync_removes_the_managed_section_atomically() {

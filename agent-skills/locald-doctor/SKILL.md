@@ -21,7 +21,7 @@ itself on this machine.
 2. **Check binary/daemon identity if needed:** Run `locald debug identity --json`
    to confirm whether the running daemon matches the CLI executable on `PATH`.
 3. **Respect the privilege boundary:** Repairs such as `sudo locald admin setup`
-   (or `pkexec locald admin setup` on Linux) require administrator privileges.
+   require administrator privileges.
    Present the exact command from `doctor`'s `fixes` list and let the user run
    or approve it — never attempt to bypass helper authorization or trust checks.
 4. **Re-verify:** After the user completes the repair, re-run `locald doctor`
