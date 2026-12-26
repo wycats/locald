@@ -38,8 +38,8 @@ channel-nightly = [
 # Experimental feature flags
 # -----------------------------------------------------------------------------
 experimental-plugins = ["locald-server/experimental-plugins"] # WASM plugin system (locald plugin ...)
-experimental-cnb = ["dep:locald-builder", "locald-server/experimental-cnb"] # Cloud Native Buildpacks (locald build)
-experimental-containers = ["locald-server/experimental-containers"] # OCI container execution (locald container ...)
+experimental-cnb = ["dep:locald-builder", "locald-server/experimental-cnb", "locald-utils/experimental-containers"] # Cloud Native Buildpacks (locald build)
+experimental-containers = ["locald-server/experimental-containers", "locald-utils/experimental-containers"] # OCI container execution (locald container ...)
 
 [[bin]]
 name = "locald"

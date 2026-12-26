@@ -125,8 +125,8 @@ main() {
     ensure mv -f "$_install_tmp" "$INSTALL_DIR/locald"
     _install_tmp=""
 
-    # On Linux, locald-shim is included in the tarball but shouldn't be installed directly;
-    # `sudo locald admin setup` installs the embedded privileged companion components.
+    # On Linux, `sudo locald admin setup` extracts and installs the embedded
+    # privileged `locald-shim` companion from this single `locald` binary.
 
     say ""
     say "✓ Installed locald to $INSTALL_DIR/locald"

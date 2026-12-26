@@ -56,7 +56,7 @@ In standard mode, `locald doctor` runs 11 critical checks (`macos.console_user`,
 
 ## 3. Linux Platform Stack (`locald-shim`)
 
-On Linux, `locald admin setup` (self-elevating via `pkexec` when polkit is available, or `sudo`) extracts the embedded `SHIM_BYTES` to `<exe_dir>/locald-shim`, sets `chown root:root` and `chmod 4755`, optionally installs the polkit policy (`/usr/share/polkit-1/actions/dev.locald.policy`, falling back to `/etc/polkit-1/rules.d/50-dev.locald.rules` on read-only immutable distros), configures Root CA trust, establishes the cgroup v2 root, and validates readiness.
+On Linux, `sudo locald admin setup` extracts the embedded `SHIM_BYTES` to `<exe_dir>/locald-shim`, sets `chown root:root` and `chmod 4755`, configures Root CA trust, establishes the cgroup v2 root when built with `experimental-containers`, and validates readiness.
 
 ### Discovery, Integrity, and `FD_CLOEXEC`
 
@@ -66,21 +66,20 @@ On Linux, `locald admin setup` (self-elevating via `pkexec` when polkit is avail
 
 ### Subcommand Surface
 
-- **Stable core**: `bind <port> <socket_path>`, `admin sync-hosts <domains...>`, `admin self-check`, `admin trust`, `admin install-polkit`, `admin cgroup setup|kill`, `debug port <port>`.
-- **Nightly-only container surface**: `bundle run --bundle <path> --id <id>` (embedded `libcontainer`) and `admin cleanup <abs-path>` (restricted to paths containing `.locald`).
+- **Stable core (default build)**: `bind <port> <socket_path>`, `admin sync-hosts <domains...>`, `admin self-check`, `debug port <port>`. One-time Root CA trust runs via `sudo locald trust` / `sudo locald admin setup` rather than through the setuid shim.
+- **Nightly-only container surface (`experimental-containers`)**: `bundle run --bundle <path> --id <id>` (embedded `libcontainer`), `admin cgroup setup|kill`, and `admin cleanup <abs-path>` (restricted to paths containing `.locald`).
 
 ### `Privileged::acquire`, `DoctorReport`, and `FixKey`
 
 `crates/locald-utils/src/privileged.rs` provides the shared Linux readiness engine used by `locald doctor` and `shim::tokio_command_privileged()`:
 
-- `Privileged::acquire(AcquireConfig)` refuses to run inside containers (`environment.container`), runs `collect_report`, and returns `Ok(Privileged)` only when zero critical checks fail (`cgroup.v2`, `cgroup.root_ready`, `shim.present`, `shim.permissions`, `shim.integrity` / `shim.version`, `shim.usability`). Root CA absence is reported as a warning (`https.root_ca`).
+- `Privileged::acquire(AcquireConfig)` refuses to run inside containers (`environment.container`), runs `collect_report`, and returns `Ok(Privileged)` only when zero critical checks fail (`shim.present`, `shim.permissions`, `shim.integrity` / `shim.version`, `shim.usability`, plus `cgroup.v2` and `cgroup.root_ready` when compiled with `experimental-containers`). Root CA absence is currently reported as a warning (`https.root_ca`).
 - Failed checks map onto a small enum of canonical `FixKey` values (`RunAdminSetup`, `HostPolicyBlocksPrivilegedHelper`, `UnsupportedEnvironment`), consolidated and deduplicated by `consolidate_fixes` under property-test invariants (`proptest` verifying soundness, completeness, monotonicity, priority ordering, and `RunAdminSetup` dominance).
 
-### Linux Parity Roadmap
+### Linux Parity Roadmap (RFC 0158)
 
-Four Linux parity items are tracked for upcoming work:
+Remaining RFC 0158 milestones following the minimal stable `locald-shim`:
 
-1. **Minimal non-container stable `locald-shim`**: Today `crates/locald-shim` still compiles `libcontainer` unconditionally on Linux and `doctor` treats cgroup v2 root readiness as critical even though host `exec`/`worker` services use process groups rather than cgroups. Stable Linux builds are moving toward a minimal non-container shim that omits container/cgroup requirements when nightly container features are off.
-2. **Linux `admin teardown`**: Currently `locald admin teardown` is implemented only on macOS (`handlers/admin.rs` returns an unsupported error on Linux).
-3. **Transactional `LinuxUpgradePlatform`**: `LinuxUpgradePlatform` in `selfupgrade.rs` currently stops the daemon and swaps the binary without re-running `admin setup` or rolling back automatically.
-4. **Atomic Linux `InstallationRecord` lifecycle**: Adding atomic `publisher-installation-v1.json` management to Linux `admin setup` and `admin teardown` will unlock `locald-publisher-protocol` in standard mode on Linux (currently active in Linux sandbox mode only).
+1. **Shared Unix Root CA repair & native `linux_trust`**: Replace `ca_injector` with OSTree-safe descriptor-anchored Root CA ownership repair and verified distro system trust + privilege-dropped user NSS support.
+2. **Linux `admin teardown` & atomic `InstallationRecord` v1 lifecycle**: Add transactional Linux `admin setup` / `admin teardown`, atomic `O_NOFOLLOW` `shim::install`, and standard-mode `RFC 0155` publisher activation.
+3. **Transactional `LinuxUpgradePlatform` & `RFC 0110` sealing**: Bring Linux `selfupgrade` to full verification + rollback parity with macOS, seal remaining `find_privileged()` call sites behind `Privileged::acquire`, and add a privileged `channel-stable` Linux CI E2E lane.

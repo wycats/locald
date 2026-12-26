@@ -42,7 +42,7 @@ Most failures consolidate into a single remediation: `sudo locald admin setup`.
 
 ## Linux Checks
 
-On Linux (`crates/locald-utils/src/privileged.rs`), `locald doctor` verifies the sibling `locald-shim`, cgroup v2 readiness, and Root CA:
+On Linux (`crates/locald-utils/src/privileged.rs`), `locald doctor` verifies the sibling `locald-shim`, Root CA presence, and (when built with `experimental-containers`) cgroup v2 readiness:
 
 | Check ID | Severity | Meaning |
 | --- | --- | --- |
@@ -52,8 +52,8 @@ On Linux (`crates/locald-utils/src/privileged.rs`), `locald doctor` verifies the
 | `shim.integrity` | Critical | Installed `locald-shim` bytes do not match embedded `SHIM_BYTES` |
 | `shim.version` | Critical | Shim version does not match `locald` |
 | `shim.usability` | Critical | Shim self-check failed (often SELinux/AppArmor or `nosuid` mount) |
-| `cgroup.v2` | Warning/Critical | Host cgroup v2 filesystem availability |
-| `cgroup.root_ready` | Critical | `locald.slice` (systemd) or `/sys/fs/cgroup/locald` (direct) missing |
+| `cgroup.v2` | Critical (`experimental-containers` only) | Host cgroup v2 filesystem availability |
+| `cgroup.root_ready` | Critical (`experimental-containers` only) | `locald.slice` (systemd) or `/sys/fs/cgroup/locald` (direct) missing |
 | `https.root_ca` | Warning | Local HTTPS Root CA missing or untrusted |
 
 On nightly builds compiled with `experimental-cnb`, verbose output also checks optional buildpack prerequisites.

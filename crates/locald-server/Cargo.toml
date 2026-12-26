@@ -14,8 +14,8 @@ ui = ["dep:include_dir"]
 # Experimental daemon surfaces — quarantined out of stable builds so stable
 # binaries neither compile nor execute wasmtime, CNB, or OCI runtimes.
 experimental-plugins = ["dep:wasmtime", "dep:wasmtime-wasi"]
-experimental-cnb = ["dep:locald-builder", "dep:locald-oci"]
-experimental-containers = ["dep:locald-builder", "dep:locald-oci"]
+experimental-cnb = ["dep:locald-builder", "dep:locald-oci", "locald-utils/experimental-containers"]
+experimental-containers = ["dep:locald-builder", "dep:locald-oci", "locald-utils/experimental-containers"]
 
 [dependencies]
 anyhow = "1.0.100"
