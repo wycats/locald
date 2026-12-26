@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 ---
 
 # RFC 0158: Linux Lifecycle Parity and Minimal Stable Shim
@@ -250,7 +250,7 @@ This RFC replaces `shim::install()` with a descriptor-anchored atomic install (r
 
 A new `crates/locald-cli/src/linux/` module (mirroring `crates/locald-cli/src/macos/{paths,fs,quiesce,setup,report}.rs`) structures Linux setup as an explicit, testable transaction with a `LinuxSetupPlatform` trait:
 
-1. **Resolve owner and paths:** Validate `SetupOwner` (`uid`, `gid`, `home`), canonicalize the current `locald` executable, compute `shim_path = <exe_dir>/locald-shim`, `certs_dir = <home>/.locald/certs`, and `data_dir` (see Unresolved Question #1 on `XDG_DATA_HOME`).
+1. **Resolve owner and paths:** Validate `SetupOwner` (`uid`, `gid`, `home`), canonicalize the current `locald` executable, compute `shim_path = <exe_dir>/locald-shim`, `certs_dir = <home>/.locald/certs`, and `data_dir = <home>/.local/share/locald`. In standard mode on Linux, if a non-default `XDG_DATA_HOME` is set in the environment (pointing anywhere other than `<home>/.local/share`), `locald` rejects it loudly with guidance to unset `XDG_DATA_HOME` or use explicit `--sandbox` mode so `sudo` environment stripping can never cause `admin setup`, the daemon, `admin teardown`, and `probe_installation()` to disagree or silently orphan an existing catalog.
 2. **Publish `publisher-installation-v1.json` first:** Ensure `data_dir` exists (`0700`, `owner.uid:owner.gid`) and atomically install `publisher-installation-v1.json` (`0600`, `owner.uid:owner.gid`) with `InstallationRecord::v1()`. Publishing this record before any other artifact satisfies `locald-publisher-client`'s linearization invariant.
 3. **Repair Root CA and configure trust:** Call `locald_utils::cert::repair_root_ca_in_dir(&paths.certs, owner.uid, owner.gid)`. Call `linux_trust::install_system_trust(&ca.paths.cert_path)` (fail-closed: failure aborts setup with an actionable error instead of silently printing a warning; declarative distros whose compiled bundle already trusts the exact CA pass cleanly). Run best-effort `linux_trust::sync_user_nss(&ca.paths.cert_path, &owner)`.
 4. **Quiesce running daemon:** Acquire `DaemonQuiescence` by stopping any running daemon via `locald_utils::daemon::stop` + verified IPC `Shutdown`, acquiring an exclusive non-blocking `flock` on `<data_dir>/catalog.writer.lock` (mode `0600`, owned by `owner.uid:owner.gid`), and confirming the command socket stays absent across the 500ms stability window. Record `daemon_was_running`.
@@ -268,7 +268,7 @@ A new `crates/locald-cli/src/linux/` module (mirroring `crates/locald-cli/src/ma
    - Clear the managed `# BEGIN locald`..`# END locald` section from `/etc/hosts` via `locald_hosts::replace_hosts_file(Path::new("/etc/hosts"), &HostSet::default())`.
    - Remove any legacy polkit files (`/usr/share/polkit-1/actions/dev.locald.policy`, `/etc/polkit-1/rules.d/50-dev.locald.rules`).
    - Remove any legacy cgroup root if present: if `/etc/systemd/system/locald.slice` exists, stop `locald.slice`, unlink the unit file, and run `systemctl daemon-reload`; if `/sys/fs/cgroup/locald` exists and is empty, remove it.
-   - Uninstall the system trust-store anchor via `linux_trust::uninstall_system_trust()` and best-effort remove NSS entries via `linux_trust::uninstall_user_nss(&owner)` (see Unresolved Question #4).
+   - Uninstall the system trust-store anchor via `linux_trust::uninstall_system_trust()` and best-effort remove NSS entries via `linux_trust::uninstall_user_nss(&owner)`.
 3. **Remove stale sockets:** Descriptor-anchored removal of stale `<data_dir>/run/publisher-v1.sock` (owner-controlled parent) and stale `/tmp/locald.sock` (verifying `/tmp` is root-owned sticky `01777`, entry is a socket owned by `owner.uid`, and no listener responds).
 4. **Remove `publisher-installation-v1.json` strictly last:** Unlink `<data_dir>/publisher-installation-v1.json` only after every step above succeeds, then release `catalog.writer.lock`.
 
@@ -332,6 +332,7 @@ The Linux `DoctorReport` preserves existing shim and environment check IDs, gate
 | `linux.ca.trust` | `Critical` | Always (standard mode) | `linux_trust::probe_system_trust` returns `Ready` (exact DER match in anchor + compiled bundle, or read-only compiled bundle on declarative distros) |
 | `linux.ca.nss` | `Warning` | User NSS DB detected | Existing user `cert9.db` contains exact `rootCA.pem` (or `Info`/`Skip` when no user NSS DB exists) |
 | `shim.present`, `shim.permissions`, `shim.integrity`, `shim.version`, `shim.usability` | `Critical` | Always (standard mode) | Sibling `locald-shim` is `root:root`, `0o4755`, matches embedded `SHIM_BYTES` (or `expected_shim_version` when bytes are omitted), and passes `admin self-check` |
+| `linux.publisher.runtime` | `Info` (verbose only) | `--verbose` (standard mode) | Optional capability probe for Linux 6.5+ `SO_PEERPIDFD` and `systemd-logind` (`libsystemd.so.0`); silent in default `doctor` output, while `type = "published"` fails closed with an explicit error at point of use |
 | `cgroup.v2`, `cgroup.root_ready` | `Critical` | `experimental-containers` only | Cgroup v2 mount and `/sys/fs/cgroup/locald.slice` or `/sys/fs/cgroup/locald` established |
 
 The old warning-only `https.root_ca` check is replaced by the three precise `linux.ca.*` checks, mirroring macOS's `macos.ca.material`, `macos.ca.permissions`, and `macos.ca.trust`. In explicit sandbox mode, `doctor` returns a clean sandbox report (matching macOS `sandbox_report()`).
@@ -382,37 +383,14 @@ Polkit retirement cleans up artifacts originally introduced for the withdrawn co
 
 ## Unresolved Questions
 
-Four concrete design questions should be settled during `1→2` Design Steering before promoting this RFC to `stage: accepted`.
+All four `1→2` Design Steering questions were resolved prior to acceptance:
 
-### Custom `XDG_DATA_HOME` under `sudo`
+1. **Custom `XDG_DATA_HOME` under `sudo`:** Provisionally reject non-default `XDG_DATA_HOME` loudly in standard mode on Linux (directing users to `--sandbox` or unsetting `XDG_DATA_HOME`) so `sudo` environment stripping cannot cause `admin setup`, the daemon, `admin teardown`, and `probe_installation()` to diverge or silently orphan an existing catalog. Revisit during real-world Linux use if custom `XDG_DATA_HOME` creates practical friction.
+2. **Location of `locald-shim`:** Keep `<exe_dir>/locald-shim` (`~/.local/bin/locald-shim`) as the sibling path with OSTree-safe descriptor-anchored atomic `O_NOFOLLOW` installation, preserving zero-config multi-checkout ergonomics and exact-byte `shim.integrity` checks across installed releases and `target/debug/locald` dev checkouts.
+3. **Standard-mode `RFC 0155` on kernels `< 6.5` or hosts without `systemd-logind`:** Keep default `locald doctor` silent (`Ready`) rather than emitting unactionable warning noise; surface `SO_PEERPIDFD` / `libsystemd.so.0` availability in `locald doctor --verbose` (`linux.publisher.runtime`) and return an explicit, actionable error at point of use when a project declares `type = "published"` or an external publisher connects.
+4. **System CA anchor removal during Linux `admin teardown`:** Uninstall the distro system trust-store anchor and best-effort user NSS entries during Linux `admin teardown` while preserving `~/.locald/certs/`, keeping the OS trust store clean and `probe_installation()` positive absence exact. Aligning macOS `admin teardown` with Keychain trust removal remains an independent follow-up.
 
-On Linux, `locald_core::storage::standard_data_dir()` delegates to `directories::ProjectDirs::from("com", "locald", "locald")`, which honors `XDG_DATA_HOME` when set and otherwise falls back to `$HOME/.local/share/locald`. However, most Linux distributions configure `sudo` with `env_reset`, stripping `XDG_DATA_HOME` before `sudo locald admin setup` or `sudo locald admin teardown` runs. If a user sets a custom `XDG_DATA_HOME` (such as `~/.xdg/data`) in their shell, `admin setup` running under `sudo` would write `publisher-installation-v1.json` and lock `catalog.writer.lock` under `~/.local/share/locald`, while the unprivileged daemon and `probe_installation()` would look under `~/.xdg/data/locald` and disagree.
-
-There are three viable ways to make setup, daemon, teardown, and `probe_installation()` agree unconditionally:
-
-1. **Pin standard-mode Linux `standard_data_dir()` to `passwd.pw_dir/.local/share/locald`** (ignoring ambient `XDG_DATA_HOME` outside explicit sandbox mode, just as macOS ignores `XDG_DATA_HOME` in standard mode). This eliminates every `sudo` environment mismatch, but carries a migration hazard: any existing Linux user who already ran `locald` with a custom `XDG_DATA_HOME` would have their existing catalog and state silently orphaned unless migrated or warned.
-2. **Reject non-default `XDG_DATA_HOME` in standard mode** with a clear error pointing users to explicit sandbox mode (`--sandbox`) or unsetting `XDG_DATA_HOME` (failing loudly instead of silently orphaning existing catalogs).
-3. **Accept an explicit validated path** (for example, `sudo -E` or a CLI flag checked to lie strictly inside `owner.home` with no symlinks) and record it consistently.
-
-We need to decide which of these three gives the best balance of Linux XDG conventions, migration safety, and fail-closed `InstallationRecord` determinism.
-
-### Location of `locald-shim`: sibling `~/.local/bin` vs. root-owned `/usr/local/libexec/locald`
-
-Today `locald_utils::shim::find()` requires `locald-shim` to live right next to `locald` (`~/.local/bin/locald-shim`). With descriptor-anchored `O_NOFOLLOW` atomic installation, setup-time symlink TOCTOU and `ETXTBSY` are eliminated, and `locald-shim` remains a strict leaf node ([RFC 0096](0096-shim-execution-safety.md)). Still, keeping a `root:root` `0o4755` executable inside a user-writable directory (`~/.local/bin`) means an unprivileged process owned by the same user can unlink or rename the sibling file (though it cannot modify the root-owned inode contents or create a new setuid binary), and `install.sh` can be run into arbitrary `$LOCALD_INSTALL_DIR` paths that may sit on a `nosuid` home mount (such as encrypted or NFS `$HOME`).
-
-Moving the installed setuid shim to a root-owned directory such as `/usr/local/libexec/locald/locald-shim` avoids `nosuid` home partitions and matches macOS's `/Library/PrivilegedHelperTools/com.locald.helper`. However, it interacts sharply with `locald doctor`'s exact-byte `shim.integrity` check: a single system-wide `/usr/local/libexec/locald/locald-shim` cannot simultaneously byte-match an installed `~/.local/bin/locald` and a contributor's `target/debug/locald` checkout without an explicit override or per-install path, and it fails on immutable distros where `/usr/local` is restricted. We should decide whether to keep the sibling path as the default or move to `/usr/local/libexec/locald/locald-shim`.
-
-### Standard-mode `RFC 0155` on kernels older than Linux 6.5 or hosts without `logind`
-
-`locald-server`'s Linux publisher transport requires `SO_PEERPIDFD` (introduced in Linux 6.5) for process-birth identity verification and `SystemWakeMonitor` over `logind` (`libsystemd.so.0`) for host-suspend safety. On modern Ubuntu 24.04+, Fedora, and Arch desktops, both are present out of the box. On older LTS kernels (such as Ubuntu 22.04's GA 5.15 kernel, Debian 12's 6.1 kernel) or non-systemd distros without `logind`, `activate_publisher_transport()` already fails closed for the publisher socket while allowing the rest of the daemon to serve normal host services (`exec`, `worker`, `postgres`, `site`).
-
-We need to confirm how `locald doctor` should surface that condition on Linux: should an unavailable `SO_PEERPIDFD` or missing `logind` report a dedicated `linux.publisher.runtime` check at `Severity::Info` or `Severity::Warning` (keeping core host services and `selfupgrade` readiness green), while `locald-publisher-client` continues to fail closed whenever a consumer actually requests a `published` service?
-
-### System CA anchor removal during `admin teardown`
-
-While grounding against `crates/locald-cli/src/macos/`, we verified that macOS `admin teardown` currently removes `com.locald.agent.plist`, `locald-agent.app`, `com.locald.helper`, `helper-authority.json`, stale sockets, and `publisher-installation-v1.json`, while leaving both `~/Library/Application Support/locald/certs/` and the System Keychain trust entry in place.
-
-On Linux, removing the system trust-store anchor (`/usr/local/share/ca-certificates/locald-rootCA.crt` + `update-ca-certificates`, etc.) is clean, deterministic, and completely non-interactive, whereas leaving a system trust-store anchor behind after `admin teardown` would either linger in the OS trust store or block `probe_installation()` positive absence if the anchor path is treated as installation evidence. The proposal above therefore removes the system trust-store anchor and best-effort NSS entries during Linux `admin teardown` while preserving `~/.locald/certs/` (with an optional future `--purge-ca` flag if users want to delete the keypair too). Before `stage: accepted`, we should confirm whether Linux should uninstall system trust in `admin teardown` as proposed (and optionally align macOS teardown in a follow-up) or leave system trust untouched and exclude anchor files from `collect_evidence()`.
+No load-bearing design questions remain open for Stage 2 implementation.
 
 ## Appendix: Implementation and Verification Plan
 

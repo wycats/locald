@@ -12,7 +12,7 @@
 
 **Platform Parity: Linux Lifecycle Parity & Minimal Stable Shim** *(following shipped [`v0.2.1`](https://github.com/wycats/locald/releases/tag/v0.2.1) and hosted docs at [`locald.wycats.dev`](https://locald.wycats.dev))*
 
-- [`0158-linux-lifecycle-parity-and-minimal-stable-shim.md`](0158-linux-lifecycle-parity-and-minimal-stable-shim.md) (`proposal → accepted → available`): feature-minimal stable `locald-shim` (gating `libcontainer`/cgroups behind `experimental-containers`), native `linux_trust` replacing `ca_injector`, uniform `sudo`, transactional `admin setup` / `admin teardown` / `LinuxUpgradePlatform`, standard-mode `RFC 0155` `InstallationRecord` v1 activation, `RFC 0110` `Privileged::acquire` sealing, and privileged Linux CI E2E coverage.
+- [`0158-linux-lifecycle-parity-and-minimal-stable-shim.md`](0158-linux-lifecycle-parity-and-minimal-stable-shim.md) (`accepted → available`): feature-minimal stable `locald-shim` (gating `libcontainer`/cgroups behind `experimental-containers`), native `linux_trust` replacing `ca_injector`, uniform `sudo`, transactional `admin setup` / `admin teardown` / `LinuxUpgradePlatform`, standard-mode `RFC 0155` `InstallationRecord` v1 activation, `RFC 0110` `Privileged::acquire` sealing, and privileged Linux CI E2E coverage.
 
 ## Next Epic
 

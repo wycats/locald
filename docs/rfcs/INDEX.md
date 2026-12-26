@@ -2,18 +2,18 @@
 
 Generated stage-grouped listing of all RFCs and Stage 0 ideas (`cargo xtask rfcs index`). See [`README.md`](README.md) for `Current Epic`, `Next Epic`, and the architecture map.
 
-## Stage 2: Accepted (0)
+## Stage 2: Accepted (1)
 
-_None._
+- [RFC 0158: Linux Lifecycle Parity and Minimal Stable Shim](0158-linux-lifecycle-parity-and-minimal-stable-shim.md)
 
 ## Stage 3: Available (2)
 
 - [RFC 38: Extensibility & Plugins](0038-extensibility.md) _(amended by 0129)_
 - [RFC 129: WASM Plugins as Plan Transforms](0129-wasm-plugins-as-plan-transforms.md)
 
-## Stage 1: Proposal (1)
+## Stage 1: Proposal (0)
 
-- [RFC 0158: Linux Lifecycle Parity and Minimal Stable Shim](0158-linux-lifecycle-parity-and-minimal-stable-shim.md)
+_None._
 
 ## Stage 0: Ideas (7)
 
