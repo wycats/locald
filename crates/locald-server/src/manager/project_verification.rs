@@ -13,7 +13,7 @@ use locald_core::{
     CatalogPresence, LocatorVerification, ProjectInstanceId, ProjectInstanceOrigin,
     availability_path,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -61,6 +61,7 @@ enum VerifiedLocatorAction {
 pub(super) struct ProjectVerification {
     pending: StdMutex<HashMap<ProjectInstanceId, Arc<Mutex<()>>>>,
     errors: StdMutex<HashMap<ProjectInstanceId, String>>,
+    mismatches: StdMutex<HashSet<ProjectInstanceId>>,
     checkout_inspection_slots: Arc<Semaphore>,
     config_discovery_slots: Arc<Semaphore>,
     checkout_inspection_stop: Arc<Notify>,
@@ -75,6 +76,7 @@ impl Default for ProjectVerification {
         Self {
             pending: StdMutex::new(HashMap::new()),
             errors: StdMutex::new(HashMap::new()),
+            mismatches: StdMutex::new(HashSet::new()),
             checkout_inspection_slots: inspection_slots(),
             config_discovery_slots: inspection_slots(),
             checkout_inspection_stop: Arc::new(Notify::new()),
@@ -128,6 +130,32 @@ impl ProcessManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&instance_id)
+    }
+
+    pub(super) fn project_verification_mismatched(&self, instance_id: ProjectInstanceId) -> bool {
+        self.project_verification
+            .mismatches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&instance_id)
+    }
+
+    pub(super) fn clear_project_verification_state(&self, instance_id: ProjectInstanceId) {
+        self.project_verification
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&instance_id);
+        self.project_verification
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&instance_id);
+        self.project_verification
+            .mismatches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&instance_id);
     }
 
     /// Display the last completed check without starting or waiting for work.
@@ -244,22 +272,29 @@ impl ProcessManager {
                     VerifiedLocatorAction::NoChange
                 }
             }
-            LocatorVerification::Missing | LocatorVerification::Mismatch => {
+            LocatorVerification::Missing => {
                 if record.presence == CatalogPresence::Missing && record.current_path.is_none() {
                     // Already recorded Missing in the catalog and confirmed still
-                    // absent or replaced by a different checkout. Finish verifying
-                    // its policy and previous runtime so it displays normal Missing
-                    // state without adopting any replacement checkout.
+                    // absent. Finish verifying its policy and previous runtime so
+                    // it displays normal Missing state instead of staying pending.
                     VerifiedLocatorAction::NoChange
                 } else {
-                    // The previously-Active checkout is gone from disk or replaced
-                    // by a different physical identity (e.g. a non-Git project
-                    // converted via `git init`, or another repo at the same path).
-                    // Finish verifying policy and previous runtime, then transition
-                    // the catalog record to Missing without adopting the replacement
-                    // so it does not stay stuck in failed Verifying forever.
+                    // The previously-Active checkout is gone from disk. Finish
+                    // verifying policy and previous runtime, then transition the
+                    // catalog record to Missing so it no longer stays stuck in
+                    // failed Verifying.
                     VerifiedLocatorAction::MarkMissing
                 }
+            }
+            LocatorVerification::Mismatch => {
+                self.project_verification
+                    .mismatches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(instance_id);
+                anyhow::bail!(
+                    "checkout identity no longer matches project instance {instance_id}; run `locald registry forget {instance_id}` to forget the stale record while preserving project data"
+                );
             }
         };
 
@@ -319,16 +354,7 @@ impl ProcessManager {
             .finish_project_verification(instance_id)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        self.project_verification
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id);
-        self.project_verification
-            .errors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id);
+        self.clear_project_verification_state(instance_id);
         Ok(())
     }
 

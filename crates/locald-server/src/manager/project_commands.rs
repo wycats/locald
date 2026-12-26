@@ -848,7 +848,7 @@ impl ProcessManager {
     pub async fn remove_project(&self, project_path: &Path) -> Result<()> {
         self.ensure_accepting_lifecycle_requests()?;
         let canonical = Self::canonicalize_path(project_path);
-        let initial_resolution = self.resolve_decreasing_lifecycle_target(&canonical).await?;
+        let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
         let expected_resolution = initial_resolution.identity();
         let initial_target =
             initial_resolution.into_mutation_target(&canonical, "project removal")?;
@@ -877,7 +877,7 @@ impl ProcessManager {
         let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
 
-        let resolution = self.resolve_decreasing_lifecycle_target(&canonical).await?;
+        let resolution = self.resolve_lifecycle_target(&canonical).await?;
         anyhow::ensure!(
             resolution.identity() == expected_resolution,
             "project identity changed while removal was waiting for lifecycle ownership; retry the removal"
@@ -991,22 +991,14 @@ impl ProcessManager {
         Box::pin(async move {
             self.ensure_accepting_lifecycle_requests()?;
             let canonical = Self::canonicalize_path(path);
-            let initial_resolution = if enabled {
-                self.resolve_lifecycle_target(&canonical).await?
-            } else {
-                self.resolve_decreasing_lifecycle_target(&canonical).await?
-            };
+            let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
             let expected_resolution = initial_resolution.identity();
             let initial_target =
                 initial_resolution.into_mutation_target(&canonical, "Always On update")?;
             let Some(_initial_target) = initial_target else {
                 let publication_guard = self.publication.lock().await;
                 self.ensure_lifecycle_publication_available()?;
-                let resolution = if enabled {
-                    self.resolve_lifecycle_target(&canonical).await?
-                } else {
-                    self.resolve_decreasing_lifecycle_target(&canonical).await?
-                };
+                let resolution = self.resolve_lifecycle_target(&canonical).await?;
                 anyhow::ensure!(
                     resolution.identity() == expected_resolution,
                     "project identity materialized while Always On was waiting for lifecycle ownership; retry the command"
@@ -1039,11 +1031,7 @@ impl ProcessManager {
             };
             let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
-            let resolution = if enabled {
-                self.resolve_lifecycle_target(&canonical).await?
-            } else {
-                self.resolve_decreasing_lifecycle_target(&canonical).await?
-            };
+            let resolution = self.resolve_lifecycle_target(&canonical).await?;
             anyhow::ensure!(
                 resolution.identity() == expected_resolution,
                 "project identity changed during Always On update"
@@ -1226,12 +1214,120 @@ impl ProcessManager {
         self.availability
             .remove_suppressions_for_instances(&removed_set)
             .await;
+        for instance_id in &removed_instance_ids {
+            self.clear_project_verification_state(*instance_id);
+        }
         self.persist_state().await;
         drop(publication_guard);
         drop(runtime_projection_guard);
         drop(transition_guards);
         drop(availability_guards);
         Ok(count)
+    }
+
+    /// Forget one specific catalogued project instance by exact ID while
+    /// preserving its on-disk project data and never touching any replacement
+    /// checkout that may now occupy its former path.
+    #[allow(clippy::significant_drop_tightening)]
+    pub async fn registry_forget(&self, instance_id: ProjectInstanceId) -> Result<bool> {
+        self.ensure_accepting_lifecycle_requests()?;
+        let initial_catalog = self.publication.snapshot_catalog().await;
+        let Some(initial_record) = initial_catalog.instances.get(&instance_id) else {
+            return Ok(false);
+        };
+        let coordinator = self.availability.coordinator(instance_id).await;
+        let _availability_guard = coordinator.runtime.clone().lock_owned().await;
+
+        let mut transition_paths =
+            BTreeSet::from([Self::canonicalize_path(&initial_record.last_known_path)]);
+        if let Some(current) = &initial_record.current_path {
+            transition_paths.insert(Self::canonicalize_path(current));
+        }
+        transition_paths.extend(
+            self.services
+                .lock()
+                .await
+                .values()
+                .filter(|service| service.instance_id == instance_id)
+                .map(|service| Self::canonicalize_path(&service.path)),
+        );
+        let transition_guards = self.lock_config_transition_paths(&transition_paths).await;
+        let runtime_projection_guard = self.runtime_projection_lock.read().await;
+        let publication_guard = self.publication.lock().await;
+        self.ensure_lifecycle_publication_available()?;
+
+        let catalog_base = self.publication.registry().lock().await.clone();
+        let Some(record) = catalog_base.instances.get(&instance_id) else {
+            return Ok(false);
+        };
+        let mut instance_paths = HashSet::from([Self::canonicalize_path(&record.last_known_path)]);
+        if let Some(current) = &record.current_path {
+            instance_paths.insert(Self::canonicalize_path(current));
+        }
+        anyhow::ensure!(
+            instance_paths
+                .iter()
+                .all(|path| transition_paths.contains(path)),
+            "project paths changed while forgetting instance {instance_id}; retry the command"
+        );
+
+        let mut catalog_target = catalog_base.clone();
+        if !catalog_target.unregister_instance(instance_id)? {
+            return Ok(false);
+        }
+        let surviving_paths = Self::catalog_paths(&catalog_target);
+        let retired_paths = instance_paths
+            .into_iter()
+            .filter(|path| !surviving_paths.contains(path))
+            .collect::<HashSet<_>>();
+
+        self.stop_project_instance_locked(instance_id).await?;
+
+        let effective_at = self.availability.now();
+        let prepared_availability = if self.availability.record_exists(instance_id).await? {
+            let mut availability = self.availability.load(instance_id).await?;
+            vec![
+                availability
+                    .prepare_batch(
+                        &AvailabilityBatch::new(effective_at)
+                            .with_operation(AvailabilityBatchOperation::Retire),
+                    )
+                    .await?,
+            ]
+        } else {
+            Vec::new()
+        };
+        let transaction = LifecycleTransaction::new(
+            LifecycleTransactionKind::LifecycleMutation,
+            effective_at,
+            Some(CatalogTransactionImages::new(catalog_base, catalog_target)?),
+            prepared_availability,
+        )?;
+        self.create_and_apply_lifecycle_transaction_locked(&publication_guard, &transaction)
+            .await?;
+
+        let removed_set = HashSet::from([instance_id]);
+        self.retire_config_reload_paths(retired_paths, removed_set.clone())
+            .await;
+        {
+            let mut services = self.services.lock().await;
+            services.retain(|_, service| service.instance_id != instance_id);
+            self.retire_log_buffers_for_instance(instance_id);
+        }
+        self.services
+            .listener_runtimes()
+            .lock()
+            .await
+            .retain(|key, _| key.instance() != instance_id);
+        self.availability
+            .remove_suppressions_for_instances(&removed_set)
+            .await;
+        self.clear_project_verification_state(instance_id);
+        self.persist_state().await;
+        drop(publication_guard);
+        drop(runtime_projection_guard);
+        drop(transition_guards);
+        Ok(true)
     }
 }
 

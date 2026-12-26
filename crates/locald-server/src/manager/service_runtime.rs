@@ -378,10 +378,10 @@ impl ProcessManager {
         .await;
 
         // Auto-forget verified-missing non-Always-On checkouts once startup
-        // verification has finished (including checkouts whose on-disk
-        // identity changed and transitioned to `Missing` without adopting the
-        // replacement). Retain Always-On checkouts (so they stay visible under
-        // Missing) and any still-unverified instances.
+        // verification has finished. Retain Always-On checkouts (so they stay
+        // visible under Checkout missing), any still-unverified instances, and
+        // any instance not confirmed `Missing` (e.g. an identity-mismatched
+        // replacement checkout).
         if !self.is_shutting_down() {
             let retained: std::collections::BTreeSet<_> = {
                 let registry = self.publication.registry().lock().await;

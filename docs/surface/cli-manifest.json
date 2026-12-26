@@ -1525,6 +1525,13 @@
                 "subcommands": []
               },
               {
+                "name": "forget",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
                 "name": "list",
                 "aliases": [],
                 "hidden": false,
@@ -2558,6 +2565,46 @@
             "subcommands": []
           },
           {
+            "name": "forget",
+            "aliases": [],
+            "hidden": false,
+            "args": [
+              {
+                "long": "help",
+                "short": "h",
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": "sandbox-no-host-suspend",
+                "short": null,
+                "aliases": [],
+                "global": true,
+                "hidden": false,
+                "positional": false
+              },
+              {
+                "long": null,
+                "short": null,
+                "aliases": [],
+                "global": false,
+                "hidden": false,
+                "positional": true
+              }
+            ],
+            "subcommands": []
+          },
+          {
             "name": "help",
             "aliases": [],
             "hidden": false,
@@ -2565,6 +2612,13 @@
             "subcommands": [
               {
                 "name": "clean",
+                "aliases": [],
+                "hidden": false,
+                "args": [],
+                "subcommands": []
+              },
+              {
+                "name": "forget",
                 "aliases": [],
                 "hidden": false,
                 "args": [],

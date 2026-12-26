@@ -217,11 +217,14 @@ async fn startup_restoration_auto_forgets_missing_non_always_on_checkouts_and_re
 }
 
 #[tokio::test]
-async fn startup_verification_transitions_identity_mismatched_checkouts_to_missing_and_allows_recovery()
+async fn identity_mismatched_checkout_stops_background_spam_and_recovers_via_registry_clean_and_forget()
  {
-    // 1. Non-Always-On NonGit project converted to Git via `git init` transitions
-    //    to Missing on startup verification and is auto-forgotten without
-    //    mutating `.git/locald`.
+    // 1. Non-Always-On NonGit project converted to Git via `git init`:
+    //    - startup verification detects Mismatch and records an actionable
+    //      `locald registry forget <id>` error without mutating `.git/locald`,
+    //    - subsequent 30s background sweeps do NOT re-inspect or spam warnings,
+    //    - `registry_clean()` reconciles it as Missing (not re-activating it
+    //      via `try_exists`) and forgets it cleanly while preserving project data.
     let (_dir1, mut idle_manager, idle_base, _, _, _) = catalog_publication_fixture().await;
     let idle_id = *idle_base
         .instances
@@ -248,10 +251,29 @@ async fn startup_verification_transitions_identity_mismatched_checkouts_to_missi
         .expect("recover idle lifecycle state");
     idle_manager.restore_policy_owned_projects().await;
 
-    assert!(
-        !idle_manager.project_verification_pending(idle_id),
-        "mismatched checkout must not stay stuck in Verifying"
+    assert!(idle_manager.project_verification_pending(idle_id));
+    assert!(idle_manager.project_verification_mismatched(idle_id));
+    let error = idle_manager
+        .project_verification_error(idle_id)
+        .expect("mismatch error recorded");
+    assert!(error.contains(&format!("locald registry forget {idle_id}")));
+    assert!(!idle_path.join(".git/locald").exists());
+
+    // Subsequent background maintenance sweeps must not re-inspect a
+    // deterministically mismatched instance.
+    let inspections_before = idle_manager.project_inspection_count(idle_id);
+    idle_manager.converge_all_project_availability().await;
+    idle_manager.converge_all_project_availability().await;
+    assert_eq!(
+        idle_manager.project_inspection_count(idle_id),
+        inspections_before
     );
+
+    let cleaned = idle_manager
+        .registry_clean()
+        .await
+        .expect("registry clean forgets unpinned NonGit-to-Git mismatched record");
+    assert_eq!(cleaned, 1);
     assert!(
         !idle_manager
             .publication
@@ -259,14 +281,17 @@ async fn startup_verification_transitions_identity_mismatched_checkouts_to_missi
             .lock()
             .await
             .instances
-            .contains_key(&idle_id),
-        "mismatched non-Always-On checkout should be auto-forgotten on startup"
+            .contains_key(&idle_id)
     );
+    assert!(!idle_manager.project_verification_pending(idle_id));
+    assert!(!idle_manager.project_verification_mismatched(idle_id));
     assert!(!idle_path.join(".git/locald").exists());
 
-    // 2. Always-On NonGit project converted to Git transitions to Missing (not
-    //    stuck Verifying), is retained without adopting the Git checkout, and
-    //    can be unpinned + cleaned via `locald unpin` + `locald registry clean`.
+    // 2. Always-On NonGit project converted to Git via `git init`:
+    //    - stays retained by `registry_clean()` because it is Always-On,
+    //    - exact-ID `registry_forget(pinned_id)` forgets the stale record,
+    //      releases its domains, clears verification state, and never touches
+    //      `.git/locald` on the replacement checkout.
     let (_dir2, mut pinned_manager, pinned_base, _, _, _) = catalog_publication_fixture().await;
     let pinned_id = *pinned_base
         .instances
@@ -294,30 +319,20 @@ async fn startup_verification_transitions_identity_mismatched_checkouts_to_missi
         .expect("recover pinned lifecycle state");
     pinned_manager.restore_policy_owned_projects().await;
 
-    assert!(!pinned_manager.project_verification_pending(pinned_id));
-    let retained = pinned_manager
-        .publication
-        .registry()
-        .lock()
-        .await
-        .instances
-        .get(&pinned_id)
-        .cloned()
-        .expect("Always-On mismatched checkout must be retained as Missing");
-    assert_eq!(retained.presence, CatalogPresence::Missing);
-    assert!(retained.current_path.is_none());
-    assert!(!pinned_path.join(".git/locald").exists());
-
-    pinned_manager
-        .project_set_always_on(&pinned_path, false)
-        .await
-        .expect("unpinning a mismatched path must target the stale catalog record");
-    assert!(!pinned_path.join(".git/locald").exists());
-    let cleaned = pinned_manager
-        .registry_clean()
-        .await
-        .expect("registry clean forgets unpinned mismatched record");
-    assert_eq!(cleaned, 1);
+    assert!(pinned_manager.project_verification_mismatched(pinned_id));
+    assert_eq!(
+        pinned_manager
+            .registry_clean()
+            .await
+            .expect("registry clean retains Always-On mismatched record"),
+        0
+    );
+    assert!(
+        pinned_manager
+            .registry_forget(pinned_id)
+            .await
+            .expect("registry_forget removes exact mismatched instance")
+    );
     assert!(
         !pinned_manager
             .publication
@@ -327,51 +342,22 @@ async fn startup_verification_transitions_identity_mismatched_checkouts_to_missi
             .instances
             .contains_key(&pinned_id)
     );
-    assert!(!pinned_path.join(".git/locald").exists());
-
-    // 3. Direct removal (`remove_project`, used by the dashboard) also removes
-    //    a mismatched Always-On record without writing `.git/locald` markers.
-    let (_dir3, mut remove_manager, remove_base, _, _, _) = catalog_publication_fixture().await;
-    let remove_id = *remove_base
-        .instances
-        .keys()
-        .next()
-        .expect("remove fixture instance");
-    let remove_path = remove_base.instances[&remove_id].last_known_path.clone();
-    let mut remove_avail =
-        AvailabilityStore::load(remove_manager.availability.data_dir(), remove_id)
-            .await
-            .expect("load remove availability");
-    remove_avail
-        .apply_batch(
-            &AvailabilityBatch::new(SystemTime::now())
-                .with_operation(AvailabilityBatchOperation::SetAlwaysOn(true)),
-        )
-        .await
-        .expect("enable always-on");
-    git(&remove_path, &["init", "-b", "main"]);
-    remove_manager.set_host_syncer(MockHostSetWriter::noop());
-
-    remove_manager
-        .recover_and_migrate_lifecycle_state()
-        .await
-        .expect("recover remove lifecycle state");
-    remove_manager.restore_policy_owned_projects().await;
-
-    remove_manager
-        .remove_project(&remove_path)
-        .await
-        .expect("remove_project must forget a mismatched catalog record directly");
+    assert!(!pinned_manager.project_verification_pending(pinned_id));
+    assert!(!pinned_manager.project_verification_mismatched(pinned_id));
     assert!(
-        !remove_manager
-            .publication
-            .registry()
-            .lock()
-            .await
-            .instances
-            .contains_key(&remove_id)
+        pinned_manager
+            .domain_index()
+            .snapshot()
+            .domains_for_instance(pinned_id)
+            .is_empty()
     );
-    assert!(!remove_path.join(".git/locald").exists());
+    assert!(!pinned_path.join(".git/locald").exists());
+    assert!(
+        !pinned_manager
+            .registry_forget(pinned_id)
+            .await
+            .expect("second registry_forget reports absent")
+    );
 }
 
 #[tokio::test]
