@@ -1098,6 +1098,27 @@ impl ProcessManager {
             availability_guards.push(coordinator.runtime.clone().lock_owned().await);
         }
 
+        // Recover any birth-verified previous processes recorded in `state.json`
+        // before pruning candidate instances (such as a NonGit project converted
+        // to Git after an unclean exit). Retain any instance whose previous
+        // workloads cannot be confirmed stopped so cleanup never abandons live
+        // processes.
+        let mut unrecovered_retained = BTreeSet::new();
+        for instance_id in &initial_instance_ids {
+            if extra_retained.contains(instance_id) {
+                continue;
+            }
+            if let Err(error) = self
+                .recover_previous_processes_for_instance(*instance_id, true)
+                .await
+            {
+                tracing::warn!(
+                    "Retaining project instance {instance_id} during registry clean because previous processes could not be confirmed stopped: {error:#}"
+                );
+                unrecovered_retained.insert(*instance_id);
+            }
+        }
+
         let mut transition_paths = Self::catalog_paths(&initial_catalog)
             .into_iter()
             .collect::<BTreeSet<_>>();
@@ -1123,6 +1144,7 @@ impl ProcessManager {
 
         let mut catalog_target = catalog_base.clone();
         let mut retained_always_on = extra_retained.clone();
+        retained_always_on.extend(unrecovered_retained);
         for (instance_id, record) in &catalog_base.instances {
             if retained_always_on.contains(instance_id)
                 || self

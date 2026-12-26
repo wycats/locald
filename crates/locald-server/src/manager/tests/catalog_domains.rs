@@ -359,8 +359,9 @@ async fn identity_mismatched_checkout_stops_background_spam_and_recovers_via_reg
             .expect("second registry_forget reports absent")
     );
 
-    // 3. `registry_forget` fails closed if a previous process recorded in
-    //    `state.json` cannot be confirmed stopped, retaining the catalog entry.
+    // 3. Both `registry_clean` and `registry_forget` fail closed / retain the
+    //    catalog entry if a previous process recorded in `state.json` cannot be
+    //    confirmed stopped.
     let (_dir3, mut guarded_manager, guarded_base, _, _, _) = catalog_publication_fixture().await;
     let guarded_id = *guarded_base
         .instances
@@ -375,10 +376,10 @@ async fn identity_mismatched_checkout_stops_background_spam_and_recovers_via_reg
     guarded_avail
         .apply_batch(
             &AvailabilityBatch::new(SystemTime::now())
-                .with_operation(AvailabilityBatchOperation::SetAlwaysOn(true)),
+                .with_operation(AvailabilityBatchOperation::Initialize),
         )
         .await
-        .expect("enable always-on");
+        .expect("initialize non-always-on guarded availability");
     guarded_manager
         .services
         .state_manager()
@@ -406,6 +407,24 @@ async fn identity_mismatched_checkout_stops_background_spam_and_recovers_via_reg
         .await
         .expect("prepare previous runtime ledger");
     guarded_manager.restore_policy_owned_projects().await;
+
+    assert_eq!(
+        guarded_manager
+            .registry_clean()
+            .await
+            .expect("registry_clean retains instance with unverified previous process"),
+        0
+    );
+    assert!(
+        guarded_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&guarded_id),
+        "registry_clean must retain a non-Always-On converted instance when previous processes are unverified"
+    );
 
     guarded_manager
         .registry_forget(guarded_id)
