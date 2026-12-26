@@ -244,22 +244,22 @@ impl ProcessManager {
                     VerifiedLocatorAction::NoChange
                 }
             }
-            LocatorVerification::Missing => {
+            LocatorVerification::Missing | LocatorVerification::Mismatch => {
                 if record.presence == CatalogPresence::Missing && record.current_path.is_none() {
                     // Already recorded Missing in the catalog and confirmed still
-                    // absent. Finish verifying its policy and previous runtime so
-                    // it displays normal Missing state instead of staying pending.
+                    // absent or replaced by a different checkout. Finish verifying
+                    // its policy and previous runtime so it displays normal Missing
+                    // state without adopting any replacement checkout.
                     VerifiedLocatorAction::NoChange
                 } else {
-                    // The previously-Active checkout is gone from disk. Finish
-                    // verifying policy and previous runtime, then transition the
-                    // catalog record to Missing so it no longer stays stuck in
-                    // failed Verifying.
+                    // The previously-Active checkout is gone from disk or replaced
+                    // by a different physical identity (e.g. a non-Git project
+                    // converted via `git init`, or another repo at the same path).
+                    // Finish verifying policy and previous runtime, then transition
+                    // the catalog record to Missing without adopting the replacement
+                    // so it does not stay stuck in failed Verifying forever.
                     VerifiedLocatorAction::MarkMissing
                 }
-            }
-            LocatorVerification::Mismatch => {
-                anyhow::bail!("checkout identity no longer matches project instance {instance_id}");
             }
         };
 

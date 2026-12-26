@@ -848,7 +848,7 @@ impl ProcessManager {
     pub async fn remove_project(&self, project_path: &Path) -> Result<()> {
         self.ensure_accepting_lifecycle_requests()?;
         let canonical = Self::canonicalize_path(project_path);
-        let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
+        let initial_resolution = self.resolve_decreasing_lifecycle_target(&canonical).await?;
         let expected_resolution = initial_resolution.identity();
         let initial_target =
             initial_resolution.into_mutation_target(&canonical, "project removal")?;
@@ -877,7 +877,7 @@ impl ProcessManager {
         let publication_guard = self.publication.lock().await;
         self.ensure_lifecycle_publication_available()?;
 
-        let resolution = self.resolve_lifecycle_target(&canonical).await?;
+        let resolution = self.resolve_decreasing_lifecycle_target(&canonical).await?;
         anyhow::ensure!(
             resolution.identity() == expected_resolution,
             "project identity changed while removal was waiting for lifecycle ownership; retry the removal"
@@ -893,7 +893,9 @@ impl ProcessManager {
         let mut retired_paths = transition_paths.iter().cloned().collect::<HashSet<_>>();
         let effective_at = self.availability.now();
         if let Some(mut target) = target {
-            target.catalog_target.unregister_project(&canonical)?;
+            target
+                .catalog_target
+                .unregister_instance(target.instance_id)?;
             let surviving_paths = Self::catalog_paths(&target.catalog_target);
             retired_paths.retain(|path| !surviving_paths.contains(path));
             self.stop_project_instance_locked(target.instance_id)
@@ -989,14 +991,22 @@ impl ProcessManager {
         Box::pin(async move {
             self.ensure_accepting_lifecycle_requests()?;
             let canonical = Self::canonicalize_path(path);
-            let initial_resolution = self.resolve_lifecycle_target(&canonical).await?;
+            let initial_resolution = if enabled {
+                self.resolve_lifecycle_target(&canonical).await?
+            } else {
+                self.resolve_decreasing_lifecycle_target(&canonical).await?
+            };
             let expected_resolution = initial_resolution.identity();
             let initial_target =
                 initial_resolution.into_mutation_target(&canonical, "Always On update")?;
             let Some(_initial_target) = initial_target else {
                 let publication_guard = self.publication.lock().await;
                 self.ensure_lifecycle_publication_available()?;
-                let resolution = self.resolve_lifecycle_target(&canonical).await?;
+                let resolution = if enabled {
+                    self.resolve_lifecycle_target(&canonical).await?
+                } else {
+                    self.resolve_decreasing_lifecycle_target(&canonical).await?
+                };
                 anyhow::ensure!(
                     resolution.identity() == expected_resolution,
                     "project identity materialized while Always On was waiting for lifecycle ownership; retry the command"
@@ -1029,7 +1039,11 @@ impl ProcessManager {
             };
             let publication_guard = self.publication.lock().await;
             self.ensure_lifecycle_publication_available()?;
-            let resolution = self.resolve_lifecycle_target(&canonical).await?;
+            let resolution = if enabled {
+                self.resolve_lifecycle_target(&canonical).await?
+            } else {
+                self.resolve_decreasing_lifecycle_target(&canonical).await?
+            };
             anyhow::ensure!(
                 resolution.identity() == expected_resolution,
                 "project identity changed during Always On update"

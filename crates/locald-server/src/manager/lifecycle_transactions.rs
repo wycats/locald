@@ -312,6 +312,87 @@ impl ProcessManager {
         }
     }
 
+    /// Resolve a lifecycle target for decreasing/forgetting operations
+    /// (`unpin`, `remove_project`) without mutating `.git/locald` markers on
+    /// an unregistered replacement checkout.
+    ///
+    /// When `project_path` currently holds an unregistered physical Git repo
+    /// (for example after running `git init` in an older non-Git project, or
+    /// replacing a directory with another repo), this falls back to a unique
+    /// existing catalog record for that path so the user can unpin or forget
+    /// the stale identity without registering or adopting the replacement.
+    pub(super) async fn resolve_decreasing_lifecycle_target(
+        &self,
+        project_path: &Path,
+    ) -> Result<LifecycleTargetResolution> {
+        let path = Self::canonicalize_path(project_path);
+        let inspect_path = path.clone();
+        let read_only_git = tokio::task::spawn_blocking(move || {
+            match locald_core::identity::classify_project_locator(&inspect_path, None) {
+                Ok(locald_core::LocatorVerification::Mismatch) => {
+                    match locald_core::identity::inspect_git_project_identity(&inspect_path) {
+                        Ok(identity) => Some(identity.map(|id| id.project_instance_id)),
+                        Err(_) => Some(None),
+                    }
+                }
+                Ok(
+                    locald_core::LocatorVerification::Verified
+                    | locald_core::LocatorVerification::Missing,
+                )
+                | Err(_) => None,
+            }
+        })
+        .await
+        .context("failed to join read-only project identity inspection task")?;
+
+        if let Some(inspected_git_instance) = read_only_git {
+            let catalog_base = self.publication.registry().lock().await.clone();
+            if inspected_git_instance
+                .is_some_and(|instance_id| catalog_base.instances.contains_key(&instance_id))
+            {
+                return self.resolve_lifecycle_target(project_path).await;
+            }
+            return Ok(Self::resolve_catalog_path_fallback(catalog_base, path));
+        }
+
+        self.resolve_lifecycle_target(project_path).await
+    }
+
+    fn resolve_catalog_path_fallback(
+        catalog_base: Registry,
+        path: PathBuf,
+    ) -> LifecycleTargetResolution {
+        let mut candidates = catalog_base
+            .instances
+            .iter()
+            .filter_map(|(id, record)| {
+                (record.current_path.as_deref() == Some(path.as_path())
+                    || Self::canonicalize_path(&record.last_known_path) == path)
+                    .then_some(*id)
+            })
+            .collect::<BTreeSet<_>>();
+        if let Some(instance_id) = catalog_base.legacy_paths.get(&path) {
+            candidates.insert(*instance_id);
+        }
+        match candidates.len() {
+            0 => LifecycleTargetResolution::UnresolvedLegacy,
+            1 => {
+                let instance_id = candidates
+                    .into_iter()
+                    .next()
+                    .expect("one lifecycle candidate exists");
+                let catalog_target = catalog_base.clone();
+                LifecycleTargetResolution::Catalogued(Box::new(CataloguedLifecycleTarget {
+                    instance_id,
+                    path,
+                    catalog_base,
+                    catalog_target,
+                }))
+            }
+            _ => LifecycleTargetResolution::Ambiguous,
+        }
+    }
+
     pub(super) async fn resolve_lifecycle_target(
         &self,
         project_path: &Path,
@@ -337,26 +418,7 @@ impl ProcessManager {
             }
             instance_id
         } else {
-            let mut candidates = catalog_base
-                .instances
-                .iter()
-                .filter_map(|(id, record)| {
-                    (record.current_path.as_deref() == Some(path.as_path())
-                        || Self::canonicalize_path(&record.last_known_path) == path)
-                        .then_some(*id)
-                })
-                .collect::<BTreeSet<_>>();
-            if let Some(instance_id) = catalog_base.legacy_paths.get(&path) {
-                candidates.insert(*instance_id);
-            }
-            match candidates.len() {
-                0 => return Ok(LifecycleTargetResolution::UnresolvedLegacy),
-                1 => candidates
-                    .into_iter()
-                    .next()
-                    .expect("one lifecycle candidate exists"),
-                _ => return Ok(LifecycleTargetResolution::Ambiguous),
-            }
+            return Ok(Self::resolve_catalog_path_fallback(catalog_base, path));
         };
         Ok(LifecycleTargetResolution::Catalogued(Box::new(
             CataloguedLifecycleTarget {

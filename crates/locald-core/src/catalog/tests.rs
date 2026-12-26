@@ -3101,6 +3101,53 @@ async fn forgetting_an_instance_releases_its_exact_domains() {
     assert!(!catalog.instances.contains_key(&instance_id));
 }
 
+#[tokio::test]
+async fn reconcile_missing_treats_non_git_project_converted_to_git_as_missing_and_prunable() {
+    let fixture = Fixture::new();
+    let project = fixture.project("converted-to-git");
+    let mut catalog = ProjectCatalog::with_path(fixture.paths().catalog);
+    let instance_id = catalog
+        .register_project(
+            ProjectCatalog::discover(project.clone())
+                .await
+                .expect("discover non-git project"),
+            Some("converted".to_owned()),
+        )
+        .expect("register non-git project");
+    assert_eq!(
+        catalog.instances[&instance_id].presence,
+        CatalogPresence::Active
+    );
+
+    // Converting the directory into a Git repository changes its identity class
+    // away from NonGit without creating `.git/locald` markers.
+    git(&project, &["init", "-b", "main"]);
+    assert!(!project.join(".git/locald").exists());
+
+    let changed = catalog.reconcile_missing().expect("reconcile presence");
+    assert_eq!(changed, 1);
+    assert_eq!(
+        catalog.instances[&instance_id].presence,
+        CatalogPresence::Missing
+    );
+    assert!(catalog.instances[&instance_id].current_path.is_none());
+
+    // A second reconciliation must NOT re-activate the mismatched NonGit record.
+    assert_eq!(catalog.reconcile_missing().expect("reconcile again"), 0);
+    assert_eq!(
+        catalog.instances[&instance_id].presence,
+        CatalogPresence::Missing
+    );
+
+    // Once unpinned, pruning removes the stale NonGit record cleanly.
+    let removed = catalog
+        .prune_missing_projects_retaining(&BTreeSet::new())
+        .expect("prune mismatched non-git record");
+    assert_eq!(removed, 1);
+    assert!(!catalog.instances.contains_key(&instance_id));
+    assert!(!project.join(".git/locald").exists());
+}
+
 #[allow(clippy::disallowed_methods)]
 fn git(current_dir: &Path, arguments: &[&str]) {
     let output = Command::new("git")

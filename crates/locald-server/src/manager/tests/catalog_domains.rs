@@ -217,6 +217,164 @@ async fn startup_restoration_auto_forgets_missing_non_always_on_checkouts_and_re
 }
 
 #[tokio::test]
+async fn startup_verification_transitions_identity_mismatched_checkouts_to_missing_and_allows_recovery()
+ {
+    // 1. Non-Always-On NonGit project converted to Git via `git init` transitions
+    //    to Missing on startup verification and is auto-forgotten without
+    //    mutating `.git/locald`.
+    let (_dir1, mut idle_manager, idle_base, _, _, _) = catalog_publication_fixture().await;
+    let idle_id = *idle_base
+        .instances
+        .keys()
+        .next()
+        .expect("idle fixture instance");
+    let idle_path = idle_base.instances[&idle_id].last_known_path.clone();
+    let mut idle_avail = AvailabilityStore::load(idle_manager.availability.data_dir(), idle_id)
+        .await
+        .expect("load idle availability");
+    idle_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::Initialize),
+        )
+        .await
+        .expect("initialize idle availability");
+    git(&idle_path, &["init", "-b", "main"]);
+    idle_manager.set_host_syncer(MockHostSetWriter::noop());
+
+    idle_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover idle lifecycle state");
+    idle_manager.restore_policy_owned_projects().await;
+
+    assert!(
+        !idle_manager.project_verification_pending(idle_id),
+        "mismatched checkout must not stay stuck in Verifying"
+    );
+    assert!(
+        !idle_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&idle_id),
+        "mismatched non-Always-On checkout should be auto-forgotten on startup"
+    );
+    assert!(!idle_path.join(".git/locald").exists());
+
+    // 2. Always-On NonGit project converted to Git transitions to Missing (not
+    //    stuck Verifying), is retained without adopting the Git checkout, and
+    //    can be unpinned + cleaned via `locald unpin` + `locald registry clean`.
+    let (_dir2, mut pinned_manager, pinned_base, _, _, _) = catalog_publication_fixture().await;
+    let pinned_id = *pinned_base
+        .instances
+        .keys()
+        .next()
+        .expect("pinned fixture instance");
+    let pinned_path = pinned_base.instances[&pinned_id].last_known_path.clone();
+    let mut pinned_avail =
+        AvailabilityStore::load(pinned_manager.availability.data_dir(), pinned_id)
+            .await
+            .expect("load pinned availability");
+    pinned_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::SetAlwaysOn(true)),
+        )
+        .await
+        .expect("enable always-on");
+    git(&pinned_path, &["init", "-b", "main"]);
+    pinned_manager.set_host_syncer(MockHostSetWriter::noop());
+
+    pinned_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover pinned lifecycle state");
+    pinned_manager.restore_policy_owned_projects().await;
+
+    assert!(!pinned_manager.project_verification_pending(pinned_id));
+    let retained = pinned_manager
+        .publication
+        .registry()
+        .lock()
+        .await
+        .instances
+        .get(&pinned_id)
+        .cloned()
+        .expect("Always-On mismatched checkout must be retained as Missing");
+    assert_eq!(retained.presence, CatalogPresence::Missing);
+    assert!(retained.current_path.is_none());
+    assert!(!pinned_path.join(".git/locald").exists());
+
+    pinned_manager
+        .project_set_always_on(&pinned_path, false)
+        .await
+        .expect("unpinning a mismatched path must target the stale catalog record");
+    assert!(!pinned_path.join(".git/locald").exists());
+    let cleaned = pinned_manager
+        .registry_clean()
+        .await
+        .expect("registry clean forgets unpinned mismatched record");
+    assert_eq!(cleaned, 1);
+    assert!(
+        !pinned_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&pinned_id)
+    );
+    assert!(!pinned_path.join(".git/locald").exists());
+
+    // 3. Direct removal (`remove_project`, used by the dashboard) also removes
+    //    a mismatched Always-On record without writing `.git/locald` markers.
+    let (_dir3, mut remove_manager, remove_base, _, _, _) = catalog_publication_fixture().await;
+    let remove_id = *remove_base
+        .instances
+        .keys()
+        .next()
+        .expect("remove fixture instance");
+    let remove_path = remove_base.instances[&remove_id].last_known_path.clone();
+    let mut remove_avail =
+        AvailabilityStore::load(remove_manager.availability.data_dir(), remove_id)
+            .await
+            .expect("load remove availability");
+    remove_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::SetAlwaysOn(true)),
+        )
+        .await
+        .expect("enable always-on");
+    git(&remove_path, &["init", "-b", "main"]);
+    remove_manager.set_host_syncer(MockHostSetWriter::noop());
+
+    remove_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover remove lifecycle state");
+    remove_manager.restore_policy_owned_projects().await;
+
+    remove_manager
+        .remove_project(&remove_path)
+        .await
+        .expect("remove_project must forget a mismatched catalog record directly");
+    assert!(
+        !remove_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&remove_id)
+    );
+    assert!(!remove_path.join(".git/locald").exists());
+}
+
+#[tokio::test]
 async fn catalog_target_without_durable_storage_preserves_prepared_recovery_authority() {
     let (_directory, mut manager, catalog_base, catalog_target, _previous_hosts, _candidate_hosts) =
         catalog_publication_fixture().await;

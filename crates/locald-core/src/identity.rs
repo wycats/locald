@@ -235,7 +235,8 @@ pub(crate) fn inspect_repository_id(
     .map(|identity| identity.map(RepositoryId))
 }
 
-pub(crate) fn inspect_git_project_identity(
+/// Inspect existing Git identity markers without creating or mutating files on disk.
+pub fn inspect_git_project_identity(
     project_root: &Path,
 ) -> Result<Option<ProjectIdentity>, IdentityError> {
     let layout = match resolve_git_layout(project_root) {
