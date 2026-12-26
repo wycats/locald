@@ -5,9 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::identity::{
-    IdentityError, ProjectId, ProjectIdentity, ProjectInstanceId, RepositoryId,
-    ResolvedProjectIdentity, WorktreeId, inspect_git_project_identity, inspect_repository_id,
-    resolve_git_project_identity,
+    IdentityError, LocatorVerification, ProjectId, ProjectIdentity, ProjectInstanceId,
+    RepositoryId, ResolvedProjectIdentity, WorktreeId, classify_project_locator,
+    inspect_git_project_identity, inspect_repository_id, resolve_git_project_identity,
 };
 
 use super::records::{
@@ -874,6 +874,19 @@ impl ProjectCatalog {
         Ok(true)
     }
 
+    /// Remove a specific catalogued project instance by ID, releasing its
+    /// domain claims and historical path aliases while preserving project data.
+    pub fn unregister_instance(
+        &mut self,
+        instance_id: ProjectInstanceId,
+    ) -> Result<bool, CatalogError> {
+        if !self.instances.contains_key(&instance_id) {
+            return Ok(false);
+        }
+        self.remove_instance(instance_id)?;
+        Ok(true)
+    }
+
     /// Refresh filesystem presence and forget missing unpinned records.
     ///
     /// Project resources remain intact. A legacy locator that has reappeared is
@@ -1064,7 +1077,7 @@ impl ProjectCatalog {
                 ProjectInstanceOrigin::NonGit => record
                     .current_path
                     .as_deref()
-                    .map_or(Ok(false), try_exists)?,
+                    .map_or(Ok(false), reconciliation_non_git_locator_matches)?,
             };
             if let Some(path) = record.current_path.clone()
                 && !matches
@@ -1149,7 +1162,7 @@ impl ProjectCatalog {
                         identity.project_instance_id == instance_id
                     })?
                 }
-                ProjectInstanceOrigin::NonGit => try_exists(&path)?,
+                ProjectInstanceOrigin::NonGit => reconciliation_non_git_locator_matches(&path)?,
             };
             if matches {
                 let restored_record = self.instances.get_mut(&instance_id).ok_or_else(|| {
@@ -1347,6 +1360,15 @@ fn reconciliation_git_locator_matches(
         Err(CatalogError::Io { .. }) => Ok(false),
         Err(CatalogError::Identity(error)) if unavailable_git_locator(&error) => Ok(false),
         result => result,
+    }
+}
+
+fn reconciliation_non_git_locator_matches(path: &Path) -> Result<bool, CatalogError> {
+    match classify_project_locator(path, None) {
+        Ok(LocatorVerification::Verified) => Ok(true),
+        Ok(LocatorVerification::Missing | LocatorVerification::Mismatch) => Ok(false),
+        Err(error) if unavailable_git_locator(&error) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 

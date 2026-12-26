@@ -105,6 +105,14 @@ Adds a service (`exec`, `postgres`, or `site` on stable builds) to `locald.toml`
 - `locald pin` enables **Always On** for a project so it stays available across restarts without an active demand.
 - `locald unpin` returns a project to automatic demand-based availability.
 
+### `locald registry <list|clean|forget>`
+
+Inspect or prune durable catalog entries while preserving project data under `<data_dir>/instances/`:
+
+- `locald registry list` — list catalogued project locators and pin state.
+- `locald registry clean` — reconcile filesystem presence and forget missing non-**Always On** records while preserving project data.
+- `locald registry forget <instance-id>` — forget one specific catalogued project instance by its exact `ProjectInstanceId` UUID (including an **Always On** or identity-mismatched `Verifying` entry whose former path now holds a different or `git init`-converted checkout). Stops any running or birth-verified previous workloads for that instance, releases its domain claims, preserves its on-disk data, and never mutates any replacement directory at its former path.
+
 ## This Machine & Integrations
 
 ### `locald doctor [--json] [--verbose]`

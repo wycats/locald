@@ -639,6 +639,11 @@ pub enum RegistryCommands {
     List,
     /// Forget missing catalog records while preserving project data
     Clean,
+    /// Forget one specific catalogued project instance by ID while preserving project data
+    Forget {
+        /// Project instance UUID (shown in verification errors or status)
+        instance_id: locald_core::ProjectInstanceId,
+    },
 }
 
 #[derive(Subcommand)]

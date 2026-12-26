@@ -850,6 +850,19 @@ pub(super) fn handle_registry(command: &RegistryCommands) -> CliResult<()> {
                 count
             );
         }
+        RegistryCommands::Forget { instance_id } => {
+            client::send_ok(
+                &IpcRequest::RegistryForget {
+                    instance_id: *instance_id,
+                },
+                Some(&format!("Failed to forget project instance {instance_id}")),
+            )?;
+            println!(
+                "{} Forgot project instance {}; project data was preserved.",
+                style::CHECK,
+                instance_id
+            );
+        }
     }
     Ok(())
 }
