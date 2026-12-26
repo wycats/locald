@@ -358,6 +358,69 @@ async fn identity_mismatched_checkout_stops_background_spam_and_recovers_via_reg
             .await
             .expect("second registry_forget reports absent")
     );
+
+    // 3. `registry_forget` fails closed if a previous process recorded in
+    //    `state.json` cannot be confirmed stopped, retaining the catalog entry.
+    let (_dir3, mut guarded_manager, guarded_base, _, _, _) = catalog_publication_fixture().await;
+    let guarded_id = *guarded_base
+        .instances
+        .keys()
+        .next()
+        .expect("guarded fixture instance");
+    let guarded_path = guarded_base.instances[&guarded_id].last_known_path.clone();
+    let mut guarded_avail =
+        AvailabilityStore::load(guarded_manager.availability.data_dir(), guarded_id)
+            .await
+            .expect("load guarded availability");
+    guarded_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::SetAlwaysOn(true)),
+        )
+        .await
+        .expect("enable always-on");
+    guarded_manager
+        .services
+        .state_manager()
+        .save(&locald_core::state::ServerState {
+            services: vec![locald_core::state::PersistedServiceState {
+                service_key: Some(locald_core::service::ServiceKey::new(guarded_id, "web")),
+                name: format!("{guarded_id}:web"),
+                path: guarded_path.clone(),
+                pid: Some(std::process::id()),
+                process_identity: None,
+                container_id: None,
+                status: locald_core::state::ServiceState::Running,
+            }],
+        })
+        .await
+        .expect("persist unverified live process state");
+    git(&guarded_path, &["init", "-b", "main"]);
+    guarded_manager.set_host_syncer(MockHostSetWriter::noop());
+    guarded_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover guarded lifecycle state");
+    guarded_manager
+        .prepare_previous_runtime_recovery()
+        .await
+        .expect("prepare previous runtime ledger");
+    guarded_manager.restore_policy_owned_projects().await;
+
+    guarded_manager
+        .registry_forget(guarded_id)
+        .await
+        .expect_err("registry_forget must fail closed when a previous process is unverified");
+    assert!(
+        guarded_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&guarded_id),
+        "catalog record must remain retained when previous-process recovery fails"
+    );
 }
 
 #[tokio::test]

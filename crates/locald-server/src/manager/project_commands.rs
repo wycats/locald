@@ -1238,6 +1238,12 @@ impl ProcessManager {
         let coordinator = self.availability.coordinator(instance_id).await;
         let _availability_guard = coordinator.runtime.clone().lock_owned().await;
 
+        // Recover any birth-verified previous processes/containers recorded in
+        // `state.json` before retiring the instance, without running
+        // generated-file cleanup against a potentially replaced checkout.
+        self.recover_previous_processes_for_instance(instance_id, true)
+            .await?;
+
         let mut transition_paths =
             BTreeSet::from([Self::canonicalize_path(&initial_record.last_known_path)]);
         if let Some(current) = &initial_record.current_path {
