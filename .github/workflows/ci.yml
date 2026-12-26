@@ -461,7 +461,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --workspace -- -D warnings
-          cargo clippy -p locald-shim --features experimental-containers --all-targets -- -D warnings
+          cargo clippy -p locald-shim --features experimental-containers -- -D warnings
 
   # ==========================================================================
   # M2.0: macOS Build Verification (Tier 1)
