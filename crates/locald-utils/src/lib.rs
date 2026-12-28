@@ -21,6 +21,12 @@ pub mod env;
 pub mod fs;
 /// IPC utilities.
 pub mod ipc;
+/// Bounded, fail-closed Linux system trust store and browser NSS management.
+#[cfg(target_os = "linux")]
+pub mod linux_trust;
+#[cfg(all(unix, not(target_os = "linux"), test))]
+#[allow(dead_code)]
+mod linux_trust;
 /// Bounded, fail-closed macOS system trust readiness and repair.
 #[cfg(target_os = "macos")]
 pub mod macos_trust;

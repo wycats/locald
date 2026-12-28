@@ -73,13 +73,12 @@ On Linux, `sudo locald admin setup` extracts the embedded `SHIM_BYTES` to `<exe_
 
 `crates/locald-utils/src/privileged.rs` provides the shared Linux readiness engine used by `locald doctor` and `shim::tokio_command_privileged()`:
 
-- `Privileged::acquire(AcquireConfig)` refuses to run inside containers (`environment.container`), runs `collect_report`, and returns `Ok(Privileged)` only when zero critical checks fail (`shim.present`, `shim.permissions`, `shim.integrity` / `shim.version`, `shim.usability`, plus `cgroup.v2` and `cgroup.root_ready` when compiled with `experimental-containers`). Root CA absence is currently reported as a warning (`https.root_ca`).
+- `Privileged::acquire(AcquireConfig)` refuses to run inside containers (`environment.container`), runs `collect_report`, and returns `Ok(Privileged)` only when zero critical checks fail (`shim.present`, `shim.permissions`, `shim.integrity` / `shim.version`, `shim.usability`, `linux.ca.material`, `linux.ca.permissions`, `linux.ca.trust`, plus `cgroup.v2` and `cgroup.root_ready` when compiled with `experimental-containers`). Per-user browser NSS trust is reported as a non-blocking warning (`linux.ca.nss`) when browser `cert9.db` databases exist without trust or `certutil`.
 - Failed checks map onto a small enum of canonical `FixKey` values (`RunAdminSetup`, `HostPolicyBlocksPrivilegedHelper`, `UnsupportedEnvironment`), consolidated and deduplicated by `consolidate_fixes` under property-test invariants (`proptest` verifying soundness, completeness, monotonicity, priority ordering, and `RunAdminSetup` dominance).
 
 ### Linux Parity Roadmap (RFC 0158)
 
-Remaining RFC 0158 milestones following the minimal stable `locald-shim`:
+Remaining RFC 0158 milestones following the minimal stable `locald-shim` and native `linux_trust`:
 
-1. **Shared Unix Root CA repair & native `linux_trust`**: Replace `ca_injector` with OSTree-safe descriptor-anchored Root CA ownership repair and verified distro system trust + privilege-dropped user NSS support.
-2. **Linux `admin teardown` & atomic `InstallationRecord` v1 lifecycle**: Add transactional Linux `admin setup` / `admin teardown`, atomic `O_NOFOLLOW` `shim::install`, and standard-mode `RFC 0155` publisher activation.
-3. **Transactional `LinuxUpgradePlatform` & `RFC 0110` sealing**: Bring Linux `selfupgrade` to full verification + rollback parity with macOS, seal remaining `find_privileged()` call sites behind `Privileged::acquire`, and add a privileged `channel-stable` Linux CI E2E lane.
+1. **Linux `admin teardown` & atomic `InstallationRecord` v1 lifecycle**: Add transactional Linux `admin setup` / `admin teardown`, atomic `O_NOFOLLOW` `shim::install`, and standard-mode `RFC 0155` publisher activation.
+2. **Transactional `LinuxUpgradePlatform` & `RFC 0110` sealing**: Bring Linux `selfupgrade` to full verification + rollback parity with macOS, seal remaining `find_privileged()` call sites behind `Privileged::acquire`, and add a privileged `channel-stable` Linux CI E2E lane.
