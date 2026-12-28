@@ -672,8 +672,7 @@ fn probe_system_trust_in(
         let anchor_bytes =
             crate::cert::read_regular_file_no_follow(&store.anchor_path, MAX_CERT_BYTES)?;
         let anchor_matches = pem::parse(&anchor_bytes)
-            .ok()
-            .is_some_and(|block| block.tag() == "CERTIFICATE" && block.contents() == expected_der);
+            .is_ok_and(|block| block.tag() == "CERTIFICATE" && block.contents() == expected_der);
         if !anchor_matches {
             return Ok(LinuxTrustReadiness::MismatchedAnchor);
         }
@@ -1203,7 +1202,7 @@ fn probe_user_nss_with(
         let export_out = runner.run(&mut export_cmd, NSS_TIMEOUT, "certutil")?;
 
         let cert_matches = export_out.success
-            && pem::parse(&export_out.stdout).ok().is_some_and(|block| {
+            && pem::parse(&export_out.stdout).is_ok_and(|block| {
                 block.tag() == "CERTIFICATE" && block.contents() == expected_der
             });
         if !cert_matches {
@@ -1231,9 +1230,10 @@ fn probe_user_nss_with(
     }
 }
 
-/// Best-effort synchronization of `cert_path` into existing user-owned browser
-/// NSS databases, dropping privileges to `(owner.uid, owner.gid)` when running
-/// as root so setup never creates root-owned files in the user's home directory.
+/// Synchronize `cert_path` into existing user-owned browser NSS databases.
+///
+/// Drops privileges to `(owner.uid, owner.gid)` when running as root so setup
+/// never creates root-owned files in the user's home directory.
 ///
 /// # Errors
 ///
