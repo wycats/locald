@@ -47,4 +47,28 @@ fn doctor_json_outputs_valid_json() {
         assert!(problems.iter().all(|problem| problem["status"] == "skip"));
         assert_eq!(report["fixes"], serde_json::json!([]));
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            output.status.success(),
+            "Linux sandbox doctor --json should exit 0, got: {:?}",
+            output.status
+        );
+        let problems = report["problems"]
+            .as_array()
+            .expect("Linux doctor problems are an array");
+        let ids = problems
+            .iter()
+            .filter_map(|problem| problem["id"].as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(ids.contains("shim.present"));
+        assert!(ids.contains("linux.ca.material"));
+        assert!(ids.contains("linux.ca.permissions"));
+        assert!(ids.contains("linux.ca.trust"));
+        assert!(ids.contains("linux.ca.nss"));
+        assert!(problems.iter().all(|problem| problem["status"] == "skip"));
+        assert_eq!(report["mode"], serde_json::json!("enabled"));
+        assert_eq!(report["fixes"], serde_json::json!([]));
+    }
 }

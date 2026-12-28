@@ -331,6 +331,50 @@ fn create_container_unsupported_report() -> DoctorReport {
     }
 }
 
+/// Return a clean skipped readiness report for explicit Linux sandbox mode.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn linux_sandbox_report() -> DoctorReport {
+    let entries: &[(&str, &str)] = &[
+        ("shim.present", "Privileged helper presence"),
+        ("shim.permissions", "Privileged helper permissions"),
+        ("shim.integrity", "Privileged helper integrity"),
+        ("shim.usability", "Privileged helper usability"),
+        ("linux.ca.material", "Root CA material"),
+        ("linux.ca.permissions", "Root CA permissions"),
+        ("linux.ca.trust", "System Root CA trust"),
+        ("linux.ca.nss", "Browser NSS trust"),
+        #[cfg(feature = "experimental-containers")]
+        ("cgroup.v2", "cgroup v2 availability"),
+        #[cfg(feature = "experimental-containers")]
+        ("cgroup.root_ready", "locald cgroup root"),
+    ];
+
+    let problems = entries
+        .iter()
+        .map(|&(id, label)| Problem {
+            id: id.to_string(),
+            severity: Severity::Info,
+            status: Status::Skip,
+            summary: format!("{label} is not required in explicit sandbox mode"),
+            details: None,
+            remediation: vec![],
+            evidence: vec![],
+            fix: None,
+        })
+        .collect();
+
+    DoctorReport {
+        strategy: StrategyReport {
+            cgroup_root: CgroupStrategyKind::Direct,
+            why: "explicit sandbox mode (host privileged setup not required)".to_string(),
+        },
+        mode: CleanupMode::Enabled,
+        problems,
+        fixes: vec![],
+    }
+}
+
 /// Collect a host readiness report.
 ///
 /// # Errors
@@ -564,8 +608,29 @@ pub fn collect_report(config: AcquireConfig<'_>) -> Result<DoctorReport> {
         }
     }
 
-    // HTTPS Root CA readiness (material, ownership/permissions, OS trust, and browser NSS)
-    check_linux_ca_readiness(&config, &mut problems);
+    // HTTPS Root CA readiness (material, ownership/permissions, OS trust, and browser NSS).
+    // Explicit sandbox mode does not require host-global Root CA setup.
+    if locald_core::storage::is_sandbox_active() {
+        for (id, label) in [
+            ("linux.ca.material", "Root CA material"),
+            ("linux.ca.permissions", "Root CA permissions"),
+            ("linux.ca.trust", "System Root CA trust"),
+            ("linux.ca.nss", "Browser NSS trust"),
+        ] {
+            problems.push(Problem {
+                id: id.to_string(),
+                severity: Severity::Info,
+                status: Status::Skip,
+                summary: format!("{label} is not required in explicit sandbox mode"),
+                details: None,
+                remediation: vec![],
+                evidence: vec![],
+                fix: None,
+            });
+        }
+    } else {
+        check_linux_ca_readiness(&config, &mut problems);
+    }
 
     // Optional integrations
     //

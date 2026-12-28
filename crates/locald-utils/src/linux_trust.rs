@@ -300,7 +300,8 @@ impl CommandRunner for SystemCommandRunner {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
 
         let barrier = crate::process_spawn::ProcessSpawnBarrier::global();
         let permit = barrier.enter_spawn();
@@ -393,15 +394,41 @@ impl CommandRunner for SystemCommandRunner {
 
 #[allow(clippy::disallowed_methods)]
 fn cleanup_owned_child(child: &mut std::process::Child) -> Result<()> {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return Ok(());
-    }
-    if let Err(error) = child.kill() {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return Ok(());
+    // Always terminate the entire owned process group (PGID == child.id() via
+    // `process_group(0)`) so descendant hooks spawned by tools such as
+    // `update-ca-certificates` cannot outlive a timed-out or failed refresh.
+    let pgid_error = match i32::try_from(child.id()) {
+        Ok(pgid) if pgid > 0 => {
+            match nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            ) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => None,
+                Err(error) => Some(anyhow::Error::new(error)),
+            }
         }
+        _ => None,
+    };
+
+    if !matches!(child.try_wait(), Ok(Some(_)))
+        && let Err(error) = child.kill()
+        && !matches!(child.try_wait(), Ok(Some(_)))
+    {
         return Err(error).context("could not terminate owned child; no blocking wait attempted");
     }
+
+    if let Some(error) = pgid_error {
+        // Still attempt bounded reaping of the direct child before reporting
+        // the process-group signal error.
+        let _reap = reap_owned_child(child);
+        return Err(error).context("could not terminate owned child process group");
+    }
+
+    reap_owned_child(child)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn reap_owned_child(child: &mut std::process::Child) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         match child
@@ -1792,6 +1819,47 @@ mod tests {
         assert!(uninstall_runner.recorded_calls().iter().all(
             |argv| argv.iter().any(|a| a == "-D") && argv.iter().any(|a| a.starts_with("sql:"))
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timeout_terminates_entire_process_group_including_descendants() {
+        let root = unique_temp_dir();
+        let pid_file = root.join("descendant.pid");
+        let script = format!(
+            "sleep 30 >/dev/null 2>&1 &\necho $! > {}\nwait\n",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let runner = SystemCommandRunner;
+        let err = runner
+            .run(&mut cmd, Duration::from_millis(250), "test-refresh")
+            .expect_err("command exceeding timeout must fail");
+        assert!(err.to_string().contains("timed out"));
+
+        let pid_text = std::fs::read_to_string(&pid_file)
+            .expect("shell should have recorded descendant PID before timeout");
+        let descendant_pid: i32 = pid_text.trim().parse().expect("valid descendant PID");
+
+        // Poll briefly for the kernel to finish tearing down the SIGKILLed descendant.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut gone = false;
+        while Instant::now() < deadline {
+            match nix::sys::signal::kill(nix::unistd::Pid::from_raw(descendant_pid), None) {
+                Err(nix::errno::Errno::ESRCH) => {
+                    gone = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            gone,
+            "descendant PID {descendant_pid} survived process-group timeout cleanup"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
