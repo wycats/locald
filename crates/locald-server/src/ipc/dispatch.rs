@@ -243,6 +243,18 @@ pub(super) async fn handle_connection(
         IpcRequest::RegistryClean => {
             map_or_error(manager.registry_clean().await, IpcResponse::RegistryCleaned)
         }
+        IpcRequest::RegistryForget { instance_id } => ok_or_error(
+            manager
+                .registry_forget(instance_id)
+                .await
+                .and_then(|removed| {
+                    anyhow::ensure!(
+                        removed,
+                        "project instance {instance_id} was not found in the catalog"
+                    );
+                    Ok(())
+                }),
+        ),
         IpcRequest::ProjectStatus { project_path } => map_or_error(
             manager.project_status(&project_path).await,
             IpcResponse::ProjectStatus,

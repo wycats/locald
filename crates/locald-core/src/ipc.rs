@@ -451,6 +451,15 @@ pub enum IpcRequest {
     ///
     /// **Response:** `IpcResponse::RegistryCleaned(usize)`
     RegistryClean,
+    /// Forget one specific catalogued project instance by ID while preserving
+    /// its on-disk project data.
+    ///
+    /// **Response:** `IpcResponse::Ok` or `IpcResponse::Error`
+    RegistryForget {
+        /// Exact catalogued project instance UUID to forget.
+        #[schemars(with = "String")]
+        instance_id: ProjectInstanceId,
+    },
     /// Get the status of a project.
     ///
     /// **Response:** `IpcResponse::ProjectStatus(ProjectStatusInfo)`

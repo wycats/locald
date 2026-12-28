@@ -217,6 +217,232 @@ async fn startup_restoration_auto_forgets_missing_non_always_on_checkouts_and_re
 }
 
 #[tokio::test]
+async fn identity_mismatched_checkout_stops_background_spam_and_recovers_via_registry_clean_and_forget()
+ {
+    // 1. Non-Always-On NonGit project converted to Git via `git init`:
+    //    - startup verification detects Mismatch and records an actionable
+    //      `locald registry forget <id>` error without mutating `.git/locald`,
+    //    - subsequent 30s background sweeps do NOT re-inspect or spam warnings,
+    //    - `registry_clean()` reconciles it as Missing (not re-activating it
+    //      via `try_exists`) and forgets it cleanly while preserving project data.
+    let (_dir1, mut idle_manager, idle_base, _, _, _) = catalog_publication_fixture().await;
+    let idle_id = *idle_base
+        .instances
+        .keys()
+        .next()
+        .expect("idle fixture instance");
+    let idle_path = idle_base.instances[&idle_id].last_known_path.clone();
+    let mut idle_avail = AvailabilityStore::load(idle_manager.availability.data_dir(), idle_id)
+        .await
+        .expect("load idle availability");
+    idle_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::Initialize),
+        )
+        .await
+        .expect("initialize idle availability");
+    git(&idle_path, &["init", "-b", "main"]);
+    idle_manager.set_host_syncer(MockHostSetWriter::noop());
+
+    idle_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover idle lifecycle state");
+    idle_manager.restore_policy_owned_projects().await;
+
+    assert!(idle_manager.project_verification_pending(idle_id));
+    assert!(idle_manager.project_verification_mismatched(idle_id));
+    let error = idle_manager
+        .project_verification_error(idle_id)
+        .expect("mismatch error recorded");
+    assert!(error.contains(&format!("locald registry forget {idle_id}")));
+    assert!(!idle_path.join(".git/locald").exists());
+
+    // Subsequent background maintenance sweeps must not re-inspect a
+    // deterministically mismatched instance.
+    let inspections_before = idle_manager.project_inspection_count(idle_id);
+    idle_manager.converge_all_project_availability().await;
+    idle_manager.converge_all_project_availability().await;
+    assert_eq!(
+        idle_manager.project_inspection_count(idle_id),
+        inspections_before
+    );
+
+    let cleaned = idle_manager
+        .registry_clean()
+        .await
+        .expect("registry clean forgets unpinned NonGit-to-Git mismatched record");
+    assert_eq!(cleaned, 1);
+    assert!(
+        !idle_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&idle_id)
+    );
+    assert!(!idle_manager.project_verification_pending(idle_id));
+    assert!(!idle_manager.project_verification_mismatched(idle_id));
+    assert!(!idle_path.join(".git/locald").exists());
+
+    // 2. Always-On NonGit project converted to Git via `git init`:
+    //    - stays retained by `registry_clean()` because it is Always-On,
+    //    - exact-ID `registry_forget(pinned_id)` forgets the stale record,
+    //      releases its domains, clears verification state, and never touches
+    //      `.git/locald` on the replacement checkout.
+    let (_dir2, mut pinned_manager, pinned_base, _, _, _) = catalog_publication_fixture().await;
+    let pinned_id = *pinned_base
+        .instances
+        .keys()
+        .next()
+        .expect("pinned fixture instance");
+    let pinned_path = pinned_base.instances[&pinned_id].last_known_path.clone();
+    let mut pinned_avail =
+        AvailabilityStore::load(pinned_manager.availability.data_dir(), pinned_id)
+            .await
+            .expect("load pinned availability");
+    pinned_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::SetAlwaysOn(true)),
+        )
+        .await
+        .expect("enable always-on");
+    git(&pinned_path, &["init", "-b", "main"]);
+    pinned_manager.set_host_syncer(MockHostSetWriter::noop());
+
+    pinned_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover pinned lifecycle state");
+    pinned_manager.restore_policy_owned_projects().await;
+
+    assert!(pinned_manager.project_verification_mismatched(pinned_id));
+    assert_eq!(
+        pinned_manager
+            .registry_clean()
+            .await
+            .expect("registry clean retains Always-On mismatched record"),
+        0
+    );
+    assert!(
+        pinned_manager
+            .registry_forget(pinned_id)
+            .await
+            .expect("registry_forget removes exact mismatched instance")
+    );
+    assert!(
+        !pinned_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&pinned_id)
+    );
+    assert!(!pinned_manager.project_verification_pending(pinned_id));
+    assert!(!pinned_manager.project_verification_mismatched(pinned_id));
+    assert!(
+        pinned_manager
+            .domain_index()
+            .snapshot()
+            .domains_for_instance(pinned_id)
+            .is_empty()
+    );
+    assert!(!pinned_path.join(".git/locald").exists());
+    assert!(
+        !pinned_manager
+            .registry_forget(pinned_id)
+            .await
+            .expect("second registry_forget reports absent")
+    );
+
+    // 3. Both `registry_clean` and `registry_forget` fail closed / retain the
+    //    catalog entry if a previous process recorded in `state.json` cannot be
+    //    confirmed stopped.
+    let (_dir3, mut guarded_manager, guarded_base, _, _, _) = catalog_publication_fixture().await;
+    let guarded_id = *guarded_base
+        .instances
+        .keys()
+        .next()
+        .expect("guarded fixture instance");
+    let guarded_path = guarded_base.instances[&guarded_id].last_known_path.clone();
+    let mut guarded_avail =
+        AvailabilityStore::load(guarded_manager.availability.data_dir(), guarded_id)
+            .await
+            .expect("load guarded availability");
+    guarded_avail
+        .apply_batch(
+            &AvailabilityBatch::new(SystemTime::now())
+                .with_operation(AvailabilityBatchOperation::Initialize),
+        )
+        .await
+        .expect("initialize non-always-on guarded availability");
+    guarded_manager
+        .services
+        .state_manager()
+        .save(&locald_core::state::ServerState {
+            services: vec![locald_core::state::PersistedServiceState {
+                service_key: Some(locald_core::service::ServiceKey::new(guarded_id, "web")),
+                name: format!("{guarded_id}:web"),
+                path: guarded_path.clone(),
+                pid: Some(std::process::id()),
+                process_identity: None,
+                container_id: None,
+                status: locald_core::state::ServiceState::Running,
+            }],
+        })
+        .await
+        .expect("persist unverified live process state");
+    git(&guarded_path, &["init", "-b", "main"]);
+    guarded_manager.set_host_syncer(MockHostSetWriter::noop());
+    guarded_manager
+        .recover_and_migrate_lifecycle_state()
+        .await
+        .expect("recover guarded lifecycle state");
+    guarded_manager
+        .prepare_previous_runtime_recovery()
+        .await
+        .expect("prepare previous runtime ledger");
+    guarded_manager.restore_policy_owned_projects().await;
+
+    assert_eq!(
+        guarded_manager
+            .registry_clean()
+            .await
+            .expect("registry_clean retains instance with unverified previous process"),
+        0
+    );
+    assert!(
+        guarded_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&guarded_id),
+        "registry_clean must retain a non-Always-On converted instance when previous processes are unverified"
+    );
+
+    guarded_manager
+        .registry_forget(guarded_id)
+        .await
+        .expect_err("registry_forget must fail closed when a previous process is unverified");
+    assert!(
+        guarded_manager
+            .publication
+            .registry()
+            .lock()
+            .await
+            .instances
+            .contains_key(&guarded_id),
+        "catalog record must remain retained when previous-process recovery fails"
+    );
+}
+
+#[tokio::test]
 async fn catalog_target_without_durable_storage_preserves_prepared_recovery_authority() {
     let (_directory, mut manager, catalog_base, catalog_target, _previous_hosts, _candidate_hosts) =
         catalog_publication_fixture().await;

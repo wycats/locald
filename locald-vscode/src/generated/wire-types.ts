@@ -110,6 +110,7 @@ export type IpcRequest =
   | "AiSchema"
   | "RegistryList"
   | "RegistryClean"
+  | { RegistryForget: { instance_id: string } }
   | { ProjectStatus: { project_path: string } }
   | { ProjectRestart: { project_path: string } }
   | { ProjectList: { filter?: ProjectFilter | null } }

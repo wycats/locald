@@ -311,7 +311,7 @@ impl ProcessManager {
         _runtime_guard: OwnedMutexGuard<()>,
         retry_mode: AvailabilityRetryMode,
     ) -> bool {
-        if self.is_shutting_down() {
+        if self.is_shutting_down() || self.project_verification_mismatched(instance_id) {
             return false;
         }
         match self.availability_is_managed(instance_id).await {
