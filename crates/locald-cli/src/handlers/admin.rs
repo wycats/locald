@@ -164,7 +164,6 @@ fn run_linux_setup() -> CliResult<()> {
 
     // Best-effort per-user browser NSS trust synchronization (privilege-dropped).
     match linux_trust::sync_user_nss(&ca.paths.cert_path, &owner) {
-        Ok(NssSyncOutcome::NoDatabases) => {}
         Ok(NssSyncOutcome::CertutilMissing { database_count }) => {
             println!(
                 "{} Found {database_count} browser NSS database(s), but `certutil` is not installed. If Chromium or Firefox warns about HTTPS, install certutil ({}) and re-run `sudo locald admin setup`.",
@@ -181,7 +180,7 @@ fn run_linux_setup() -> CliResult<()> {
                 );
             }
         }
-        Ok(NssSyncOutcome::Synced { .. }) => {}
+        Ok(NssSyncOutcome::NoDatabases | NssSyncOutcome::Synced { .. }) => {}
         Err(error) => {
             println!("{} Skipped browser NSS trust sync: {error}", style::WARN);
         }
