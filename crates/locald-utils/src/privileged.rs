@@ -25,12 +25,12 @@ use crate::cgroup::CgroupRootStrategy;
 use crate::cgroup::{cgroup_fs_root, is_root_ready};
 #[cfg(target_os = "linux")]
 use crate::container;
+#[cfg(target_os = "linux")]
+use crate::linux_trust::{self, LinuxTrustReadiness, NssTrustStatus};
 use crate::shim;
 #[cfg(target_os = "linux")]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(target_os = "linux")]
-use nix::unistd::User;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::io::Read;
@@ -331,6 +331,50 @@ fn create_container_unsupported_report() -> DoctorReport {
     }
 }
 
+/// Return a clean skipped readiness report for explicit Linux sandbox mode.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn linux_sandbox_report() -> DoctorReport {
+    let entries: &[(&str, &str)] = &[
+        ("shim.present", "Privileged helper presence"),
+        ("shim.permissions", "Privileged helper permissions"),
+        ("shim.integrity", "Privileged helper integrity"),
+        ("shim.usability", "Privileged helper usability"),
+        ("linux.ca.material", "Root CA material"),
+        ("linux.ca.permissions", "Root CA permissions"),
+        ("linux.ca.trust", "System Root CA trust"),
+        ("linux.ca.nss", "Browser NSS trust"),
+        #[cfg(feature = "experimental-containers")]
+        ("cgroup.v2", "cgroup v2 availability"),
+        #[cfg(feature = "experimental-containers")]
+        ("cgroup.root_ready", "locald cgroup root"),
+    ];
+
+    let problems = entries
+        .iter()
+        .map(|&(id, label)| Problem {
+            id: id.to_string(),
+            severity: Severity::Info,
+            status: Status::Skip,
+            summary: format!("{label} is not required in explicit sandbox mode"),
+            details: None,
+            remediation: vec![],
+            evidence: vec![],
+            fix: None,
+        })
+        .collect();
+
+    DoctorReport {
+        strategy: StrategyReport {
+            cgroup_root: CgroupStrategyKind::Direct,
+            why: "explicit sandbox mode (host privileged setup not required)".to_string(),
+        },
+        mode: CleanupMode::Enabled,
+        problems,
+        fixes: vec![],
+    }
+}
+
 /// Collect a host readiness report.
 ///
 /// # Errors
@@ -564,80 +608,28 @@ pub fn collect_report(config: AcquireConfig<'_>) -> Result<DoctorReport> {
         }
     }
 
-    // HTTPS readiness (Root CA presence)
-    //
-    // The daemon can run HTTP without certificates, but HTTPS requires a local Root CA.
-    // On a fresh machine this is commonly missing until `locald admin setup`.
-    let certs_dir = (|| -> Result<PathBuf> {
-        // If running under sudo, check the invoking user's home, not root's.
-        if let Ok(sudo_user) = std::env::var("SUDO_USER")
-            && let Ok(Some(user)) = User::from_name(&sudo_user)
-        {
-            return Ok(user.dir.join(".locald").join("certs"));
+    // HTTPS Root CA readiness (material, ownership/permissions, OS trust, and browser NSS).
+    // Explicit sandbox mode does not require host-global Root CA setup.
+    if locald_core::storage::is_sandbox_active() {
+        for (id, label) in [
+            ("linux.ca.material", "Root CA material"),
+            ("linux.ca.permissions", "Root CA permissions"),
+            ("linux.ca.trust", "System Root CA trust"),
+            ("linux.ca.nss", "Browser NSS trust"),
+        ] {
+            problems.push(Problem {
+                id: id.to_string(),
+                severity: Severity::Info,
+                status: Status::Skip,
+                summary: format!("{label} is not required in explicit sandbox mode"),
+                details: None,
+                remediation: vec![],
+                evidence: vec![],
+                fix: None,
+            });
         }
-        cert::get_certs_dir()
-    })();
-
-    match certs_dir {
-        Ok(dir) => {
-            let ca_cert_path = dir.join("rootCA.pem");
-            let ca_key_path = dir.join("rootCA-key.pem");
-            let cert_exists = ca_cert_path.exists();
-            let key_exists = ca_key_path.exists();
-
-            if !cert_exists || !key_exists {
-                problems.push(Problem {
-                    id: "https.root_ca".to_string(),
-                    severity: Severity::Warning,
-                    status: Status::Fail,
-                    summary: "HTTPS Root CA is not configured (HTTPS may be disabled or untrusted)"
-                        .to_string(),
-                    details: Some(
-                        "Run `locald admin setup` to generate/install the locald Root CA and configure HTTPS trust."
-                            .to_string(),
-                    ),
-                    remediation: vec![
-                        "locald trust".to_string(),
-                        "locald admin setup".to_string(),
-                    ],
-                    evidence: if config.verbose {
-                        vec![
-                            EvidenceItem {
-                                key: "certs.dir".to_string(),
-                                value: dir.display().to_string(),
-                            },
-                            EvidenceItem {
-                                key: "certs.rootCA.pem".to_string(),
-                                value: if cert_exists { "present" } else { "missing" }
-                                    .to_string(),
-                            },
-                            EvidenceItem {
-                                key: "certs.rootCA-key.pem".to_string(),
-                                value: if key_exists { "present" } else { "missing" }
-                                    .to_string(),
-                            },
-                        ]
-                    } else {
-                        vec![]
-                    },
-                    fix: None,
-                });
-            }
-        }
-        Err(e) => {
-            if config.verbose {
-                problems.push(Problem {
-                    id: "https.root_ca".to_string(),
-                    severity: Severity::Info,
-                    status: Status::Skip,
-                    summary: "Skipped HTTPS Root CA check".to_string(),
-                    details: Some(e.to_string()),
-                    remediation: vec![],
-                    evidence: vec![],
-                    fix: None,
-                });
-            }
-        }
+    } else {
+        check_linux_ca_readiness(&config, &mut problems);
     }
 
     // Optional integrations
@@ -790,6 +782,291 @@ pub fn collect_report(_config: AcquireConfig<'_>) -> Result<DoctorReport> {
         problems,
         fixes: vec![],
     })
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_ca_readiness(config: &AcquireConfig<'_>, problems: &mut Vec<Problem>) {
+    let owner = match linux_trust::resolve_current_or_sudo_owner() {
+        Ok(owner) => owner,
+        Err(error) => {
+            let detail = error.to_string();
+            for (id, summary) in [
+                (
+                    "linux.ca.material",
+                    "Root CA certificate and key are valid and matched",
+                ),
+                (
+                    "linux.ca.permissions",
+                    "Root CA ownership and permissions are exact",
+                ),
+                (
+                    "linux.ca.trust",
+                    "Root CA is trusted by the Linux system trust store",
+                ),
+            ] {
+                problems.push(Problem {
+                    id: id.to_string(),
+                    severity: Severity::Critical,
+                    status: Status::Fail,
+                    summary: summary.to_string(),
+                    details: Some(detail.clone()),
+                    remediation: vec!["locald admin setup".to_string()],
+                    evidence: vec![],
+                    fix: Some(FixKey::RunAdminSetup),
+                });
+            }
+            return;
+        }
+    };
+
+    let certs_dir = owner.certs_dir();
+    let ca_cert_path = certs_dir.join("rootCA.pem");
+    let base_evidence = if config.verbose {
+        vec![EvidenceItem {
+            key: "certs.dir".to_string(),
+            value: certs_dir.display().to_string(),
+        }]
+    } else {
+        vec![]
+    };
+
+    let material_ok =
+        check_linux_ca_material_and_permissions(&certs_dir, &owner, &base_evidence, problems);
+    check_linux_ca_system_trust(&ca_cert_path, material_ok, base_evidence, problems);
+    if material_ok {
+        check_linux_ca_nss(&ca_cert_path, &owner, config.verbose, problems);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_ca_material_and_permissions(
+    certs_dir: &Path,
+    owner: &linux_trust::LinuxOwner,
+    base_evidence: &[EvidenceItem],
+    problems: &mut Vec<Problem>,
+) -> bool {
+    let material_ok = match cert::validate_root_ca_material_in_dir(certs_dir) {
+        Ok(_) => {
+            problems.push(Problem {
+                id: "linux.ca.material".to_string(),
+                severity: Severity::Info,
+                status: Status::Pass,
+                summary: "Root CA certificate and key are valid and matched".to_string(),
+                details: None,
+                remediation: vec![],
+                evidence: base_evidence.to_vec(),
+                fix: None,
+            });
+            true
+        }
+        Err(error) => {
+            problems.push(Problem {
+                id: "linux.ca.material".to_string(),
+                severity: Severity::Critical,
+                status: Status::Fail,
+                summary: "Root CA certificate and key are missing or invalid".to_string(),
+                details: Some(error.to_string()),
+                remediation: vec!["locald admin setup".to_string()],
+                evidence: base_evidence.to_vec(),
+                fix: Some(FixKey::RunAdminSetup),
+            });
+            false
+        }
+    };
+
+    match cert::validate_root_ca_permissions_in_dir(certs_dir, owner.uid, owner.gid) {
+        Ok(()) => {
+            problems.push(Problem {
+                id: "linux.ca.permissions".to_string(),
+                severity: Severity::Info,
+                status: Status::Pass,
+                summary: "Root CA ownership and permissions are exact".to_string(),
+                details: None,
+                remediation: vec![],
+                evidence: base_evidence.to_vec(),
+                fix: None,
+            });
+        }
+        Err(error) => {
+            problems.push(Problem {
+                id: "linux.ca.permissions".to_string(),
+                severity: Severity::Critical,
+                status: Status::Fail,
+                summary: "Root CA ownership or permissions do not match expected user/mode"
+                    .to_string(),
+                details: Some(error.to_string()),
+                remediation: vec!["locald admin setup".to_string()],
+                evidence: base_evidence.to_vec(),
+                fix: Some(FixKey::RunAdminSetup),
+            });
+        }
+    }
+
+    material_ok
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_ca_system_trust(
+    ca_cert_path: &Path,
+    material_ok: bool,
+    base_evidence: Vec<EvidenceItem>,
+    problems: &mut Vec<Problem>,
+) {
+    let trust_result = if material_ok {
+        linux_trust::probe_system_trust(ca_cert_path)
+    } else {
+        Err(anyhow::anyhow!(
+            "Root CA certificate is not available to verify system trust"
+        ))
+    };
+
+    match trust_result {
+        Ok(LinuxTrustReadiness::Ready) => {
+            problems.push(Problem {
+                id: "linux.ca.trust".to_string(),
+                severity: Severity::Info,
+                status: Status::Pass,
+                summary: "Root CA is trusted by the Linux system trust store".to_string(),
+                details: None,
+                remediation: vec![],
+                evidence: base_evidence,
+                fix: None,
+            });
+        }
+        Ok(LinuxTrustReadiness::UnsupportedStore) => {
+            problems.push(Problem {
+                id: "linux.ca.trust".to_string(),
+                severity: Severity::Critical,
+                status: Status::Fail,
+                summary: "Root CA is not trusted by the Linux system trust store".to_string(),
+                details: Some(format!(
+                    "No mutable distro trust store was detected and {} is not present in the system CA bundle. Add {} to your distribution's system trust configuration (for example, `security.pki.certificateFiles` on NixOS) and re-run `sudo locald admin setup`.",
+                    ca_cert_path.display(),
+                    ca_cert_path.display()
+                )),
+                remediation: vec!["locald admin setup".to_string()],
+                evidence: base_evidence,
+                fix: Some(FixKey::RunAdminSetup),
+            });
+        }
+        Ok(state) => {
+            problems.push(Problem {
+                id: "linux.ca.trust".to_string(),
+                severity: Severity::Critical,
+                status: Status::Fail,
+                summary: "Root CA is not trusted by the Linux system trust store".to_string(),
+                details: Some(format!("Linux system trust state: {state:?}")),
+                remediation: vec!["locald admin setup".to_string()],
+                evidence: base_evidence,
+                fix: Some(FixKey::RunAdminSetup),
+            });
+        }
+        Err(error) => {
+            problems.push(Problem {
+                id: "linux.ca.trust".to_string(),
+                severity: Severity::Critical,
+                status: Status::Fail,
+                summary: "Root CA is not trusted by the Linux system trust store".to_string(),
+                details: Some(error.to_string()),
+                remediation: vec!["locald admin setup".to_string()],
+                evidence: base_evidence,
+                fix: Some(FixKey::RunAdminSetup),
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_ca_nss(
+    ca_cert_path: &Path,
+    owner: &linux_trust::LinuxOwner,
+    verbose: bool,
+    problems: &mut Vec<Problem>,
+) {
+    match linux_trust::probe_user_nss(ca_cert_path, owner) {
+        Ok(NssTrustStatus::NoDatabases) => {
+            problems.push(Problem {
+                id: "linux.ca.nss".to_string(),
+                severity: Severity::Info,
+                status: Status::Skip,
+                summary: "No user browser NSS databases detected".to_string(),
+                details: None,
+                remediation: vec![],
+                evidence: vec![],
+                fix: None,
+            });
+        }
+        Ok(NssTrustStatus::Ready { database_count }) => {
+            problems.push(Problem {
+                id: "linux.ca.nss".to_string(),
+                severity: Severity::Info,
+                status: Status::Pass,
+                summary: format!("Root CA is trusted in {database_count} browser NSS database(s)"),
+                details: None,
+                remediation: vec![],
+                evidence: vec![],
+                fix: None,
+            });
+        }
+        Ok(NssTrustStatus::CertutilMissing { database_count }) => {
+            problems.push(Problem {
+                id: "linux.ca.nss".to_string(),
+                severity: Severity::Warning,
+                status: Status::Fail,
+                summary: format!(
+                    "Found {database_count} browser NSS database(s), but certutil is not installed"
+                ),
+                details: Some(format!(
+                    "Install certutil ({}) and re-run `sudo locald admin setup` if Chromium or Firefox warns about HTTPS.",
+                    linux_trust::nss_install_hint()
+                )),
+                remediation: vec![],
+                evidence: vec![],
+                fix: None,
+            });
+        }
+        Ok(NssTrustStatus::MissingOrMismatched {
+            total_databases,
+            untrusted_databases,
+        }) => {
+            let mut evidence = Vec::new();
+            if verbose {
+                for (idx, db) in untrusted_databases.iter().enumerate() {
+                    evidence.push(EvidenceItem {
+                        key: format!("nss.untrusted.{idx}"),
+                        value: db.display().to_string(),
+                    });
+                }
+            }
+            problems.push(Problem {
+                id: "linux.ca.nss".to_string(),
+                severity: Severity::Warning,
+                status: Status::Fail,
+                summary: format!(
+                    "Root CA is not trusted in {} of {total_databases} browser NSS database(s)",
+                    untrusted_databases.len()
+                ),
+                details: Some(
+                    "Re-run `sudo locald admin setup` to sync browser NSS trust.".to_string(),
+                ),
+                remediation: vec![],
+                evidence,
+                fix: None,
+            });
+        }
+        Err(error) => {
+            problems.push(Problem {
+                id: "linux.ca.nss".to_string(),
+                severity: Severity::Warning,
+                status: Status::Fail,
+                summary: "Failed to inspect browser NSS databases".to_string(),
+                details: Some(error.to_string()),
+                remediation: vec![],
+                evidence: vec![],
+                fix: None,
+            });
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -973,9 +1250,9 @@ mod tests {
 
     #[test]
     fn compute_linux_cleanup_mode_handles_stable_and_container_builds() {
-        let warning = failing_problem("https.root_ca", Severity::Warning, None);
+        let warning = failing_problem("linux.ca.nss", Severity::Warning, None);
         let critical = failing_problem(
-            "shim.present",
+            "linux.ca.trust",
             Severity::Critical,
             Some(FixKey::RunAdminSetup),
         );

@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::{
     fs::File,
     io::{Read, Seek, Write},
@@ -24,9 +24,9 @@ use tracing::{debug, error, info};
 
 type ServerNameAuthorizer = dyn Fn(&str) -> Option<String> + Send + Sync;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 static ROOT_CA_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 const ROOT_CA_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Paths to the locald Root CA certificate and key files.
@@ -114,7 +114,7 @@ pub fn ensure_root_ca_in_dir(certs_dir: &Path) -> Result<EnsureRootCaResult> {
     })
 }
 
-/// Ensure a macOS Root CA pair is valid and owned by the configured console user.
+/// Ensure a Unix Root CA pair is valid and owned by the configured user.
 ///
 /// Existing valid material is retained while directory and file permissions are
 /// repaired. Partial, malformed, or mismatched material is never overwritten.
@@ -123,7 +123,7 @@ pub fn ensure_root_ca_in_dir(certs_dir: &Path) -> Result<EnsureRootCaResult> {
 ///
 /// Returns an error when the directory or pair is unsafe or invalid, or when
 /// ownership, permissions, or durable publication cannot be established.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[allow(clippy::disallowed_methods, clippy::similar_names)]
 pub fn repair_root_ca_in_dir(
     certs_dir: &Path,
@@ -131,13 +131,47 @@ pub fn repair_root_ca_in_dir(
     owner_gid: u32,
 ) -> Result<EnsureRootCaResult> {
     let directory = open_or_create_real_directory(certs_dir, owner_uid, owner_gid)?;
+    repair_root_ca_in_open_dir(&directory, certs_dir, owner_uid, owner_gid)
+}
 
+/// Ensure a Unix Root CA pair is valid under a canonicalized anchor directory.
+///
+/// Supports OSTree/Atomic Linux systems (where `/home` is a symlink to
+/// `var/home`) by canonicalizing `anchor_dir` once and enforcing strict
+/// `O_NOFOLLOW` on every component of `relative_certs_dir` and the CA files.
+///
+/// # Errors
+///
+/// Returns an error when `anchor_dir` cannot be canonicalized, `relative_certs_dir`
+/// is not a normal relative path, any locald-owned directory or leaf file is a
+/// symlink or invalid, or ownership/permissions cannot be established.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods, clippy::similar_names)]
+pub fn repair_root_ca_in_dir_under(
+    anchor_dir: &Path,
+    relative_certs_dir: &Path,
+    owner_uid: u32,
+    owner_gid: u32,
+) -> Result<EnsureRootCaResult> {
+    let (directory, certs_dir) =
+        open_or_create_real_directory_under(anchor_dir, relative_certs_dir, owner_uid, owner_gid)?;
+    repair_root_ca_in_open_dir(&directory, &certs_dir, owner_uid, owner_gid)
+}
+
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods, clippy::similar_names)]
+fn repair_root_ca_in_open_dir(
+    directory: &OwnedFd,
+    certs_dir: &Path,
+    owner_uid: u32,
+    owner_gid: u32,
+) -> Result<EnsureRootCaResult> {
     // Setup normally runs as root. Holding the directory under the effective
     // setup identity prevents the configured user from replacing entries while
     // root repairs them. Every file operation below is also anchored to this
     // descriptor and uses O_NOFOLLOW.
     set_fd_owner_and_mode(
-        &directory,
+        directory,
         nix::unistd::geteuid().as_raw(),
         nix::unistd::getegid().as_raw(),
         0o700,
@@ -148,8 +182,8 @@ pub fn repair_root_ca_in_dir(
     let ca_key_path = certs_dir.join("rootCA-key.pem");
 
     let repair = (|| -> Result<bool> {
-        let mut cert = open_regular_file_if_present(&directory, "rootCA.pem")?;
-        let mut key = open_regular_file_if_present(&directory, "rootCA-key.pem")?;
+        let mut cert = open_regular_file_if_present(directory, "rootCA.pem")?;
+        let mut key = open_regular_file_if_present(directory, "rootCA-key.pem")?;
 
         if let Some(file) = cert.as_ref() {
             set_fd_owner_and_mode(file, owner_uid, owner_gid, 0o644, &ca_cert_path)?;
@@ -172,7 +206,7 @@ pub fn repair_root_ca_in_dir(
         } else {
             let (cert_pem, key_pem) = generate_root_ca_pem()?;
             publish_new_root_ca_pair(
-                &directory,
+                directory,
                 cert_pem.as_bytes(),
                 key_pem.as_bytes(),
                 owner_uid,
@@ -182,7 +216,7 @@ pub fn repair_root_ca_in_dir(
         }
     })();
 
-    let finalize = set_fd_owner_and_mode(&directory, owner_uid, owner_gid, 0o700, certs_dir);
+    let finalize = set_fd_owner_and_mode(directory, owner_uid, owner_gid, 0o700, certs_dir);
     let created = match (repair, finalize) {
         (Ok(created), Ok(())) => created,
         (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
@@ -202,13 +236,13 @@ pub fn repair_root_ca_in_dir(
     })
 }
 
-/// Validate an existing macOS Root CA pair without changing it.
+/// Validate an existing Unix Root CA pair without changing it.
 ///
 /// # Errors
 ///
 /// Returns an error when either file is missing, unsafe, malformed, or the
 /// certificate and private key do not match.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn validate_root_ca_material_in_dir(certs_dir: &Path) -> Result<RootCaPaths> {
     let ca_cert_path = certs_dir.join("rootCA.pem");
     let ca_key_path = certs_dir.join("rootCA-key.pem");
@@ -224,13 +258,13 @@ pub fn validate_root_ca_material_in_dir(certs_dir: &Path) -> Result<RootCaPaths>
     })
 }
 
-/// Validate exact macOS ownership and permissions for existing Root CA state.
+/// Validate exact Unix ownership and permissions for existing Root CA state.
 ///
 /// # Errors
 ///
 /// Returns an error unless the directory is `0700`, the private key is `0600`,
 /// the certificate is `0644`, and all three belong to the configured user.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[allow(clippy::similar_names)]
 pub fn validate_root_ca_permissions_in_dir(
     certs_dir: &Path,
@@ -260,7 +294,7 @@ pub fn validate_root_ca_permissions_in_dir(
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[allow(clippy::similar_names)]
 fn open_or_create_real_directory(path: &Path, owner_uid: u32, owner_gid: u32) -> Result<OwnedFd> {
     if !path.is_absolute() {
@@ -275,16 +309,155 @@ fn open_or_create_real_directory(path: &Path, owner_uid: u32, owner_gid: u32) ->
         .context("Failed to open the filesystem root safely")?;
     let mut current = PathBuf::from("/");
 
+    let mut components = Vec::new();
     for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
-            if matches!(component, std::path::Component::RootDir) {
-                continue;
+        match component {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => components.push(name),
+            _ => {
+                anyhow::bail!(
+                    "Root CA directory has an unsupported component: {}",
+                    path.display()
+                );
             }
-            anyhow::bail!(
-                "Root CA directory has an unsupported component: {}",
-                path.display()
-            );
+        }
+    }
+
+    let last_index = components.len().saturating_sub(1);
+    for (index, name) in components.into_iter().enumerate() {
+        current.push(name);
+        let next = match nix::fcntl::openat(&directory, name, flags, nix::sys::stat::Mode::empty())
+        {
+            Ok(next) => next,
+            Err(nix::errno::Errno::ENOENT) => {
+                nix::sys::stat::mkdirat(
+                    &directory,
+                    name,
+                    nix::sys::stat::Mode::from_bits_truncate(0o700),
+                )
+                .with_context(|| format!("Failed to create {} safely", current.display()))?;
+                nix::unistd::fsync(&directory)
+                    .with_context(|| format!("Failed to sync {}", current.display()))?;
+                let created =
+                    nix::fcntl::openat(&directory, name, flags, nix::sys::stat::Mode::empty())
+                        .with_context(|| format!("Failed to open {} safely", current.display()))?;
+                set_fd_owner_and_mode(&created, owner_uid, owner_gid, 0o700, &current)?;
+                created
+            }
+            #[cfg(target_os = "linux")]
+            Err(nix::errno::Errno::ELOOP) if index < last_index => {
+                // On OSTree / Atomic Linux desktops (e.g., Fedora Silverblue,
+                // Bazzite), `/home` is a root-owned OS symlink to `var/home`.
+                // Permit traversing an ancestor symlink only when both the
+                // parent directory and the symlink itself are root-owned; the
+                // leaf directory and any user-owned symlink always fail closed.
+                let parent_stat = nix::sys::stat::fstat(&directory).with_context(|| {
+                    format!("Failed to inspect parent of {}", current.display())
+                })?;
+                let entry_stat = nix::sys::stat::fstatat(
+                    &directory,
+                    name,
+                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .with_context(|| format!("Failed to inspect {}", current.display()))?;
+                if parent_stat.st_uid == 0 && entry_stat.st_uid == 0 {
+                    nix::fcntl::openat(
+                        &directory,
+                        name,
+                        nix::fcntl::OFlag::O_RDONLY
+                            | nix::fcntl::OFlag::O_DIRECTORY
+                            | nix::fcntl::OFlag::O_CLOEXEC,
+                        nix::sys::stat::Mode::empty(),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "Root CA directory is not a real directory: {}",
+                            current.display()
+                        )
+                    })?
+                } else {
+                    anyhow::bail!(
+                        "Root CA directory is not a real directory: {}",
+                        current.display()
+                    )
+                }
+            }
+            Err(nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR) => {
+                let _ = (index, last_index);
+                anyhow::bail!(
+                    "Root CA directory is not a real directory: {}",
+                    current.display()
+                )
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to open {} safely", current.display()));
+            }
         };
+        directory = next;
+    }
+
+    Ok(directory)
+}
+
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods, clippy::similar_names)]
+fn open_or_create_real_directory_under(
+    anchor_dir: &Path,
+    relative_dir: &Path,
+    owner_uid: u32,
+    owner_gid: u32,
+) -> Result<(OwnedFd, PathBuf)> {
+    if !anchor_dir.is_absolute() {
+        anyhow::bail!(
+            "Root CA anchor directory must be absolute: {}",
+            anchor_dir.display()
+        );
+    }
+
+    let mut components = Vec::new();
+    for component in relative_dir.components() {
+        match component {
+            std::path::Component::Normal(name) => components.push(name),
+            _ => {
+                anyhow::bail!(
+                    "Root CA relative path must contain only normal components: {}",
+                    relative_dir.display()
+                );
+            }
+        }
+    }
+    if components.is_empty() {
+        anyhow::bail!(
+            "Root CA relative path must not be empty: {}",
+            relative_dir.display()
+        );
+    }
+
+    let canonical_anchor = std::fs::canonicalize(anchor_dir).with_context(|| {
+        format!(
+            "Failed to canonicalize Root CA anchor directory {}",
+            anchor_dir.display()
+        )
+    })?;
+    let mut directory = nix::fcntl::open(
+        &canonical_anchor,
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .with_context(|| {
+        format!(
+            "Failed to open Root CA anchor directory {}",
+            canonical_anchor.display()
+        )
+    })?;
+
+    let flags = nix::fcntl::OFlag::O_RDONLY
+        | nix::fcntl::OFlag::O_DIRECTORY
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_CLOEXEC;
+    let mut current = canonical_anchor;
+    for name in components {
         current.push(name);
         let next = match nix::fcntl::openat(&directory, name, flags, nix::sys::stat::Mode::empty())
         {
@@ -318,10 +491,10 @@ fn open_or_create_real_directory(path: &Path, owner_uid: u32, owner_gid: u32) ->
         directory = next;
     }
 
-    Ok(directory)
+    Ok((directory, current))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[allow(clippy::disallowed_methods)]
 fn regular_file_metadata_if_present(path: &Path) -> Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
@@ -336,14 +509,14 @@ fn regular_file_metadata_if_present(path: &Path) -> Result<Option<std::fs::Metad
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn validate_root_ca_pair(cert_path: &Path, key_path: &Path) -> Result<()> {
     let mut cert = open_regular_file_no_follow(cert_path, ROOT_CA_MAX_BYTES)?;
     let mut key = open_regular_file_no_follow(key_path, ROOT_CA_MAX_BYTES)?;
     validate_root_ca_pair_files(&mut cert, &mut key)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn validate_root_ca_pair_files(cert: &mut File, key: &mut File) -> Result<()> {
     cert.rewind()?;
     key.rewind()?;
@@ -376,7 +549,7 @@ fn validate_root_ca_pair_files(cert: &mut File, key: &mut File) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[allow(clippy::similar_names)]
 fn publish_new_root_ca_pair(
     directory: &OwnedFd,
@@ -436,7 +609,7 @@ fn publish_new_root_ca_pair(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn rollback_published_root_ca_pair(
     directory: &OwnedFd,
     key_published: bool,
@@ -462,7 +635,7 @@ fn rollback_published_root_ca_pair(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn remove_root_ca_temp(directory: &OwnedFd, name: &str) {
     if let Err(error) =
         nix::unistd::unlinkat(directory, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
@@ -472,7 +645,15 @@ fn remove_root_ca_temp(directory: &OwnedFd, name: &str) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+fn unix_mode(mode: u32) -> Result<nix::libc::mode_t> {
+    if mode > 0o7777 {
+        anyhow::bail!("Root CA mode is out of range: {mode:#o}");
+    }
+    Ok(mode as nix::libc::mode_t)
+}
+
+#[cfg(unix)]
 #[allow(clippy::similar_names)]
 fn write_root_ca_temp(
     directory: &OwnedFd,
@@ -482,7 +663,7 @@ fn write_root_ca_temp(
     owner_uid: u32,
     owner_gid: u32,
 ) -> Result<String> {
-    let mode = u16::try_from(mode).context("Root CA file mode is out of range")?;
+    let mode = unix_mode(mode)?;
     let sequence = ROOT_CA_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = format!(".{}.tmp.{}.{}", destination, std::process::id(), sequence);
     let fd = nix::fcntl::openat(
@@ -508,7 +689,7 @@ fn write_root_ca_temp(
     Ok(temporary)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn open_regular_file_if_present(directory: &OwnedFd, name: &str) -> Result<Option<File>> {
     let fd = match nix::fcntl::openat(
         directory,
@@ -534,7 +715,7 @@ fn open_regular_file_if_present(directory: &OwnedFd, name: &str) -> Result<Optio
     Ok(Some(File::from(fd)))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn set_fd_owner_and_mode(
     file: &impl AsFd,
     uid: u32,
@@ -542,7 +723,7 @@ fn set_fd_owner_and_mode(
     mode: u32,
     display: &Path,
 ) -> Result<()> {
-    let mode = u16::try_from(mode).context("Root CA mode is out of range")?;
+    let mode = unix_mode(mode)?;
     nix::unistd::fchown(
         file,
         Some(nix::unistd::Uid::from_raw(uid)),
@@ -556,14 +737,15 @@ fn set_fd_owner_and_mode(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum ExpectedPathKind {
     Directory,
     RegularFile,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)]
 fn validate_owner_and_mode(
     path: &Path,
     uid: u32,
@@ -804,20 +986,11 @@ impl ResolvesServerCert for CertManager {
 ///
 /// Returns an error if the user's home directory cannot be determined.
 pub fn get_certs_dir() -> Result<PathBuf> {
-    // When invoked via pkexec/sudo, prefer the invoking user's home directory rather than /root.
+    // When invoked via sudo, prefer the invoking user's home directory rather than /root.
     // This keeps the CA location consistent between the privileged setup path and the unprivileged
     // daemon/server path.
     #[cfg(target_os = "linux")]
     {
-        if let Ok(pkexec_uid) = std::env::var("PKEXEC_UID")
-            && let Ok(uid) = pkexec_uid.parse::<u32>()
-        {
-            let uid = nix::unistd::Uid::from_raw(uid);
-            if let Ok(Some(user)) = nix::unistd::User::from_uid(uid) {
-                return Ok(user.dir.join(".locald").join("certs"));
-            }
-        }
-
         if let Ok(sudo_user) = std::env::var("SUDO_USER")
             && let Ok(Some(user)) = nix::unistd::User::from_name(&sudo_user)
         {
@@ -873,8 +1046,8 @@ pub(crate) fn ssl_trust_probe_pems(
     })
 }
 
-#[cfg(target_os = "macos")]
-fn read_regular_file_no_follow(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>> {
+#[cfg(unix)]
+pub(crate) fn read_regular_file_no_follow(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>> {
     let mut file = open_regular_file_no_follow(path, maximum_bytes)?;
     let mut bytes = Vec::new();
     std::io::Read::by_ref(&mut file)
@@ -889,7 +1062,7 @@ fn read_regular_file_no_follow(path: &Path, maximum_bytes: u64) -> Result<Vec<u8
     Ok(bytes)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn open_regular_file_no_follow(path: &Path, maximum_bytes: u64) -> Result<File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1033,8 +1206,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_retains_valid_material_and_repairs_permissions() {
+    #[cfg(unix)]
+    fn unix_repair_retains_valid_material_and_repairs_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = unique_temp_dir();
@@ -1091,8 +1264,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_publication_rolls_back_a_key_when_certificate_publish_fails() {
+    #[cfg(unix)]
+    fn unix_publication_rolls_back_a_key_when_certificate_publish_fails() {
         let dir = unique_temp_dir();
         std::fs::create_dir_all(dir.join("rootCA.pem"))
             .expect("create conflicting certificate destination");
@@ -1130,8 +1303,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_preserves_partial_material() {
+    #[cfg(unix)]
+    fn unix_repair_preserves_partial_material() {
         let dir = unique_temp_dir();
         std::fs::create_dir_all(&dir).expect("create Root CA directory");
         let evidence = b"partial-certificate-evidence";
@@ -1151,8 +1324,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_secures_partial_private_key_before_returning_error() {
+    #[cfg(unix)]
+    fn unix_repair_secures_partial_private_key_before_returning_error() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = unique_temp_dir();
@@ -1184,8 +1357,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_rejects_a_symlinked_directory_before_creation() {
+    #[cfg(unix)]
+    fn unix_repair_rejects_a_symlinked_directory_before_creation() {
         use std::os::unix::fs::symlink;
 
         let root = unique_temp_dir();
@@ -1207,8 +1380,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_rejects_a_symlinked_ancestor_before_creation() {
+    #[cfg(unix)]
+    fn unix_repair_rejects_a_symlinked_ancestor_before_creation() {
         use std::os::unix::fs::symlink;
 
         let root = unique_temp_dir();
@@ -1231,8 +1404,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_never_follows_a_symlinked_ca_file() {
+    #[cfg(unix)]
+    fn unix_repair_never_follows_a_symlinked_ca_file() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let root = unique_temp_dir();
@@ -1260,8 +1433,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_rejects_a_fifo_without_blocking() {
+    #[cfg(unix)]
+    fn unix_repair_rejects_a_fifo_without_blocking() {
         let certs = unique_temp_dir();
         std::fs::create_dir_all(&certs).unwrap();
         nix::unistd::mkfifo(
@@ -1283,8 +1456,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_rejects_oversized_regular_files_before_reading() {
+    #[cfg(unix)]
+    fn unix_repair_rejects_oversized_regular_files_before_reading() {
         let certs = unique_temp_dir();
         std::fs::create_dir_all(&certs).unwrap();
         std::fs::File::create(certs.join("rootCA.pem"))
@@ -1305,8 +1478,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_root_ca_pair_validation_rejects_a_fifo_without_blocking() {
+    #[cfg(unix)]
+    fn unix_root_ca_pair_validation_rejects_a_fifo_without_blocking() {
         let certs = unique_temp_dir();
         std::fs::create_dir_all(&certs).unwrap();
         nix::unistd::mkfifo(
@@ -1324,8 +1497,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_permission_validation_requires_regular_ca_files() {
+    #[cfg(unix)]
+    fn unix_permission_validation_requires_regular_ca_files() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = unique_temp_dir();
@@ -1355,8 +1528,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_permission_validation_requires_a_real_ca_directory() {
+    #[cfg(unix)]
+    fn unix_permission_validation_requires_a_real_ca_directory() {
         use std::os::unix::fs::PermissionsExt;
 
         let path = unique_temp_dir();
@@ -1396,8 +1569,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_repair_preserves_mismatched_material() {
+    #[cfg(unix)]
+    fn unix_repair_preserves_mismatched_material() {
         let dir = unique_temp_dir();
         std::fs::create_dir_all(&dir).expect("create Root CA directory");
         let (cert_pem, _) = generate_root_ca_pem().expect("generate certificate pair");
@@ -1526,32 +1699,66 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn unix_repair_under_canonicalizes_symlinked_anchor_but_rejects_symlinked_subdirs() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir();
+        let var_home = root.join("var").join("home").join("maya");
+        std::fs::create_dir_all(&var_home).unwrap();
+        let home_link = root.join("home");
+        symlink(root.join("var").join("home"), &home_link).unwrap();
+        let symlinked_anchor = home_link.join("maya");
+
+        // OSTree-style `/home -> var/home` anchor succeeds and enforces exact modes.
+        let created = repair_root_ca_in_dir_under(
+            &symlinked_anchor,
+            Path::new(".locald/certs"),
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        )
+        .expect("canonicalized symlinked anchor should succeed");
+        assert!(created.created);
+        validate_root_ca_material_in_dir(&var_home.join(".locald/certs"))
+            .expect("generated Root CA material is valid");
+        validate_root_ca_permissions_in_dir(
+            &var_home.join(".locald/certs"),
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        )
+        .expect("generated Root CA permissions are exact");
+
+        // A symlink inside locald-owned `.locald/certs` under the anchor still fails closed.
+        let evil_home = root.join("var").join("home").join("evil");
+        let evil_target = root.join("elsewhere");
+        std::fs::create_dir_all(&evil_home).unwrap();
+        std::fs::create_dir_all(&evil_target).unwrap();
+        symlink(&evil_target, evil_home.join(".locald")).unwrap();
+
+        let err = repair_root_ca_in_dir_under(
+            &home_link.join("evil"),
+            Path::new(".locald/certs"),
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        )
+        .expect_err("symlinked .locald under anchor must fail closed");
+        assert!(err.to_string().contains("not a real directory"));
+        assert!(!evil_target.join("certs").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
-    fn get_certs_dir_respects_pkexec_uid_and_sudo_user() {
+    fn get_certs_dir_respects_sudo_user() {
         let _guard = ENV_LOCK.lock().unwrap();
 
         let uid = nix::unistd::getuid();
         let user = nix::unistd::User::from_uid(uid).unwrap().unwrap();
 
-        // PKEXEC_UID
-        with_vars(
-            [
-                ("SUDO_USER", None),
-                ("PKEXEC_UID", Some(uid.as_raw().to_string())),
-            ],
-            || {
-                let dir = get_certs_dir().unwrap();
-                assert_eq!(dir, user.dir.join(".locald").join("certs"));
-            },
-        );
-
-        // SUDO_USER
-        with_vars(
-            [("PKEXEC_UID", None), ("SUDO_USER", Some(user.name.clone()))],
-            || {
-                let dir = get_certs_dir().unwrap();
-                assert_eq!(dir, user.dir.join(".locald").join("certs"));
-            },
-        );
+        with_vars([("SUDO_USER", Some(user.name.clone()))], || {
+            let dir = get_certs_dir().unwrap();
+            assert_eq!(dir, user.dir.join(".locald").join("certs"));
+        });
     }
 }

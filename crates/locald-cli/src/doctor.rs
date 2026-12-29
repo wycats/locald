@@ -74,7 +74,20 @@ pub fn run(json: bool, verbose: bool) -> Result<i32> {
     #[cfg(target_os = "macos")]
     let report = crate::macos::collect_report(verbose)?;
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let report = if locald_core::storage::is_sandbox_active()
+        || crate::global_config::load().server.is_sandbox()
+    {
+        locald_utils::privileged::linux_sandbox_report()
+    } else {
+        locald_utils::privileged::collect_report(AcquireConfig {
+            verbose,
+            expected_shim_version: expected_version,
+            expected_shim_bytes: shim_bytes,
+        })?
+    };
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     let report = locald_utils::privileged::collect_report(AcquireConfig {
         verbose,
         expected_shim_version: expected_version,

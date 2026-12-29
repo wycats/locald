@@ -1,7 +1,3 @@
-#[cfg(not(target_os = "macos"))]
-use crate::style;
-#[cfg(not(target_os = "macos"))]
-use anyhow::Context;
 use anyhow::Result;
 
 pub fn run() -> Result<()> {
@@ -10,114 +6,13 @@ pub fn run() -> Result<()> {
         crate::macos::run_setup()
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        #[cfg(unix)]
-        crate::handlers::ensure_root_for_trust().map_err(|error| anyhow::anyhow!("{error}"))?;
-
-        let ensure = locald_utils::cert::ensure_root_ca()?;
-        let ca_cert_path = ensure.paths.cert_path;
-
-        if ensure.created {
-            println!("Generating new Root CA...");
-            println!(
-                "{} Root CA generated at {}",
-                style::CHECK,
-                ca_cert_path.display()
-            );
-        } else {
-            println!("Root CA already exists at {}", ca_cert_path.display());
-        }
-
-        println!("Installing Root CA to system trust store...");
-        install_ca(&ca_cert_path)?;
-        println!("{} Root CA installed successfully.", style::CHECK);
-        println!(
-            "{} You may need to restart your browser to pick up trust changes.",
-            style::WARN
-        );
-
-        Ok(())
+        crate::handlers::run_admin_setup().map_err(|error| anyhow::anyhow!("{error}"))
     }
-}
 
-/// Ensure a locald Root CA exists and install it into the system trust store.
-///
-/// This function performs no user-facing printing so callers can control output.
-#[cfg(not(target_os = "macos"))]
-pub fn install_root_ca_into_trust_store() -> Result<()> {
-    let ensure = locald_utils::cert::ensure_root_ca()?;
-    install_ca(&ensure.paths.cert_path)?;
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn install_ca(cert_path: &std::path::Path) -> Result<()> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let path_str = cert_path.to_str().context("Invalid path string")?;
-
-        if let Err(e) = ca_injector::install_ca(path_str) {
-            let msg = e.to_string();
-            if msg.contains("Permission denied") || msg.contains("os error 13") {
-                anyhow::bail!(
-                    "Permission denied. Please run `locald admin setup` to configure HTTPS trust."
-                );
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                if msg.contains("cannot find binary path") {
-                    return install_ca_linux_fallback(cert_path)
-                        .with_context(|| format!("ca_injector failed: {msg}"));
-                }
-            }
-
-            return Err(e).context("Failed to install CA certificate");
-        }
-        Ok(())
+        anyhow::bail!("HTTPS trust setup is not yet supported on this platform.")
     }
-}
-
-#[cfg(target_os = "linux")]
-fn install_ca_linux_fallback(cert_path: &std::path::Path) -> Result<()> {
-    use std::process::Command;
-
-    // Fedora/RHEL family
-    let anchors_dir = std::path::Path::new("/etc/pki/ca-trust/source/anchors");
-    if anchors_dir.exists() {
-        let target = anchors_dir.join("locald-rootCA.pem");
-        std::fs::copy(cert_path, &target)
-            .with_context(|| format!("Failed to copy CA to {} (need root?)", target.display()))?;
-
-        let status = Command::new("update-ca-trust")
-            .arg("extract")
-            .status()
-            .context("Failed to execute update-ca-trust extract")?;
-        if !status.success() {
-            anyhow::bail!("update-ca-trust extract failed with status: {status}");
-        }
-        return Ok(());
-    }
-
-    // Debian/Ubuntu family
-    let debian_dir = std::path::Path::new("/usr/local/share/ca-certificates");
-    if debian_dir.exists() {
-        let target = debian_dir.join("locald-rootCA.crt");
-        std::fs::copy(cert_path, &target)
-            .with_context(|| format!("Failed to copy CA to {} (need root?)", target.display()))?;
-
-        let status = Command::new("update-ca-certificates")
-            .status()
-            .context("Failed to execute update-ca-certificates")?;
-        if !status.success() {
-            anyhow::bail!("update-ca-certificates failed with status: {status}");
-        }
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "No known Linux trust-store directories found; install p11-kit-trust / update-ca-trust or equivalent"
-    );
 }

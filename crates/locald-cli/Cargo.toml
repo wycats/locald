@@ -47,7 +47,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.100"
-ca_injector = "0.1.2"
 chrono = "0.4.38"
 clap = { version = "4.5.53", features = ["derive"] }
 cliclack = "0.3.7"

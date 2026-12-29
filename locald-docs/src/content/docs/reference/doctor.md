@@ -52,9 +52,12 @@ On Linux (`crates/locald-utils/src/privileged.rs`), `locald doctor` verifies the
 | `shim.integrity` | Critical | Installed `locald-shim` bytes do not match embedded `SHIM_BYTES` |
 | `shim.version` | Critical | Shim version does not match `locald` |
 | `shim.usability` | Critical | Shim self-check failed (often SELinux/AppArmor or `nosuid` mount) |
+| `linux.ca.material` | Critical | `~/.locald/certs/rootCA.pem` and `rootCA-key.pem` missing, malformed, or mismatched |
+| `linux.ca.permissions` | Critical | `~/.locald/certs` (`0700`), `rootCA-key.pem` (`0600`), or `rootCA.pem` (`0644`) ownership/permissions mismatch |
+| `linux.ca.trust` | Critical | Root CA not verified in the Linux system trust store (anchor + compiled bundle, or read-only compiled bundle on declarative distros) |
+| `linux.ca.nss` | Warning | Existing user browser NSS database (`cert9.db`) missing trust or `certutil` not installed |
 | `cgroup.v2` | Critical (`experimental-containers` only) | Host cgroup v2 filesystem availability |
 | `cgroup.root_ready` | Critical (`experimental-containers` only) | `locald.slice` (systemd) or `/sys/fs/cgroup/locald` (direct) missing |
-| `https.root_ca` | Warning | Local HTTPS Root CA missing or untrusted |
 
 On nightly builds compiled with `experimental-cnb`, verbose output also checks optional buildpack prerequisites.
 

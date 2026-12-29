@@ -15,6 +15,22 @@ pub(super) fn handle_admin(command: &AdminCommands) -> CliResult<()> {
 }
 
 #[cfg(unix)]
+fn resolve_sudo_binary() -> std::path::PathBuf {
+    for candidate in [
+        "/usr/bin/sudo",
+        "/run/wrappers/bin/sudo",
+        "/usr/local/bin/sudo",
+        "/bin/sudo",
+    ] {
+        let path = std::path::Path::new(candidate);
+        if path.is_file() {
+            return path.to_path_buf();
+        }
+    }
+    std::path::PathBuf::from("sudo")
+}
+
+#[cfg(unix)]
 pub(super) fn exec_current_exe_as_root(
     args: &[std::ffi::OsString],
     error_context: &str,
@@ -31,7 +47,7 @@ pub(super) fn exec_current_exe_as_root(
         }
     };
 
-    let err = Command::new("sudo")
+    let err = Command::new(resolve_sudo_binary())
         .arg("--")
         .arg(&exe_path)
         .args(args)
@@ -40,7 +56,7 @@ pub(super) fn exec_current_exe_as_root(
 }
 
 #[cfg(unix)]
-fn ensure_root_or_reexec(subcommand_label: &str) -> CliResult<()> {
+fn ensure_root_or_reexec(subcommand_label: &str, explicit_args: Option<&[&str]>) -> CliResult<()> {
     if nix::unistd::geteuid().is_root() {
         return Ok(());
     }
@@ -51,30 +67,20 @@ fn ensure_root_or_reexec(subcommand_label: &str) -> CliResult<()> {
         )));
     }
 
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = explicit_args.map_or_else(
+        || std::env::args_os().skip(1).collect(),
+        |explicit| explicit.iter().map(std::ffi::OsString::from).collect(),
+    );
     Err(exec_current_exe_as_root(
         &args,
         &format!("Failed to exec sudo for {subcommand_label}"),
     ))
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn ensure_root_for_trust() -> CliResult<()> {
-    if nix::unistd::geteuid().is_root() {
-        return Ok(());
-    }
-
-    if !std::io::stdin().is_terminal() {
-        return Err(CliError::message(
-            "This command requires root privileges. Re-run with `sudo locald trust` (or `sudo locald admin setup`).",
-        ));
-    }
-
-    let args = [std::ffi::OsString::from("trust")];
-    Err(exec_current_exe_as_root(
-        &args,
-        "Failed to exec sudo for trust",
-    ))
+#[cfg(target_os = "linux")]
+pub fn run_admin_setup() -> CliResult<()> {
+    ensure_root_or_reexec("admin setup", Some(&["admin", "setup"]))?;
+    run_linux_setup()
 }
 
 fn handle_setup() -> CliResult<()> {
@@ -82,7 +88,7 @@ fn handle_setup() -> CliResult<()> {
     // On Linux: shim install, CA trust, port binding (and cgroups under experimental-containers).
     // On macOS: CA trust, privileged helper install.
     #[cfg(unix)]
-    ensure_root_or_reexec("admin setup")?;
+    ensure_root_or_reexec("admin setup", None)?;
 
     #[cfg(target_os = "linux")]
     {
@@ -111,11 +117,13 @@ fn handle_setup() -> CliResult<()> {
 #[cfg(target_os = "linux")]
 fn run_linux_setup() -> CliResult<()> {
     use anyhow::Context;
+    use locald_utils::linux_trust::{self, NssSyncOutcome};
 
     const SHIM_BYTES: &[u8] = include_bytes!(env!("LOCALD_EMBEDDED_SHIM_PATH"));
 
     cliclack::intro("locald admin setup")?;
 
+    let owner = linux_trust::resolve_sudo_owner()?;
     let exe_path = std::env::current_exe()?;
     let exe_dir = exe_path.parent().context("Failed to get exe directory")?;
     let shim_path = exe_dir.join("locald-shim");
@@ -127,28 +135,55 @@ fn run_linux_setup() -> CliResult<()> {
         s.stop("Privileged helper installed");
     }
 
-    // Best-effort: configure HTTPS Root CA + system trust during admin setup.
-    // This avoids requiring a separate step on fresh machines.
-    let mut trust_installed = false;
-    {
+    // Fail-closed Root CA repair and system trust installation.
+    let ca = {
         let s = cliclack::spinner();
-        s.start("Configuring HTTPS trust (optional)...");
-        match crate::trust::install_root_ca_into_trust_store() {
-            Ok(()) => {
-                trust_installed = true;
-                s.stop("HTTPS trust configured");
+        s.start("Repairing Root CA and configuring system HTTPS trust...");
+        let result = (|| -> anyhow::Result<locald_utils::cert::EnsureRootCaResult> {
+            let ca = locald_utils::cert::repair_root_ca_in_dir_under(
+                &owner.home,
+                std::path::Path::new(".locald/certs"),
+                owner.uid,
+                owner.gid,
+            )?;
+            linux_trust::install_system_trust(&ca.paths.cert_path)?;
+            Ok(ca)
+        })();
+
+        match result {
+            Ok(ca) => {
+                s.stop("HTTPS Root CA and system trust configured");
+                ca
             }
-            Err(_e) => {
-                s.stop("HTTPS trust not configured");
+            Err(error) => {
+                s.error("HTTPS trust setup failed");
+                return Err(CliError::from(error));
             }
         }
-    }
+    };
 
-    if !trust_installed {
-        println!(
-            "{} HTTPS trust was not installed (optional). If your browser warns, re-run `locald admin setup`.",
-            style::WARN
-        );
+    // Best-effort per-user browser NSS trust synchronization (privilege-dropped).
+    match linux_trust::sync_user_nss(&ca.paths.cert_path, &owner) {
+        Ok(NssSyncOutcome::CertutilMissing { database_count }) => {
+            println!(
+                "{} Found {database_count} browser NSS database(s), but `certutil` is not installed. If Chromium or Firefox warns about HTTPS, install certutil ({}) and re-run `sudo locald admin setup`.",
+                style::WARN,
+                linux_trust::nss_install_hint()
+            );
+        }
+        Ok(NssSyncOutcome::Synced { failed, .. }) if !failed.is_empty() => {
+            for (db, reason) in failed {
+                println!(
+                    "{} Failed to sync browser NSS database {} ({reason}).",
+                    style::WARN,
+                    db.display()
+                );
+            }
+        }
+        Ok(NssSyncOutcome::NoDatabases | NssSyncOutcome::Synced { .. }) => {}
+        Err(error) => {
+            println!("{} Skipped browser NSS trust sync: {error}", style::WARN);
+        }
     }
 
     #[cfg(any(feature = "experimental-containers", feature = "experimental-cnb"))]
@@ -234,7 +269,7 @@ fn run_linux_setup() -> CliResult<()> {
 
 fn handle_teardown() -> CliResult<()> {
     #[cfg(unix)]
-    ensure_root_or_reexec("admin teardown")?;
+    ensure_root_or_reexec("admin teardown", None)?;
 
     #[cfg(target_os = "macos")]
     {
