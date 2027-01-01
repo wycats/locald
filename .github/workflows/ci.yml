@@ -1068,3 +1068,38 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: codecov.json
           fail_ci_if_error: false
+
+  ci:
+    name: CI
+    if: ${{ always() && github.event_name != 'schedule' }}
+    needs:
+      - changes
+      - mainline-health
+      - tests-tripwire
+      - vscode-extension
+      - web-build
+      - dashboard-browser
+      - rust-fmt
+      - rust-clippy
+      - macos-build
+      - macos-tests
+      - rust-tests-coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all CI jobs succeeded or were intentionally skipped
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if [ "$(echo "$NEEDS_JSON" | jq -r '.changes.result')" != "success" ]; then
+            echo "::error::Change Classification did not succeed"
+            exit 1
+          fi
+          failed="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key) (\(.value.result))"')"
+          if [ -n "$failed" ]; then
+            echo "::error::One or more CI jobs failed or were cancelled:"
+            echo "$failed"
+            exit 1
+          fi
